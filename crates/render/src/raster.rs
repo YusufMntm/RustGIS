@@ -671,8 +671,9 @@ fn joined_at_seam(west: &Raster, east: &Raster) -> Option<Raster> {
         && gw.pixel_width == ge.pixel_width
         && gw.pixel_height == ge.pixel_height
         && gw.origin_y == ge.origin_y;
-    // They meet to within a hundredth of a pixel.
-    if !same || !(gap.abs() <= gw.pixel_width / 100.0) {
+    // They meet to within a hundredth of a pixel (not when the gap isn't a number).
+    let meet = gap.abs() <= gw.pixel_width / 100.0;
+    if !same || !meet {
         return None;
     }
     let (ww, we, h) = (west.width as usize, east.width as usize, west.height as usize);
