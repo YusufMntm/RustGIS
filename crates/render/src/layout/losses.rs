@@ -1,6 +1,7 @@
 //! What a page's texts lose: cut lines, boxes off the page, and the notices that say so.
 
 use super::*;
+use rustgis_map::layout::{Element, LineDir};
 
 /// Visible text elements (and legend and colorbar titles) whose ink crosses the page boundary,
 /// or whose lines the text renderer omits at its box's vertical limit or its 200-line limit.
@@ -471,4 +472,139 @@ pub fn off_page_notice(loss: &TextLoss) -> Option<String> {
             loss.name, loss.id
         )
     })
+}
+
+/// Millimetres in a point: outline and line widths are in points.
+const MM_PER_PT: f64 = 25.4 / 72.0;
+
+/// How far past the page's edge a drawn box may reach and not be said (#3389): less is rounding.
+const OFF_PAGE_SLACK_MM: f64 = 0.01;
+
+/// A layout element whose drawn box crosses the page's edge (#3389), so an export cuts it there or
+/// leaves it out. Texts and scale bars are measured by their ink instead ([`off_page_notice`],
+/// [`scale_bar_fit_notices`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OffPage {
+    pub id: u32,
+    pub name: String,
+    /// How far, in millimetres, its drawn box reaches past the page's left, top, right and bottom
+    /// edges: 0 where it doesn't.
+    pub past: [f64; 4],
+    /// None of it is on the page: an export leaves it out.
+    pub whole: bool,
+    /// A map frame, said only when more than half of it is off the page: a frame may bleed past the
+    /// edge on purpose.
+    pub frame: bool,
+}
+
+/// The box element `e` draws in, in millimetres from the page's top left (`x0, y0, x1, y1`): a
+/// line's stroke along its direction, a shape's or a frame's box grown by half its outline, and its
+/// background's box (#2257), padding and half its outline included. `None` when it has no finite
+/// box. A line's arrowheads are taken to lie within its box.
+fn drawn_box(e: &Element) -> Option<(f64, f64, f64, f64)> {
+    let half = |pt: f64| if pt.is_finite() { pt.max(0.0) * MM_PER_PT / 2.0 } else { 0.0 };
+    let (x0, y0, x1, y1) = (e.x, e.y, e.x + e.w, e.y + e.h);
+    let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    let own = match &e.kind {
+        ElementKind::Line { width, dir, .. } => {
+            let s = half(*width);
+            match dir {
+                LineDir::Horizontal => (x0 - s, cy - s, x1 + s, cy + s),
+                LineDir::Vertical => (cx - s, y0 - s, cx + s, y1 + s),
+                LineDir::Falling | LineDir::Rising => (x0 - s, y0 - s, x1 + s, y1 + s),
+            }
+        }
+        ElementKind::Rectangle { outline, width, .. } | ElementKind::Ellipse { outline, width, .. } => {
+            let s = if outline.a() > 0 { half(*width) } else { 0.0 };
+            (x0 - s, y0 - s, x1 + s, y1 + s)
+        }
+        ElementKind::MapFrame { border_color, border_width, .. } => {
+            let s = if border_color.a() > 0 { half(*border_width) } else { 0.0 };
+            (x0 - s, y0 - s, x1 + s, y1 + s)
+        }
+        _ => (x0, y0, x1, y1),
+    };
+    let back = e.background.map_or(0.0, |b| {
+        let pad = if b.padding.is_finite() { b.padding.max(0.0) } else { 0.0 };
+        pad + if b.width > 0.0 { half(b.width) } else { 0.0 }
+    });
+    let drawn = (own.0.min(x0 - back), own.1.min(y0 - back), own.2.max(x1 + back), own.3.max(y1 + back));
+    [drawn.0, drawn.1, drawn.2, drawn.3].iter().all(|v| v.is_finite()).then_some(drawn)
+}
+
+/// Whether element `e` of `layout` runs off the page, and how far ([`OffPage`]): `None` when it
+/// doesn't, when it is hidden (an export doesn't draw it), or when it is a text or a scale bar.
+pub fn element_off_page(layout: &Layout, e: &Element) -> Option<OffPage> {
+    if !e.visible || matches!(e.kind, ElementKind::Text { .. } | ElementKind::ScaleBar { .. }) {
+        return None;
+    }
+    let (x0, y0, x1, y1) = drawn_box(e)?;
+    let (pw, ph) = (layout.width, layout.height);
+    let past = [-x0, -y0, x1 - pw, y1 - ph].map(|v| if v > OFF_PAGE_SLACK_MM { v } else { 0.0 });
+    if past.iter().all(|v| *v == 0.0) {
+        return None;
+    }
+    let whole = x1 <= 0.0 || y1 <= 0.0 || x0 >= pw || y0 >= ph;
+    let frame = matches!(e.kind, ElementKind::MapFrame { .. });
+    if frame && !whole {
+        // On the page: the part of the box between its edges.
+        let on = (x1.min(pw) - x0.max(0.0)).max(0.0) * (y1.min(ph) - y0.max(0.0)).max(0.0);
+        if on >= (x1 - x0) * (y1 - y0) / 2.0 {
+            return None;
+        }
+    }
+    Some(OffPage { id: e.id, name: e.name.clone(), past, whole, frame })
+}
+
+/// Every element of `layout` [`element_off_page`] finds off the page, in the layout's order.
+pub fn elements_off_page(layout: &Layout) -> Vec<OffPage> {
+    layout.elements.iter().filter_map(|e| element_off_page(layout, e)).collect()
+}
+
+/// A length in millimetres as a notice gives it: to a tenth, without a trailing `.0`.
+fn mm(v: f64) -> String {
+    let s = format!("{:.1}", (v * 10.0).ceil() / 10.0);
+    s.strip_suffix(".0").map_or(s.clone(), str::to_string)
+}
+
+/// What an element placed, moved or resized past the page's edge is told (#3389), from its
+/// [`OffPage`]: how far past which edges it runs, and that an export cuts it there; or that it is
+/// off the page and an export leaves it out.
+pub fn element_off_page_notice(o: &OffPage) -> String {
+    let who = format!("\"{}\" ({})", o.name, o.id);
+    if o.whole {
+        return format!("{who} is off the page, so an export leaves it out; move it onto the page");
+    }
+    if o.frame {
+        return format!(
+            "More than half of the map frame {who} is off the page, so an export cuts it at the page's edge; move it onto the page or make it smaller"
+        );
+    }
+    let edges = ["left", "top", "right", "bottom"]
+        .iter()
+        .zip(o.past)
+        .filter(|(_, v)| *v > 0.0)
+        .enumerate()
+        .map(|(i, (edge, v))| format!("{} mm past {} {edge} edge", mm(v), if i == 0 { "the page's" } else { "its" }))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    format!("{who} runs {edges}, so an export cuts it there; move it inside the page or make it smaller")
+}
+
+/// One counted notice for the elements off the page (#3389), naming up to ten: what an export
+/// leaves out of them, and what a change of the page's size takes off it. `None` when there are
+/// none.
+pub fn elements_off_page_notice(off: &[OffPage]) -> Option<String> {
+    if off.is_empty() {
+        return None;
+    }
+    let mut names = off.iter().take(10).map(|o| format!("{} ({})", o.name, o.id)).collect::<Vec<_>>().join(", ");
+    if off.len() > 10 {
+        names.push_str(&format!(" and {} more", off.len() - 10));
+    }
+    let n = off.len();
+    let (they, are) = if n == 1 { ("it", "runs") } else { ("them", "run") };
+    Some(format!(
+        "{n} layout element(s) {are} past the page's edge, so an export cuts {they} there or leaves {they} out: {names}; move {they} inside the page, make {they} smaller or make the page larger"
+    ))
 }
