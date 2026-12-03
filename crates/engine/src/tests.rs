@@ -260,6 +260,10 @@ mod layout_north_halo;
 #[path = "tests/layout_mosaic.rs"]
 mod layout_mosaic;
 
+/// Layout elements past the page's edge (#3389).
+#[path = "tests/layout_off_page.rs"]
+mod layout_off_page;
+
 #[path = "tests/sde_connections.rs"]
 mod sde_connections;
 

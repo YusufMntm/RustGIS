@@ -128,6 +128,11 @@ pub(super) fn layout_page(
     if let Some(note) = rustgis_render::layout::clipped_text_notice(&layout, &clipped) {
         s.warn(note);
     }
+    let mut off = rustgis_render::layout::elements_off_page(&layout);
+    if let Some(r) = region {
+        off.retain(|o| layout.element(o.id).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
+    }
+    say_off_page_elements(s, &off, "");
     say_unfitted_legends(s, &unfitted);
     for note in rustgis_render::layout::table_notices(&cut) {
         s.warn(note);
@@ -365,6 +370,8 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     if let Some(note) = rustgis_render::layout::clipped_text_notice(&saved, &clipped.into_iter().collect::<Vec<_>>()) {
         s.warn(note);
     }
+    // A series' pages move its frame only: its elements' boxes are the same on every page.
+    say_off_page_elements(s, &rustgis_render::layout::elements_off_page(&saved), "");
     if let Some(note) = rustgis_render::layout::sections_notice(&gaps, pages.len()) {
         s.warn(note);
     }
@@ -397,6 +404,14 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
 
 /// Says that a page past the renderer's budget is drawn at a lower dpi than asked (#3463), as the
 /// approximation it is: once, whatever the pages of a series.
+/// Says the elements an export cuts at the page's edge or leaves out (#3389), in one counted
+/// notice with `dropped.off-page`, after `lead` (a report names its layout there).
+pub(crate) fn say_off_page_elements(s: &mut Session, off: &[rustgis_render::layout::OffPage], lead: &str) {
+    if let Some(note) = rustgis_render::layout::elements_off_page_notice(off) {
+        s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedOffPage, format!("{lead}{note}")));
+    }
+}
+
 fn say_page_scale(s: &mut Session, note: Option<String>) {
     if let Some(note) = note {
         s.notify_loss(rustgis_data::loss::LossCode::ApproximatedResolution, note.into());
@@ -622,6 +637,7 @@ fn layout_svg(s: &mut Session, li: usize, dpi: f64, download: Option<(crate::cmd
     let layout = s.project.layouts.get(li).ok_or("no layout")?;
     let clipped = rustgis_render::layout::clipped_text(layout, &s.project.maps, dpi, &info);
     let note = rustgis_render::layout::clipped_text_notice(layout, &clipped);
+    let off = rustgis_render::layout::elements_off_page(layout);
     let scale = rustgis_render::layout::page_scale_notice(layout, dpi, "SVG");
     let gaps = rustgis_render::layout::sections_not_drawn(layout, &s.project.maps).into_iter().map(|g| (g, 1)).collect();
     let grey = rustgis_render::layout::pictures_not_drawn(layout);
@@ -647,6 +663,7 @@ fn layout_svg(s: &mut Session, li: usize, dpi: f64, download: Option<(crate::cmd
     for note in [note, rustgis_render::layout::sections_notice(&gaps, 1)].into_iter().flatten() {
         s.warn(note);
     }
+    say_off_page_elements(s, &off, "");
     say_pictures_not_drawn(s, &grey, "");
     for note in rustgis_render::layout::profiles_notice(&profiles, 1) {
         s.warn(note);

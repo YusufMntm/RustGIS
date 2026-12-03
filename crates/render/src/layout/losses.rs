@@ -498,9 +498,9 @@ pub struct OffPage {
 }
 
 /// The box element `e` draws in, in millimetres from the page's top left (`x0, y0, x1, y1`): a
-/// line's stroke along its direction, a shape's or a frame's box grown by half its outline, and its
-/// background's box (#2257), padding and half its outline included. `None` when it has no finite
-/// box. A line's arrowheads are taken to lie within its box.
+/// line's stroke along its direction (its ends square, as it is drawn), a shape's or a frame's box
+/// grown by half its outline, and its background's box (#2257), padding and half its outline
+/// included. `None` when it has no finite box. A line's arrowheads are taken to lie within its box.
 fn drawn_box(e: &Element) -> Option<(f64, f64, f64, f64)> {
     let half = |pt: f64| if pt.is_finite() { pt.max(0.0) * MM_PER_PT / 2.0 } else { 0.0 };
     let (x0, y0, x1, y1) = (e.x, e.y, e.x + e.w, e.y + e.h);
@@ -509,8 +509,10 @@ fn drawn_box(e: &Element) -> Option<(f64, f64, f64, f64)> {
         ElementKind::Line { width, dir, .. } => {
             let s = half(*width);
             match dir {
-                LineDir::Horizontal => (x0 - s, cy - s, x1 + s, cy + s),
-                LineDir::Vertical => (cx - s, y0 - s, cx + s, y1 + s),
+                // Its ends are square and stop at the box's: only across it does the stroke reach
+                // past.
+                LineDir::Horizontal => (x0, cy - s, x1, cy + s),
+                LineDir::Vertical => (cx - s, y0, cx + s, y1),
                 LineDir::Falling | LineDir::Rising => (x0 - s, y0 - s, x1 + s, y1 + s),
             }
         }
@@ -524,11 +526,15 @@ fn drawn_box(e: &Element) -> Option<(f64, f64, f64, f64)> {
         }
         _ => (x0, y0, x1, y1),
     };
-    let back = e.background.map_or(0.0, |b| {
-        let pad = if b.padding.is_finite() { b.padding.max(0.0) } else { 0.0 };
-        pad + if b.width > 0.0 { half(b.width) } else { 0.0 }
-    });
-    let drawn = (own.0.min(x0 - back), own.1.min(y0 - back), own.2.max(x1 + back), own.3.max(y1 + back));
+    // A background fills the element's box and its padding, its outline centred on that edge.
+    let drawn = match e.background {
+        Some(b) => {
+            let pad = if b.padding.is_finite() { b.padding.max(0.0) } else { 0.0 };
+            let back = pad + if b.width > 0.0 && b.outline.a() > 0 { half(b.width) } else { 0.0 };
+            (own.0.min(x0 - back), own.1.min(y0 - back), own.2.max(x1 + back), own.3.max(y1 + back))
+        }
+        None => own,
+    };
     [drawn.0, drawn.1, drawn.2, drawn.3].iter().all(|v| v.is_finite()).then_some(drawn)
 }
 
@@ -561,9 +567,11 @@ pub fn elements_off_page(layout: &Layout) -> Vec<OffPage> {
     layout.elements.iter().filter_map(|e| element_off_page(layout, e)).collect()
 }
 
-/// A length in millimetres as a notice gives it: to a tenth, without a trailing `.0`.
-fn mm(v: f64) -> String {
-    let s = format!("{:.1}", (v * 10.0).ceil() / 10.0);
+/// A length in millimetres as a notice gives it: up to a tenth (a tenth at least, so a reach past
+/// the edge never reads 0), without a trailing `.0`. Rounding noise (40.2 held as 40.2000…01) is
+/// not taken up.
+pub(super) fn mm(v: f64) -> String {
+    let s = format!("{:.1}", ((v * 10.0 - 1e-6).ceil() / 10.0).max(0.1));
     s.strip_suffix(".0").map_or(s.clone(), str::to_string)
 }
 

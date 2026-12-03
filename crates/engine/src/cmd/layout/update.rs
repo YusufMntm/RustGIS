@@ -1054,6 +1054,11 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         // ink past the page's edge (#2703); a scale bar's labels move with it (#2581).
         say_text_fit(s, li, id, false);
     }
+    // A move, a resize, a wider stroke or background, or an element shown again, can take its box
+    // past the page's edge (#3389).
+    if shown || given(&["x", "y", "w", "h", "width", "dir", "background", "border", "length", "angle"]) {
+        say_off_page(s, li, id);
+    }
     if p.get("text").is_some_and(Value::is_string) {
         say_text_statistics(s, li, id);
     }

@@ -1,0 +1,162 @@
+//! Elements whose drawn box runs past the page's edge (#3389).
+
+use super::*;
+use rustgis_map::layout::{Background, FRAME_BORDER_COLOR, FRAME_BORDER_WIDTH, FrameShape, INDICATOR_COLOR, INDICATOR_WIDTH, LineDir};
+
+fn line(width: f64, dir: LineDir) -> ElementKind {
+    ElementKind::Line { color: Rgba::rgb(0, 0, 0), width, dir, head: Default::default(), dash: None }
+}
+
+fn rectangle(outline: Rgba, width: f64) -> ElementKind {
+    ElementKind::Rectangle { fill: Rgba::rgb(200, 200, 200), outline, width, radius: 0.0, dash: None }
+}
+
+fn frame() -> ElementKind {
+    ElementKind::MapFrame {
+        map: "Map".into(),
+        center: Coord::new(0.0, 0.0),
+        scale: 1e8,
+        shape: FrameShape::Rectangle,
+        grid: None,
+        sections: Vec::new(),
+        extent_of: None,
+        extent_color: INDICATOR_COLOR,
+        extent_width: INDICATOR_WIDTH,
+        more_extents: Vec::new(),
+        extent_numbers: false,
+        border_color: FRAME_BORDER_COLOR,
+        border_width: FRAME_BORDER_WIDTH,
+        bearing: 0.0,
+        pitch: 0.0,
+    }
+}
+
+/// A 100 × 80 mm page holding one element.
+fn page(at: (f64, f64, f64, f64), kind: ElementKind) -> (Layout, u32) {
+    let mut l = Layout::new("Page", 100.0, 80.0);
+    let id = l.add("It", at, kind);
+    (l, id)
+}
+
+fn off(at: (f64, f64, f64, f64), kind: ElementKind) -> Option<OffPage> {
+    let (l, id) = page(at, kind);
+    l.element(id).and_then(|e| element_off_page(&l, e))
+}
+
+#[test]
+fn an_element_inside_the_page_is_not_off_it() {
+    assert_eq!(off((10.0, 10.0, 50.0, 30.0), rectangle(Rgba::rgb(0, 0, 0), 1.0)), None);
+    assert_eq!(off((0.0, 0.0, 100.0, 80.0), rectangle(Rgba::TRANSPARENT, 1.0)), None, "the page's own box");
+    assert_eq!(off((10.0, 40.0, 90.0, 0.0), line(1.0, LineDir::Horizontal)), None);
+}
+
+#[test]
+fn a_line_past_the_right_edge_says_how_far() {
+    // A horizontal line 70.2 mm long from x 70: its square ends stop at its box's.
+    let o = off((70.0, 40.0, 70.2, 0.0), line(2.0, LineDir::Horizontal)).unwrap();
+    assert!(!o.whole && !o.frame);
+    assert_eq!(o.past, [0.0, 0.0, 70.0 + 70.2 - 100.0, 0.0]);
+    assert_eq!(
+        element_off_page_notice(&o),
+        format!(
+            "\"It\" ({}) runs 40.2 mm past the page's right edge, so an export cuts it there; move it inside the page or make it smaller",
+            o.id
+        )
+    );
+    // Its stroke runs along its direction only: a horizontal line in a box taller than the page
+    // is drawn across the box's middle.
+    assert_eq!(off((10.0, -50.0, 50.0, 180.0), line(1.0, LineDir::Horizontal)), None);
+    // A vertical one in that box runs off the top and the bottom.
+    let o = off((10.0, -50.0, 50.0, 180.0), line(1.0, LineDir::Vertical)).unwrap();
+    assert_eq!(o.past, [0.0, 50.0, 0.0, 50.0]);
+    assert!(element_off_page_notice(&o).contains("past the page's top edge and "), "{}", element_off_page_notice(&o));
+    assert!(element_off_page_notice(&o).contains("past its bottom edge"));
+}
+
+#[test]
+fn a_shapes_outline_counts_only_when_it_is_drawn() {
+    // Flush with the left edge: half a 4 pt outline lies past it.
+    let o = off((0.0, 10.0, 20.0, 20.0), rectangle(Rgba::rgb(0, 0, 0), 4.0)).unwrap();
+    assert!((o.past[0] - 2.0 * 25.4 / 72.0).abs() < 1e-9, "{:?}", o.past);
+    assert_eq!(off((0.0, 10.0, 20.0, 20.0), rectangle(Rgba::TRANSPARENT, 4.0)), None, "no outline drawn");
+    assert_eq!(off((0.0, 10.0, 20.0, 20.0), rectangle(Rgba::rgb(0, 0, 0), 0.0)), None, "a zero-width outline");
+}
+
+#[test]
+fn a_background_widens_the_box() {
+    let (mut l, id) = page((2.0, 10.0, 20.0, 20.0), ElementKind::north_arrow(0));
+    assert_eq!(l.element(id).and_then(|e| element_off_page(&l, e)), None);
+    if let Some(e) = l.element_mut(id) {
+        e.background = Some(Background { padding: 3.0, ..Background::filled(Rgba::rgb(255, 255, 255)) });
+    }
+    let o = l.element(id).and_then(|e| element_off_page(&l, e)).unwrap();
+    assert!((o.past[0] - 1.0).abs() < 1e-9, "{:?}", o.past);
+}
+
+#[test]
+fn an_element_wholly_off_the_page_is_left_out() {
+    let o = off((120.0, 10.0, 20.0, 20.0), rectangle(Rgba::TRANSPARENT, 0.0)).unwrap();
+    assert!(o.whole);
+    assert_eq!(
+        element_off_page_notice(&o),
+        format!("\"It\" ({}) is off the page, so an export leaves it out; move it onto the page", o.id)
+    );
+}
+
+#[test]
+fn a_map_frame_is_said_only_when_more_than_half_of_it_is_off() {
+    // A frame bleeding a little past the edge, as a full-page frame may.
+    assert_eq!(off((-2.0, -2.0, 104.0, 84.0), frame()), None);
+    assert_eq!(off((60.0, 10.0, 60.0, 40.0), frame()), None, "a third off");
+    let o = off((75.0, 10.0, 60.0, 40.0), frame()).unwrap();
+    assert!(o.frame && !o.whole);
+    assert!(element_off_page_notice(&o).starts_with("More than half of the map frame \"It\""), "{}", element_off_page_notice(&o));
+    assert!(off((200.0, 10.0, 60.0, 40.0), frame()).unwrap().whole);
+}
+
+#[test]
+fn hidden_texts_and_scale_bars_are_not_measured_by_their_box() {
+    let (mut l, id) = page((90.0, 10.0, 40.0, 10.0), rectangle(Rgba::TRANSPARENT, 0.0));
+    assert!(l.element(id).and_then(|e| element_off_page(&l, e)).is_some());
+    if let Some(e) = l.element_mut(id) {
+        e.visible = false;
+    }
+    assert_eq!(l.element(id).and_then(|e| element_off_page(&l, e)), None, "hidden: an export doesn't draw it");
+    // Their ink is measured instead (`text_losses`).
+    assert_eq!(off((90.0, 10.0, 40.0, 10.0), ElementKind::text("Title", 12.0, Rgba::rgb(0, 0, 0), false)), None);
+    assert_eq!(off((90.0, 10.0, 40.0, 10.0), ElementKind::scale_bar(0)), None);
+    // Not finite: no box to measure.
+    assert_eq!(off((f64::NAN, 10.0, 40.0, 10.0), rectangle(Rgba::TRANSPARENT, 0.0)), None);
+}
+
+#[test]
+fn the_counted_notice_names_up_to_ten() {
+    assert_eq!(elements_off_page_notice(&[]), None);
+    let mut l = Layout::new("Page", 100.0, 80.0);
+    for i in 0..12 {
+        l.add(&format!("Box {i}"), (95.0, 10.0, 20.0, 5.0), rectangle(Rgba::TRANSPARENT, 0.0));
+    }
+    l.add("Inside", (10.0, 10.0, 20.0, 5.0), rectangle(Rgba::TRANSPARENT, 0.0));
+    let off = elements_off_page(&l);
+    assert_eq!(off.len(), 12);
+    let note = elements_off_page_notice(&off).unwrap();
+    assert!(
+        note.starts_with("12 layout element(s) run past the page's edge, so an export cuts them there or leaves them out: Box 0 ("),
+        "{note}"
+    );
+    assert!(note.contains("Box 9 (") && !note.contains("Box 10 (") && note.contains(" and 2 more;"), "{note}");
+    let one = elements_off_page_notice(&off[..1]).unwrap();
+    assert!(
+        one.starts_with("1 layout element(s) runs past")
+            && one.ends_with("move it inside the page, make it smaller or make the page larger"),
+        "{one}"
+    );
+}
+
+#[test]
+fn a_length_is_given_to_a_tenth_and_never_as_nothing() {
+    assert_eq!(losses::mm(40.2), "40.2");
+    assert_eq!(losses::mm(40.0), "40");
+    assert_eq!(losses::mm(40.21), "40.3");
+    assert_eq!(losses::mm(0.02), "0.1");
+}
