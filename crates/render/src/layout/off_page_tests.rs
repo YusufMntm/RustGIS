@@ -134,7 +134,7 @@ fn the_counted_notice_names_up_to_ten() {
     assert_eq!(elements_off_page_notice(&[]), None);
     let mut l = Layout::new("Page", 100.0, 80.0);
     for i in 0..12 {
-        l.add(&format!("Box {i}"), (95.0, 10.0, 20.0, 5.0), rectangle(Rgba::TRANSPARENT, 0.0));
+        l.add(format!("Box {i}"), (95.0, 10.0, 20.0, 5.0), rectangle(Rgba::TRANSPARENT, 0.0));
     }
     l.add("Inside", (10.0, 10.0, 20.0, 5.0), rectangle(Rgba::TRANSPARENT, 0.0));
     let off = elements_off_page(&l);

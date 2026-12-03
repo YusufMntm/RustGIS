@@ -63,7 +63,7 @@ fn a_page_turned_under_its_elements_says_which_run_off_it() {
     s.run("layout.page", &json!({"orientation": "portrait"})).unwrap();
     let notes = off_page_notes(&s);
     assert_eq!(notes.len(), 1, "{notes:?}");
-    assert!(notes[0].text.starts_with(&format!("1 layout element(s) runs past the page's edge")), "{}", notes[0].text);
+    assert!(notes[0].text.starts_with("1 layout element(s) runs past the page's edge"), "{}", notes[0].text);
     assert!(notes[0].text.contains(&format!("Band ({wide})")), "{}", notes[0].text);
     // The same size again says nothing.
     s.notices.clear();
