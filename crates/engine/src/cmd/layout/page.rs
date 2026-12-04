@@ -41,6 +41,10 @@ fn say_page_off_page(s: &mut Session, li: usize) {
         .map(|e| e.id)
         .collect();
     for id in inked {
+        // One whose background is past the edge is listed already.
+        if off.iter().any(|o| o.id == id) {
+            continue;
+        }
         if let Some(loss) = text_fit_loss(s, li, id).filter(|loss| loss.off_page) {
             off.push(rustgis_render::layout::OffPage { id, name: loss.name, past: [0.0; 4], whole: false, frame: false });
         }

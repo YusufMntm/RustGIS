@@ -1054,11 +1054,6 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         // ink past the page's edge (#2703); a scale bar's labels move with it (#2581).
         say_text_fit(s, li, id, false);
     }
-    // A move, a resize, a wider stroke or background, or an element shown again, can take its box
-    // past the page's edge (#3389).
-    if shown || given(&["x", "y", "w", "h", "width", "dir", "background", "border", "length", "angle"]) {
-        say_off_page(s, li, id);
-    }
     if p.get("text").is_some_and(Value::is_string) {
         say_text_statistics(s, li, id);
     }
@@ -1092,6 +1087,21 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             profiles_follow_section(l, id, old.trim(), new);
         }
         l.fit_profiles();
+    }
+    // A move, a resize, a wider stroke, an outline or background that shows, or an element shown
+    // again, can take its box past the page's edge (#3389); a frame moved or resized takes its
+    // profiles there too.
+    let boxed = ["x", "y", "w", "h", "width", "dir", "head", "background", "border", "length", "angle"];
+    if shown || given(&boxed) || given(&["visible", "outline", "color"]) {
+        say_off_page(s, li, id);
+        if given(&["x", "y", "w", "h"]) {
+            let profiles: Vec<u32> = s.project.layouts.get(li).map_or_else(Vec::new, |l| {
+                l.elements.iter().filter(|e| matches!(&e.kind, ElementKind::Profile(pr) if pr.frame == id)).map(|e| e.id).collect()
+            });
+            for pid in profiles {
+                say_off_page(s, li, pid);
+            }
+        }
     }
     say_held(s, "Element Properties", held);
     if let Some(w) = font_told {

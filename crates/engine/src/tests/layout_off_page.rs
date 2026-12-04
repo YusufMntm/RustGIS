@@ -63,8 +63,8 @@ fn a_page_turned_under_its_elements_says_which_run_off_it() {
     s.run("layout.page", &json!({"orientation": "portrait"})).unwrap();
     let notes = off_page_notes(&s);
     assert_eq!(notes.len(), 1, "{notes:?}");
-    assert!(notes[0].text.starts_with("1 layout element(s) runs past the page's edge"), "{}", notes[0].text);
-    assert!(notes[0].text.contains(&format!("Band ({wide})")), "{}", notes[0].text);
+    assert!(notes[0].text.starts_with("1 layout element runs past the page's edge"), "{}", notes[0].text);
+    assert!(notes[0].text.contains(&format!("\"Band\" ({wide})")), "{}", notes[0].text);
     // The same size again says nothing.
     s.notices.clear();
     s.run("layout.page", &json!({"orientation": "portrait"})).unwrap();
@@ -92,10 +92,111 @@ fn an_export_says_what_it_cuts_at_the_edge_with_its_code_and_a_clean_one_does_no
             } else {
                 assert_eq!(coded.len(), 1, "{ext}: {:?}", s.notices);
                 let note = &coded[0].text;
-                assert!(note.starts_with("2 layout element(s) run past the page's edge"), "{ext}: {note}");
+                assert!(note.starts_with("2 layout elements run past the page's edge"), "{ext}: {note}");
                 assert!(note.contains(&format!("({a})")) && note.contains(&format!("({b})")), "{ext}: {note}");
             }
         }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Notices about element `id` past the page's edge.
+fn told_of(s: &Session, mark: u64, id: u64) -> Vec<String> {
+    s.notices_since(mark)
+        .iter()
+        .map(|n| n.text.clone())
+        .filter(|t| (t.contains("past the page's") || t.contains("off the page")) && t.contains(&format!("({id})")))
+        .collect()
+}
+
+#[test]
+fn an_element_shown_or_outlined_past_the_edge_is_told() {
+    let mut s = blank();
+    // Flush with the right edge: only an outline reaches past it.
+    let rect = s
+        .run("layout.addElement", &json!({"kind": "rectangle", "x": 100, "y": 10, "w": 20, "h": 20, "outline": "#00000000", "width": 4}))
+        .unwrap()["element"]
+        .as_u64()
+        .unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": rect, "outline": "#000000"})).unwrap();
+    assert_eq!(told_of(&s, mark, rect).len(), 1, "{:?}", s.notices);
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": rect, "outline": "#00000000"})).unwrap();
+    assert!(told_of(&s, mark, rect).is_empty(), "{:?}", s.notices);
+    // Hidden past the edge it isn't drawn; shown again, it is told.
+    s.run("layout.update", &json!({"element": rect, "x": 110, "visible": false})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": rect, "visible": true})).unwrap();
+    assert_eq!(told_of(&s, mark, rect).len(), 1, "{:?}", s.notices);
+}
+
+#[test]
+fn a_frame_and_its_profile_placed_or_moved_past_the_edge_are_told() {
+    let mut s = blank();
+    let mark = s.notice_mark();
+    let frame = s.run("layout.addFrame", &json!({"x": 100, "y": 10, "w": 60, "h": 40})).unwrap()["element"].as_u64().unwrap();
+    assert_eq!(told_of(&s, mark, frame).len(), 1, "{:?}", s.notices);
+    s.run("layout.update", &json!({"element": frame, "x": 10, "y": 10, "w": 60, "h": 40})).unwrap();
+    let l = &mut s.project.layouts[0];
+    let at = l.element(frame as u32).map(|e| (e.x, e.y, e.w, e.h)).unwrap();
+    let p = rustgis_map::layout::Profile::new(frame as u32, "A".into(), "DEM".into(), rustgis_map::layout::ProfileSide::Bottom);
+    let profile = u64::from(l.add("Profile", p.rect(at), rustgis_map::layout::ElementKind::Profile(p)));
+    // The frame moved to the page's foot takes its profile past it.
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": frame, "y": 48})).unwrap();
+    assert!(told_of(&s, mark, frame).is_empty(), "the frame is on the page: {:?}", s.notices);
+    assert_eq!(told_of(&s, mark, profile).len(), 1, "{:?}", s.notices);
+    // Its own thickness, too.
+    s.run("layout.update", &json!({"element": frame, "y": 10})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": profile, "thickness": 60})).unwrap();
+    assert_eq!(told_of(&s, mark, profile).len(), 1, "{:?}", s.notices);
+}
+
+#[test]
+fn a_series_a_report_and_a_region_say_what_they_cut() {
+    let mut s = Session::new(crate::sample::world_project());
+    let mut shops = rustgis_data::Dataset::new("Shops", rustgis_data::GeometryType::Point, Vec::new());
+    for x in [0.0, 1.0] {
+        shops.push(Some(rustgis_data::Geometry::Point(rustgis_data::Coord::new(x, 0.0))), Vec::new());
+    }
+    s.map_mut().add_dataset(shops);
+    s.run("layout.new", &json!({"name": "Sheet", "template": "map", "width": 120, "height": 90})).unwrap();
+    let li = s.project.layouts.len() - 1;
+    s.run("layout.series", &json!({"layer": "Shops"})).unwrap();
+    s.run("report.new", &json!({"layer": "Shops", "name": "R"})).unwrap();
+    s.run("report.existingTemplate", &json!({"report": "R", "layout": "Sheet", "end": true})).unwrap();
+    let rect = s.run("layout.addElement", &json!({"kind": "rectangle", "x": 100, "y": 10, "w": 40, "h": 20})).unwrap()["element"].clone();
+    let dir = std::env::temp_dir().join(format!("rustgis-3389-series-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let coded = |s: &Session, mark: u64| -> Vec<String> {
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedOffPage)).map(|n| n.text.clone()).collect()
+    };
+    for clean in [false, true] {
+        if clean {
+            s.run("layout.update", &json!({"element": rect, "x": 10})).unwrap();
+        }
+        // Every page of the series, said once.
+        let mark = s.notice_mark();
+        s.run("layout.export", &json!({"path": dir.join("pages.pdf"), "dpi": 24, "allPages": true})).unwrap();
+        let said = coded(&s, mark);
+        assert_eq!(said.len(), usize::from(!clean), "{said:?}");
+        // A report names the layout.
+        let mark = s.notice_mark();
+        s.run("report.export", &json!({"report": "R", "path": dir.join("report.pdf"), "dpi": 24})).unwrap();
+        let said = coded(&s, mark);
+        assert_eq!(said.len(), usize::from(!clean), "{said:?}");
+        if !clean {
+            assert!(said[0].starts_with("The report, layout \"Sheet\": 1 layout element runs past"), "{}", said[0]);
+        }
+        // A region says only what it shows.
+        let mark = s.notice_mark();
+        crate::cmd::layout::layout_png(&mut s, li, 24.0, Some([0.0, 0.0, 50.0, 50.0])).unwrap();
+        assert!(coded(&s, mark).is_empty(), "{:?}", coded(&s, mark));
+        let mark = s.notice_mark();
+        crate::cmd::layout::layout_png(&mut s, li, 24.0, Some([90.0, 0.0, 30.0, 50.0])).unwrap();
+        assert_eq!(coded(&s, mark).len(), usize::from(!clean), "{:?}", coded(&s, mark));
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

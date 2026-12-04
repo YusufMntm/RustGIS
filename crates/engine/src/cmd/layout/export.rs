@@ -402,16 +402,16 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     Ok(bytes)
 }
 
-/// Says that a page past the renderer's budget is drawn at a lower dpi than asked (#3463), as the
-/// approximation it is: once, whatever the pages of a series.
 /// Says the elements an export cuts at the page's edge or leaves out (#3389), in one counted
 /// notice with `dropped.off-page`, after `lead` (a report names its layout there).
 pub(crate) fn say_off_page_elements(s: &mut Session, off: &[rustgis_render::layout::OffPage], lead: &str) {
     if let Some(note) = rustgis_render::layout::elements_off_page_notice(off) {
-        s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedOffPage, format!("{lead}{note}")));
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedOffPage, format!("{lead}{note}").into());
     }
 }
 
+/// Says that a page past the renderer's budget is drawn at a lower dpi than asked (#3463), as the
+/// approximation it is: once, whatever the pages of a series.
 fn say_page_scale(s: &mut Session, note: Option<String>) {
     if let Some(note) = note {
         s.notify_loss(rustgis_data::loss::LossCode::ApproximatedResolution, note.into());

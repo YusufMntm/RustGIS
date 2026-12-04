@@ -824,10 +824,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   Resizing or turning the page (`layout.page`) names, in one notice, the texts and scale bars whose
   ink the new page cuts, with the other elements it leaves past its edge.
 - **Elements past the page's edge** (#3389): a line, shape, picture, legend, chart, table or other
-  element whose drawn box (its outline, and its background with the padding, included) crosses the
-  page's edge is cut there by every export, and one wholly off the page is left out.
-  `layout.addElement`, `layout.duplicateElement`, and `layout.update` when it moves, resizes,
-  widens or shows one, say how far past which edge it runs (`"Rule" (7) runs 40.2 mm past the
+  element whose drawn box (its outline or arrowheads, and its background with the padding,
+  included) crosses the page's edge is cut there by every export, and one wholly off the page is
+  left out; a text's or scale bar's background counts too. `layout.addElement`,
+  `layout.addFrame`, `layout.duplicateElement`, and `layout.update` when it moves, resizes, widens,
+  outlines or shows one (a frame's profiles moving with it), say how far past which edge it runs (`"Rule" (7) runs 40.2 mm past the
   page's right edge…`) or that it is off the page; a smaller or turned page (`layout.page`) names
   those it leaves past its edge. A map frame is said only when more than half of it is off the
   page, as a frame may bleed past the edge on purpose. PNG, PDF and SVG exports, a map series and a

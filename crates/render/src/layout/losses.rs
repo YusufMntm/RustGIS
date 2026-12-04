@@ -1,7 +1,7 @@
 //! What a page's texts lose: cut lines, boxes off the page, and the notices that say so.
 
 use super::*;
-use rustgis_map::layout::{Element, LineDir};
+use rustgis_map::layout::{Element, LineDir, LineHead};
 
 /// Visible text elements (and legend and colorbar titles) whose ink crosses the page boundary,
 /// or whose lines the text renderer omits at its box's vertical limit or its 200-line limit.
@@ -498,50 +498,78 @@ pub struct OffPage {
 }
 
 /// The box element `e` draws in, in millimetres from the page's top left (`x0, y0, x1, y1`): a
-/// line's stroke along its direction (its ends square, as it is drawn), a shape's or a frame's box
-/// grown by half its outline, and its background's box (#2257), padding and half its outline
-/// included. `None` when it has no finite box. A line's arrowheads are taken to lie within its box.
+/// line's stroke along its direction (its ends butt, as it is drawn) and its arrowheads, a shape's
+/// or a frame's box grown by half its outline, and its background's box (#2257), padding and half
+/// its outline included. A text's or a scale bar's own ink is measured where it is laid out
+/// ([`off_page_notice`]), so only its background counts here. `None` when it has no finite box, or
+/// for a text or scale bar without a background.
 fn drawn_box(e: &Element) -> Option<(f64, f64, f64, f64)> {
     let half = |pt: f64| if pt.is_finite() { pt.max(0.0) * MM_PER_PT / 2.0 } else { 0.0 };
     let (x0, y0, x1, y1) = (e.x, e.y, e.x + e.w, e.y + e.h);
     let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
     let own = match &e.kind {
-        ElementKind::Line { width, dir, .. } => {
-            let s = half(*width);
-            match dir {
-                // Its ends are square and stop at the box's: only across it does the stroke reach
+        ElementKind::Text { .. } | ElementKind::ScaleBar { .. } => None,
+        ElementKind::Line { width, dir, head, .. } => {
+            // A head is a triangle as wide as 0.45 of its length either side of the line (at least
+            // the stroke's width), its length growing with the width but never past 40% of the
+            // line, as the line is drawn.
+            let heads = match head {
+                LineHead::None => 0.0,
+                LineHead::Start | LineHead::End => 1.0,
+                LineHead::Both => 2.0,
+            };
+            let w = if width.is_finite() { width.max(0.0) } else { 0.0 };
+            let head_half = if heads > 0.0 {
+                let len = (e.w * e.w + e.h * e.h).sqrt();
+                let along = match dir {
+                    LineDir::Horizontal => e.w.abs(),
+                    LineDir::Vertical => e.h.abs(),
+                    LineDir::Falling | LineDir::Rising => len,
+                };
+                let head_len = ((6.0 + 2.5 * w) * MM_PER_PT).min(along * 0.4 / heads);
+                (head_len * 0.45).max(w * MM_PER_PT)
+            } else {
+                0.0
+            };
+            let s = half(*width).max(head_half);
+            Some(match dir {
+                // Its ends butt and stop at the box's: only across it do the stroke and heads reach
                 // past.
                 LineDir::Horizontal => (x0, cy - s, x1, cy + s),
                 LineDir::Vertical => (cx - s, y0, cx + s, y1),
                 LineDir::Falling | LineDir::Rising => (x0 - s, y0 - s, x1 + s, y1 + s),
-            }
+            })
         }
         ElementKind::Rectangle { outline, width, .. } | ElementKind::Ellipse { outline, width, .. } => {
             let s = if outline.a() > 0 { half(*width) } else { 0.0 };
-            (x0 - s, y0 - s, x1 + s, y1 + s)
+            Some((x0 - s, y0 - s, x1 + s, y1 + s))
         }
         ElementKind::MapFrame { border_color, border_width, .. } => {
             let s = if border_color.a() > 0 { half(*border_width) } else { 0.0 };
-            (x0 - s, y0 - s, x1 + s, y1 + s)
+            Some((x0 - s, y0 - s, x1 + s, y1 + s))
         }
-        _ => (x0, y0, x1, y1),
+        _ => Some((x0, y0, x1, y1)),
     };
     // A background fills the element's box and its padding, its outline centred on that edge.
-    let drawn = match e.background {
-        Some(b) => {
-            let pad = if b.padding.is_finite() { b.padding.max(0.0) } else { 0.0 };
-            let back = pad + if b.width > 0.0 && b.outline.a() > 0 { half(b.width) } else { 0.0 };
-            (own.0.min(x0 - back), own.1.min(y0 - back), own.2.max(x1 + back), own.3.max(y1 + back))
-        }
-        None => own,
+    let back = e.background.map(|b| {
+        let pad = if b.padding.is_finite() { b.padding.max(0.0) } else { 0.0 };
+        let grow = pad + if b.width > 0.0 && b.outline.a() > 0 { half(b.width) } else { 0.0 };
+        (x0 - grow, y0 - grow, x1 + grow, y1 + grow)
+    });
+    let drawn = match (own, back) {
+        (Some(o), Some(b)) => (o.0.min(b.0), o.1.min(b.1), o.2.max(b.2), o.3.max(b.3)),
+        (Some(o), None) => o,
+        (None, Some(b)) => b,
+        (None, None) => return None,
     };
     [drawn.0, drawn.1, drawn.2, drawn.3].iter().all(|v| v.is_finite()).then_some(drawn)
 }
 
 /// Whether element `e` of `layout` runs off the page, and how far ([`OffPage`]): `None` when it
-/// doesn't, when it is hidden (an export doesn't draw it), or when it is a text or a scale bar.
+/// doesn't, or when it is hidden (an export doesn't draw it). A text or a scale bar is measured by
+/// its background only ([`drawn_box`]).
 pub fn element_off_page(layout: &Layout, e: &Element) -> Option<OffPage> {
-    if !e.visible || matches!(e.kind, ElementKind::Text { .. } | ElementKind::ScaleBar { .. }) {
+    if !e.visible {
         return None;
     }
     let (x0, y0, x1, y1) = drawn_box(e)?;
@@ -606,13 +634,13 @@ pub fn elements_off_page_notice(off: &[OffPage]) -> Option<String> {
     if off.is_empty() {
         return None;
     }
-    let mut names = off.iter().take(10).map(|o| format!("{} ({})", o.name, o.id)).collect::<Vec<_>>().join(", ");
+    let mut names = off.iter().take(10).map(|o| format!("\"{}\" ({})", o.name, o.id)).collect::<Vec<_>>().join(", ");
     if off.len() > 10 {
         names.push_str(&format!(" and {} more", off.len() - 10));
     }
     let n = off.len();
-    let (they, are) = if n == 1 { ("it", "runs") } else { ("them", "run") };
+    let (counted, they) = if n == 1 { ("1 layout element runs".to_string(), "it") } else { (format!("{n} layout elements run"), "them") };
     Some(format!(
-        "{n} layout element(s) {are} past the page's edge, so an export cuts {they} there or leaves {they} out: {names}; move {they} inside the page, make {they} smaller or make the page larger"
+        "{counted} past the page's edge, so an export cuts {they} there or leaves {they} out: {names}; move {they} inside the page, make {they} smaller or make the page larger"
     ))
 }

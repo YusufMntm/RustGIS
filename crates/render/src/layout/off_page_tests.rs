@@ -1,7 +1,9 @@
 //! Elements whose drawn box runs past the page's edge (#3389).
 
 use super::*;
-use rustgis_map::layout::{Background, FRAME_BORDER_COLOR, FRAME_BORDER_WIDTH, FrameShape, INDICATOR_COLOR, INDICATOR_WIDTH, LineDir};
+use rustgis_map::layout::{
+    Background, FRAME_BORDER_COLOR, FRAME_BORDER_WIDTH, FrameShape, INDICATOR_COLOR, INDICATOR_WIDTH, LineDir, LineHead,
+};
 
 fn line(width: f64, dir: LineDir) -> ElementKind {
     ElementKind::Line { color: Rgba::rgb(0, 0, 0), width, dir, head: Default::default(), dash: None }
@@ -52,7 +54,7 @@ fn an_element_inside_the_page_is_not_off_it() {
 
 #[test]
 fn a_line_past_the_right_edge_says_how_far() {
-    // A horizontal line 70.2 mm long from x 70: its square ends stop at its box's.
+    // A horizontal line 70.2 mm long from x 70: its butt ends stop at its box's.
     let o = off((70.0, 40.0, 70.2, 0.0), line(2.0, LineDir::Horizontal)).unwrap();
     assert!(!o.whole && !o.frame);
     assert_eq!(o.past, [0.0, 0.0, 70.0 + 70.2 - 100.0, 0.0]);
@@ -125,6 +127,15 @@ fn hidden_texts_and_scale_bars_are_not_measured_by_their_box() {
     // Their ink is measured instead (`text_losses`).
     assert_eq!(off((90.0, 10.0, 40.0, 10.0), ElementKind::text("Title", 12.0, Rgba::rgb(0, 0, 0), false)), None);
     assert_eq!(off((90.0, 10.0, 40.0, 10.0), ElementKind::scale_bar(0)), None);
+    // Their background is drawn in their box, though, and measured by it.
+    for kind in [ElementKind::text("Title", 12.0, Rgba::rgb(0, 0, 0), false), ElementKind::scale_bar(0)] {
+        let (mut l, id) = page((90.0, 10.0, 40.0, 10.0), kind);
+        if let Some(e) = l.element_mut(id) {
+            e.background = Some(Background::filled(Rgba::rgb(255, 255, 255)));
+        }
+        let o = l.element(id).and_then(|e| element_off_page(&l, e)).unwrap();
+        assert!((o.past[2] - 30.0).abs() < 1e-9, "{:?}", o.past);
+    }
     // Not finite: no box to measure.
     assert_eq!(off((f64::NAN, 10.0, 40.0, 10.0), rectangle(Rgba::TRANSPARENT, 0.0)), None);
 }
@@ -141,14 +152,13 @@ fn the_counted_notice_names_up_to_ten() {
     assert_eq!(off.len(), 12);
     let note = elements_off_page_notice(&off).unwrap();
     assert!(
-        note.starts_with("12 layout element(s) run past the page's edge, so an export cuts them there or leaves them out: Box 0 ("),
+        note.starts_with("12 layout elements run past the page's edge, so an export cuts them there or leaves them out: \"Box 0\" ("),
         "{note}"
     );
-    assert!(note.contains("Box 9 (") && !note.contains("Box 10 (") && note.contains(" and 2 more;"), "{note}");
+    assert!(note.contains("\"Box 9\" (") && !note.contains("\"Box 10\" (") && note.contains(" and 2 more;"), "{note}");
     let one = elements_off_page_notice(&off[..1]).unwrap();
     assert!(
-        one.starts_with("1 layout element(s) runs past")
-            && one.ends_with("move it inside the page, make it smaller or make the page larger"),
+        one.starts_with("1 layout element runs past") && one.ends_with("move it inside the page, make it smaller or make the page larger"),
         "{one}"
     );
 }
@@ -159,4 +169,20 @@ fn a_length_is_given_to_a_tenth_and_never_as_nothing() {
     assert_eq!(losses::mm(40.0), "40");
     assert_eq!(losses::mm(40.21), "40.3");
     assert_eq!(losses::mm(0.02), "0.1");
+}
+
+#[test]
+fn an_arrowheads_width_counts_across_its_line() {
+    let arrow = |head| ElementKind::Line { color: Rgba::rgb(0, 0, 0), width: 1.0, dir: LineDir::Horizontal, head, dash: None };
+    // 1 mm below the bottom edge: a plain 1 pt stroke reaches 0.18 mm, inside.
+    assert_eq!(off((10.0, 78.0, 50.0, 2.0), arrow(LineHead::None)), None);
+    // A head is (6 + 2.5) pt long and 0.45 of that either side: 1.35 mm past the line's middle.
+    let o = off((10.0, 78.0, 50.0, 2.0), arrow(LineHead::End)).unwrap();
+    let half = 8.5 * 25.4 / 72.0 * 0.45;
+    assert!((o.past[3] - (half - 1.0)).abs() < 1e-9, "{:?}", o.past);
+    assert_eq!(o.past[2], 0.0, "its tip is the line's end");
+    // On a 2 mm line along the bottom edge a head is no longer than 40% of it (0.4 mm each), so
+    // its width is the stroke's (1 pt) at least.
+    let o = off((10.0, 79.5, 2.0, 1.0), arrow(LineHead::Both)).unwrap();
+    assert!((o.past[3] - 25.4 / 72.0).abs() < 1e-9, "{:?}", o.past);
 }
