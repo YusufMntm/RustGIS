@@ -22,7 +22,7 @@ use crate::theme::c32;
 
 /// How far past its band each picture reaches on every side, as a fraction of its size: the map
 /// can move this far before the drape is drawn again.
-const MARGIN: f64 = 0.3;
+const MARGIN: f64 = render::TILT_DRAPE_MARGIN;
 /// Zooming in past this factor of the drape's scale draws it again, sharper.
 const MAX_ZOOM_IN: f64 = 2.0;
 /// Seconds between drawing the drape again for tiles that have arrived meanwhile.
