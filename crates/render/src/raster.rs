@@ -577,6 +577,14 @@ fn draw_in_place_region(
             }
         }
     }
+    if band.is_some() {
+        if pending {
+            return Ok(true);
+        }
+        if failed {
+            return Err("some of its tiles couldn't be read".into());
+        }
+    }
     // Across a whole turn's seam, the strip from its first column (east of the seam) and the one to
     // its last (west of it) drawn as one part, so a cell at the seam sees the cells across it, as
     // the image read whole does (#3345).
@@ -588,14 +596,6 @@ fn draw_in_place_region(
         },
         (a, b) => a.into_iter().chain(b).flatten().collect(),
     };
-    if band.is_some() {
-        if pending {
-            return Ok(true);
-        }
-        if failed {
-            return Err("some of its tiles couldn't be read".into());
-        }
-    }
     if parts.is_empty() {
         if band.is_none() {
             whole(pm);
@@ -657,9 +657,14 @@ fn draw_in_place_region(
 /// part: `west`, which ends at the grid's last column, then `east`, which starts at its first, so
 /// the part runs on past 360° and each cell at the seam has the cells across it as neighbours
 /// ([`Raster::wrap_col`] places its columns past the turn). `None` when they don't meet at the
-/// seam, a turn apart (a grid not exactly one turn wide), or don't hold the same rows and bands.
+/// seam, a turn apart (a grid not exactly one turn wide), or don't hold the same rows and bands
+/// (they are read from the same rows and bands, so only a grid that isn't one turn gets here), or
+/// the copy can't be allocated: the strips are then drawn apart, as before, which loses nothing
+/// but the neighbours across the seam, so nothing is said.
 ///
-/// Holds a copy of both strips (the part read for the view), which the strips are then dropped for.
+/// Holds a copy of both strips while it joins them, so twice the part read for the view (each strip
+/// is at most what [`rustgis_tiles::cog::raster::fits`] allows), until the strips are dropped; not
+/// a multiple of the layer.
 fn joined_at_seam(west: &Raster, east: &Raster) -> Option<Raster> {
     let (gw, ge) = (&west.transform, &east.transform);
     // How far the east strip's west edge, a turn on, lies from the west strip's east edge.
@@ -679,10 +684,16 @@ fn joined_at_seam(west: &Raster, east: &Raster) -> Option<Raster> {
     let (ww, we, h) = (west.width as usize, east.width as usize, west.height as usize);
     let mut bands = Vec::with_capacity(west.bands.len());
     for (a, b) in west.bands.iter().zip(&east.bands) {
-        if ww == 0 || we == 0 || a.data.len() != ww * h || b.data.len() != we * h {
+        if ww == 0 || we == 0 || a.data.len() != ww.checked_mul(h)? || b.data.len() != we.checked_mul(h)? {
             return None;
         }
-        bands.push(a.data.chunks_exact(ww).zip(b.data.chunks_exact(we)).flat_map(|(l, r)| l.iter().chain(r).copied()).collect());
+        let mut joined: Vec<f32> = Vec::new();
+        joined.try_reserve_exact(a.data.len().checked_add(b.data.len())?).ok()?;
+        for (l, r) in a.data.chunks_exact(ww).zip(b.data.chunks_exact(we)) {
+            joined.extend_from_slice(l);
+            joined.extend_from_slice(r);
+        }
+        bands.push(joined);
     }
     // Built anew, as a window is read, so its extent is the joined part's.
     let mut joined = Raster::unmeasured(
@@ -1153,7 +1164,10 @@ impl<'a> WaterCells<'a> {
     fn new(water: &'a Water, r: &Raster, grid: &[Option<(f64, f64)>]) -> WaterCells<'a> {
         let (mut c0, mut r0, mut c1, mut r1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         for (c, row) in grid.iter().flatten() {
-            (c0, r0, c1, r1) = (c0.min(*c), r0.min(*row), c1.max(*c), r1.max(*row));
+            // In the raster's columns, a part of a whole turn's a turn on (#3345), as each pixel is
+            // read.
+            let c = if r.full_turn_width().is_none() { r.wrap_col(*c) } else { *c };
+            (c0, r0, c1, r1) = (c0.min(c), r0.min(*row), c1.max(c), r1.max(*row));
         }
         let clamp = |v: f64, n: u32| if v.is_finite() { (v.floor() as i64).clamp(0, i64::from(n)) } else { 0 };
         let (c0, c1) = (clamp(c0 - 2.0, r.width), clamp(c1 + 3.0, r.width));
@@ -1271,7 +1285,10 @@ impl FlatMeans {
 fn cells_reached(r: &Raster, grid: &[Option<(f64, f64)>], wrap_width: Option<i64>, margin: (i64, i64)) -> ((i64, i64), (i64, i64)) {
     let (mut c0, mut r0, mut c1, mut r1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for (c, row) in grid.iter().flatten() {
-        (c0, r0, c1, r1) = (c0.min(*c), r0.min(*row), c1.max(*c), r1.max(*row));
+        // A part of a whole turn (#3345) has its columns a turn on ([`Raster::wrap_col`]), as each
+        // pixel is read; a whole turn reaches past its edges below.
+        let c = if wrap_width.is_none() { r.wrap_col(*c) } else { *c };
+        (c0, r0, c1, r1) = (c0.min(c), r0.min(*row), c1.max(c), r1.max(*row));
     }
     let (w, h) = (i64::from(r.width), i64::from(r.height));
     let edge = |v: f64, lo: i64, hi: i64| if v.is_finite() { (v.floor() as i64).clamp(lo, hi) } else { 0 };

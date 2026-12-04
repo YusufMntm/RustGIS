@@ -900,7 +900,8 @@ pub struct Example {
     /// A whole turn (#3345): from this longitude (0 for a grid stored 0–360°, −180 for one stored
     /// −180–180°) at 90° N, over 360° × 180°. Each pixel holds the value of the column the same
     /// place has in a grid stored from 0°, so grids stored from either longitude show the same
-    /// places alike, and a `size` that is a multiple of 256 runs on across the seam unbroken.
+    /// places alike. Byte values repeat every 256 columns, so a `size` that is a multiple of 256
+    /// adds no step of its own at the seam (signed bytes repeat every 100 instead).
     pub global: Option<f64>,
 }
 

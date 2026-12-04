@@ -36419,26 +36419,32 @@ fn flat_ground_detail_read_in_place_has_no_step_at_the_views_edges() {
 
 /// A whole-turn GeoTIFF stored from 0 to 360°, read in place and seen across its seam zoomed in
 /// past its overview (#3345), is drawn as the same places stored from −180°, whose middle the view
-/// is: the strip each side of the seam sees the other, so its light, bilinear sampling and flat
-/// ground's detail draw no line along it.
+/// is: the strip each side of the seam sees the other, so its light, bilinear sampling, flat
+/// ground's detail and generalisation draw no line along it, and the generalised relief isn't flat.
 #[test]
 fn a_whole_turn_read_in_place_draws_no_line_along_its_seam() {
     use rustgis_data::raster::cog::{Example, example_with};
     let tif = std::env::temp_dir().join(format!("rustgis-seam-in-place-{}.tif", std::process::id()));
-    let drawn = |west: f64, flats: &Value| {
-        let (base, _) = serve_ranges(example_with(&Example { size: 2048, tile: 256, global: Some(west), ..Example::default() }));
+    let drawn = |west: f64, size: u32, relief: &Value| {
+        let (base, _) = serve_ranges(example_with(&Example { size, tile: 256, global: Some(west), ..Example::default() }));
         let mut s = Session::new(Project::default());
         s.run("layer.addUrl", &json!({"url": format!("{base}/world.tif")})).unwrap();
-        s.run("raster.symbology", &json!({"type": "shadedRelief", "flats": flats})).unwrap();
-        // About 9° across 0° longitude, at 8 km a pixel: finer than the file's 0.18° (20 km).
+        let mut p = json!({"type": "shadedRelief"});
+        p.as_object_mut().unwrap().extend(relief.as_object().unwrap().clone());
+        s.run("raster.symbology", &p).unwrap();
+        // About 9° across 0° longitude, at 8 km a pixel: finer than the file's cells (0.18°, about
+        // 20 km, at 2048 columns; 10 km at 4096).
         s.map_mut().camera.center = rustgis_geom::lonlat_to_merc(rustgis_geom::Coord::new(0.0, 10.0));
         s.map_mut().camera.res = 8000.0;
         s.view_size = (128.0, 128.0);
         s.run("share.exportMap", &json!({"path": tif.to_string_lossy(), "width": 128, "height": 128})).unwrap();
         rustgis_data::raster::geotiff::read(std::io::Cursor::new(std::fs::read(&tif).unwrap()), "view").unwrap()
     };
-    for flats in [json!(false), json!({"amount": 1, "size": 6})] {
-        let (across, whole) = (drawn(0.0, &flats), drawn(-180.0, &flats));
+    // The light alone, flat ground's detail (#3143), and a generalisation of about a cell (#3145),
+    // whose blocks are then single cells, laid out alike in both windows.
+    for (size, relief) in [(2048, json!({})), (2048, json!({"flats": {"amount": 1, "size": 6}})), (4096, json!({"generalize": 10000}))] {
+        let flats = &relief;
+        let (across, whole) = (drawn(0.0, size, &relief), drawn(-180.0, size, &relief));
         assert_eq!((across.width, across.height), (whole.width, whole.height));
         let n = (across.width * across.height) as usize;
         // Drawn otherwise, by column.
