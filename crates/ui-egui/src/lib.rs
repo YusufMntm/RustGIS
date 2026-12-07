@@ -298,6 +298,14 @@ pub const SCRIPT_PICK: &str = "\u{1}script:";
 /// request still waiting, does.
 pub const MARKER_PICK: &str = "\u{1}marker:";
 
+/// The answer, alone and with no file name after it, of a picker whose files the shell puts in
+/// the inbox unmarked (a RustGIS item, a picture, Open, Add Data) when it closed with no file:
+/// cancelled, or none of its files read. It ends that picker's request: the command waiting for
+/// its file (`UiState::pending_open`) and the picture waiting for its image, so a file dropped
+/// later opens as its own type. The files such a picker returns stay unmarked, as they are
+/// opened as a dropped file is when nothing waits for one.
+pub const OPEN_PICK: &str = "\u{1}open:";
+
 /// Starts the name of a picture the shell's `"assistantPicture"` picker put in the inbox: it is
 /// attached to the AI Assistant's next message, not opened on the map.
 pub const ASSISTANT_PICK: &str = "\u{1}assistantPicture:";
@@ -3057,7 +3065,8 @@ impl RustGisApp {
     /// ([`TOOL_FILE_PICK`]) goes to the Tools pane. Source-CRS picks carry [`SHAPEFILE_PICK`];
     /// shortcut picks carry [`SHORTCUT_PICK`] and open the validated merge preview; script picks
     /// carry [`SCRIPT_PICK`] and open in the Script pane; marker picks carry [`MARKER_PICK`] and
-    /// become the waiting marker's image; DXF picks carry [`DXF_PICK`] and open Import DXF.
+    /// become the waiting marker's image; DXF picks carry [`DXF_PICK`] and open Import DXF. A
+    /// bare [`OPEN_PICK`] ends the request of a picker that closed with no file.
     pub fn open_picked(&mut self, name: &str, bytes: &[u8]) -> Result<Value, String> {
         if name.starts_with(SHORTCUT_PICK) {
             return shortcutfile::picked(self, bytes);
@@ -3081,6 +3090,15 @@ impl RustGisApp {
                 Some(marker) if !name.is_empty() => marker.apply(self, bytes),
                 _ => Ok(Value::Null),
             };
+        }
+        if let Some(name) = name.strip_prefix(OPEN_PICK) {
+            // An answer with no name is a picker closed with no file: what waited for it ends.
+            // No shell sends a name after it; one is opened as an unmarked file would be.
+            if name.is_empty() {
+                self.end_open_request();
+                return Ok(Value::Null);
+            }
+            return self.open_bytes(name, bytes);
         }
         if let Some(name) = name.strip_prefix(TOOL_FILE_PICK) {
             panes::received_file(self, name, bytes);
@@ -3135,7 +3153,7 @@ impl RustGisApp {
         match name.strip_prefix(DELIMITED_PICK) {
             // A cancelled picker opens nothing; its request's options end with it. No shell sends
             // a bare `DELIMITED_PICK` now (the web's `read_together` and the phone's `waits` answer
-            // only DXF and marker requests), but without this arm an empty name would fall through
+            // only DXF and marker requests, and the web's unmarked ones with `OPEN_PICK`), but without this arm an empty name would fall through
             // to `open_bytes_with("")`. It clears `pending_csv` whatever it holds, so a shell that
             // sends it must not race a newer Add Delimited Text request.
             Some("") => {
@@ -3148,6 +3166,15 @@ impl RustGisApp {
             },
             None => self.open_bytes(name, bytes),
         }
+    }
+
+    /// Ends the request of a picker that returns its files unmarked ([`OPEN_PICK`]): the command
+    /// waiting for its file and the picture waiting for its image, as the desktop's cancelled
+    /// dialog leaves neither. A later drop then opens as its own type.
+    fn end_open_request(&mut self) {
+        self.ui.pending_open = None;
+        self.ui.pending_picture = None;
+        self.ui.pending_layout_picture = false;
     }
 
     /// Gives Add Data from contents (`p`) the QGIS style picked with its file ([`pair_picked_styles`]).
@@ -12773,6 +12800,67 @@ mod peer_output_tests {
             assert_ne!(h.state().session.map().name, "Unsaved Map", "{file}: project should be replaced after Don't Save");
             assert_eq!(h.state().ui.web_file.as_deref(), expected_web_file, "{file}: web_file after deferred replacement");
         }
+    }
+
+    /// A browser picker that waits with a command for its file (every `ui.openItem` kind, a
+    /// thumbnail, a report's layout, a presentation's picture), closed with no file, is answered
+    /// with a bare [`OPEN_PICK`]: the command no longer waits, so a GeoTIFF dropped next is added
+    /// as a raster rather than handed to it. A file picked while it waits still goes to it.
+    #[test]
+    fn a_cancelled_picker_leaves_the_next_drop_to_its_own_type() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("terrain", 2, 2, vec![vec![0.0, 1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let tif = geotiff::write(&r, 0).unwrap();
+        let inbox: Inbox = Default::default();
+        let mut app = RustGisApp::with_sample();
+        app.services.open_async = Some(Box::new(|_| {}));
+        app.services.inbox = Some(inbox.clone());
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 860.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.step();
+        let mut requests: Vec<(String, Value)> =
+            OPEN_ITEMS.iter().map(|(kind, ..)| ("ui.openItem".into(), json!({"kind": kind}))).collect();
+        requests.extend([
+            ("ui.importThumbnail".to_string(), json!({})),
+            ("ui.importThumbnail".to_string(), json!({"map": true})),
+            ("ui.reportLayoutFile".to_string(), json!({})),
+            ("ui.presentationPicture".to_string(), json!({})),
+        ]);
+        for (n, (id, p)) in requests.iter().enumerate() {
+            h.state_mut().run(id, p.clone()).unwrap();
+            let waiting = h.state().ui.pending_open;
+            assert!(waiting.is_some(), "{id} {p}: waits with its command");
+            inbox.lock().unwrap().push((OPEN_PICK.to_string(), Vec::new()));
+            h.step();
+            assert_eq!(h.state().ui.pending_open, None, "{id} {p}: the cancel ends the request");
+            let name = format!("terrain{n}");
+            inbox.lock().unwrap().push((format!("{name}.tif"), tif.clone()));
+            h.step();
+            let added = h.state().session.map().layer_by_name(&name).map(|l| l.is_raster());
+            assert_eq!(added, Some(true), "{id} {p}: the drop after {waiting:?}'s cancel is added as a raster");
+        }
+        // Picked while the request waits, the file goes to its command, whatever its type: the
+        // tone curve takes the GeoTIFF (and refuses it), and no layer is added.
+        h.state_mut().run("ui.openItem", json!({"kind": "toneCurve"})).unwrap();
+        let layers = h.state().session.map().layers.len();
+        inbox.lock().unwrap().push(("picked.tif".into(), tif.clone()));
+        h.step();
+        assert_eq!(h.state().ui.pending_open, None, "the picked file answered the request");
+        assert_eq!(h.state().session.map().layers.len(), layers, "the picked file went to Photoshop curves, not Add Data");
+        // A picture waiting for its image ends with the cancel too, as the desktop's does.
+        h.state_mut().ui.pending_picture =
+            Some(vec![rustgis_engine::geom::Coord::new(0.0, 0.0), rustgis_engine::geom::Coord::new(1.0, 1.0)]);
+        h.state_mut().run("ui.addPicture", json!({})).unwrap();
+        inbox.lock().unwrap().push((OPEN_PICK.to_string(), Vec::new()));
+        h.step();
+        assert!(h.state().ui.pending_picture.is_none() && h.state().ui.pending_open.is_none());
     }
 
     /// A QGIS style picked or dropped together with a file of its base name (web, #882 piece 15) is

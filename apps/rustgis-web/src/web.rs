@@ -463,7 +463,7 @@ impl eframe::App for WebShell {
         if !files.is_empty() {
             let (inbox, notes, ctx) = (self.inbox.clone(), self.notes.clone(), ctx.clone());
             wasm_bindgen_futures::spawn_local(async move {
-                read_together(files, "", &inbox, notes).await;
+                let _ = read_together(files, "", &inbox, notes).await;
                 ctx.request_repaint();
             });
         }
@@ -489,7 +489,8 @@ impl eframe::App for WebShell {
 
 /// Reads files picked or dropped together into the inbox, all at once, each Shapefile's loose
 /// parts zipped into one (`gather_shapefiles`) so it opens as a layer; `mark` starts each name.
-async fn read_together(mut files: Vec<web_sys::File>, mark: &str, inbox: &Inbox, notes: Notes) {
+/// Returns whether any file was put in the inbox.
+async fn read_together(mut files: Vec<web_sys::File>, mark: &str, inbox: &Inbox, notes: Notes) -> bool {
     let mut read = Vec::new();
     // The assistant's pictures: no more are read than a message takes, and those left out, or
     // too large, are said once each kind.
@@ -563,7 +564,9 @@ async fn read_together(mut files: Vec<web_sys::File>, mark: &str, inbox: &Inbox,
     }
     let (read, problems) = rustgis_ui_egui::rustgis_engine::data::io::gather_shapefiles(read);
     notes.lock().unwrap_or_else(|e| e.into_inner()).extend(problems.into_iter().map(|p| (p, true)));
+    let any = !read.is_empty();
     inbox.lock().unwrap_or_else(|e| e.into_inner()).extend(read.into_iter().map(|(name, bytes)| (format!("{mark}{name}"), bytes)));
+    any
 }
 
 /// A pull request preview (`<meta name="rustgis-preview">`, added by the workflow that publishes
@@ -1450,7 +1453,15 @@ fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, e
             wasm_bindgen_futures::spawn_local(async move {
                 let files: Vec<rfd::FileHandle> =
                     if many { dialog.pick_files().await.unwrap_or_default() } else { dialog.pick_file().await.into_iter().collect() };
-                read_together(files.iter().map(|f| f.inner().clone()).collect(), &mark, &inbox, notes).await;
+                let any = read_together(files.iter().map(|f| f.inner().clone()).collect(), &mark, &inbox, notes).await;
+                // A picker whose files go unmarked (an item, a picture, Open), cancelled or with
+                // none of its files read, ends its request: the command waiting for its file
+                // isn't left to take the next file dropped. The browser's `cancel` event ends the
+                // pick with no files; where a browser never sends it, nothing is answered, and
+                // the next picker's request replaces the waiting one.
+                if !any && mark.is_empty() {
+                    inbox.lock().unwrap_or_else(|e| e.into_inner()).push((rustgis_ui_egui::OPEN_PICK.to_string(), Vec::new()));
+                }
                 ctx.request_repaint();
             });
         })),
