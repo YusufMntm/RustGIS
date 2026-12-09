@@ -202,3 +202,166 @@ fn case_only_rename_of_a_shared_name_leaves_legend_settings_and_says_nothing() {
     assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
     assert_eq!(saved(&s, legend), before);
 }
+
+#[test]
+fn copying_class_labels_past_the_limit_keeps_old_and_notifies() {
+    let limit = rustgis_map::layout::MAX_LEGEND_LABELS;
+    let over = limit / 2 + 100;
+    let (mut s, legend, cities, _) = shared_rivers();
+    let own: std::collections::BTreeMap<String, String> = (0..over).map(|i| (format!("c{i}"), format!("Label {i}"))).collect();
+    let el = s.project.layouts[0].elements.iter_mut().find(|e| e.id == legend as u32).unwrap();
+    let rustgis_map::layout::ElementKind::Legend { class_labels, .. } = &mut el.kind else {
+        panic!("expected legend");
+    };
+    class_labels.by_layer.clear();
+    class_labels.by_layer.insert("Rivers".into(), own.clone());
+
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer": cities, "name": "Brooks"})).unwrap();
+
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].loss, Some(rustgis_data::loss::LossCode::DroppedLegendSetting));
+    assert!(
+        notices[0].text.contains("'Rivers', renamed 'Brooks', did not get its class labels in 1 legend(s)")
+            && notices[0].text.contains(&limit.to_string()),
+        "{:?}",
+        notices[0].text
+    );
+    assert!(matches!(
+        &notices[0].localized,
+        Some(crate::notice_text::NoticeText::Format { key, .. }) if key.contains("did not get its class labels")
+    ));
+    let el = s.project.layouts[0].elements.iter().find(|e| e.id == legend as u32).unwrap();
+    let rustgis_map::layout::ElementKind::Legend { class_labels, labels, .. } = &el.kind else {
+        panic!("expected legend");
+    };
+    assert_eq!(class_labels.by_layer.get("Rivers"), Some(&own));
+    assert!(!class_labels.by_layer.contains_key("Brooks"));
+    // Other legend settings still copied to the new name.
+    assert_eq!(labels.get("Brooks").map(String::as_str), Some("Water"));
+}
+
+#[test]
+fn copying_class_labels_at_the_limit_copies_without_notice() {
+    let half = rustgis_map::layout::MAX_LEGEND_LABELS / 2;
+    let (mut s, legend, cities, _) = shared_rivers();
+    let own: std::collections::BTreeMap<String, String> = (0..half).map(|i| (format!("c{i}"), format!("Label {i}"))).collect();
+    let el = s.project.layouts[0].elements.iter_mut().find(|e| e.id == legend as u32).unwrap();
+    let rustgis_map::layout::ElementKind::Legend { class_labels, .. } = &mut el.kind else {
+        panic!("expected legend");
+    };
+    class_labels.by_layer.clear();
+    class_labels.by_layer.insert("Rivers".into(), own.clone());
+
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer": cities, "name": "Brooks"})).unwrap();
+
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
+    let el = s.project.layouts[0].elements.iter().find(|e| e.id == legend as u32).unwrap();
+    let rustgis_map::layout::ElementKind::Legend { class_labels, .. } = &el.kind else {
+        panic!("expected legend");
+    };
+    assert_eq!(class_labels.by_layer.get("Rivers"), Some(&own));
+    assert_eq!(class_labels.by_layer.get("Brooks"), Some(&own));
+}
+
+#[test]
+fn copying_hidden_classes_respects_the_limit() {
+    let limit = rustgis_map::layout::MAX_LEGEND_LABELS;
+    let over = limit / 2 + 100;
+    let (mut s, legend, cities, _) = shared_rivers();
+    let own: std::collections::BTreeSet<String> = (0..over).map(|i| format!("c{i}")).collect();
+    let el = s.project.layouts[0].elements.iter_mut().find(|e| e.id == legend as u32).unwrap();
+    let rustgis_map::layout::ElementKind::Legend { hidden_classes, .. } = &mut el.kind else {
+        panic!("expected legend");
+    };
+    hidden_classes.by_layer.clear();
+    hidden_classes.by_layer.insert("Rivers".into(), own.clone());
+
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer": cities, "name": "Brooks"})).unwrap();
+
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].loss, Some(rustgis_data::loss::LossCode::DroppedLegendSetting));
+    assert!(
+        notices[0].text.contains("'Rivers', renamed 'Brooks', did not get its hidden classes in 1 legend(s)")
+            && notices[0].text.contains(&limit.to_string()),
+        "{:?}",
+        notices[0].text
+    );
+    let el = s.project.layouts[0].elements.iter().find(|e| e.id == legend as u32).unwrap();
+    let rustgis_map::layout::ElementKind::Legend { hidden_classes, .. } = &el.kind else {
+        panic!("expected legend");
+    };
+    assert_eq!(hidden_classes.by_layer.get("Rivers"), Some(&own));
+    assert!(!hidden_classes.by_layer.contains_key("Brooks"));
+
+    // Within the limit, hidden classes copy cleanly with no notice.
+    let half = limit / 2;
+    let (mut s, legend, cities, _) = shared_rivers();
+    let fits: std::collections::BTreeSet<String> = (0..half).map(|i| format!("c{i}")).collect();
+    let el = s.project.layouts[0].elements.iter_mut().find(|e| e.id == legend as u32).unwrap();
+    let rustgis_map::layout::ElementKind::Legend { hidden_classes, .. } = &mut el.kind else {
+        panic!("expected legend");
+    };
+    hidden_classes.by_layer.clear();
+    hidden_classes.by_layer.insert("Rivers".into(), fits.clone());
+
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer": cities, "name": "Brooks"})).unwrap();
+
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
+    let el = s.project.layouts[0].elements.iter().find(|e| e.id == legend as u32).unwrap();
+    let rustgis_map::layout::ElementKind::Legend { hidden_classes, .. } = &el.kind else {
+        panic!("expected legend");
+    };
+    assert_eq!(hidden_classes.by_layer.get("Rivers"), Some(&fits));
+    assert_eq!(hidden_classes.by_layer.get("Brooks"), Some(&fits));
+}
+
+#[test]
+fn copy_rename_onto_shared_name_leaves_layer_order_and_exclude_unchanged() {
+    // layerOrder and exclude list only `Rivers`, NOT `Countries`.
+    let (mut s, legend) = laid_out();
+    let cities = s.map().layer_by_name("Cities").unwrap().id;
+    s.run("layer.rename", &json!({"layer": cities, "name": "Rivers"})).unwrap();
+    s.run(
+        "layout.update",
+        &json!({
+            "element": legend,
+            "layerOrder": ["Rivers"],
+            "exclude": ["Rivers"],
+        }),
+    )
+    .unwrap();
+
+    // Shared destination (`Countries` already exists): neither list inserts `Countries`.
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer": cities, "name": "Countries"})).unwrap();
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
+    let got = saved(&s, legend);
+    assert_eq!(got["layer_order"], json!(["Rivers"]));
+    assert_eq!(got["exclude"], json!(["Rivers"]));
+
+    // New destination (`Streams` is unused): both lists insert `Streams` after `Rivers`.
+    let (mut s, legend) = laid_out();
+    let cities = s.map().layer_by_name("Cities").unwrap().id;
+    s.run("layer.rename", &json!({"layer": cities, "name": "Rivers"})).unwrap();
+    s.run(
+        "layout.update",
+        &json!({
+            "element": legend,
+            "layerOrder": ["Rivers"],
+            "exclude": ["Rivers"],
+        }),
+    )
+    .unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer": cities, "name": "Streams"})).unwrap();
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
+    let got = saved(&s, legend);
+    assert_eq!(got["layer_order"], json!(["Rivers", "Streams"]));
+    assert_eq!(got["exclude"], json!(["Rivers", "Streams"]));
+}

@@ -8846,6 +8846,7 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
     let shared = new.is_some_and(|n| named(s, n) > 1);
     let map = s.map().name.clone();
     let (mut unlabelled, mut unclassed, mut unhidden) = (0usize, 0usize, 0usize);
+    let (mut class_labels_capped, mut hidden_classes_capped) = (0usize, 0usize);
     for layout in &mut s.project.layouts {
         let frames: Vec<u32> = layout
             .elements
@@ -8884,25 +8885,52 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
                     _ => {}
                 }
                 // Its classes' labels (#3187) and the classes it leaves out (#3735) go the same way
-                // (copied, not moved, while another layer still bears the old name: #4142).
-                unclassed += usize::from(follow_name(&mut class_labels.by_layer, old, new, shared, copy));
-                unhidden += usize::from(follow_name(&mut hidden_classes.by_layer, old, new, shared, copy));
+                // (copied, not moved, while another layer still bears the old name: #4142), unless
+                // copying would push the legend past its class-entry limit.
+                match follow_name(
+                    &mut class_labels.by_layer,
+                    old,
+                    new,
+                    shared,
+                    copy,
+                    std::collections::BTreeMap::len,
+                    rustgis_map::layout::MAX_LEGEND_LABELS,
+                ) {
+                    FollowClass::Kept => {}
+                    FollowClass::Shared => unclassed += 1,
+                    FollowClass::AtLimit => class_labels_capped += 1,
+                }
+                match follow_name(
+                    &mut hidden_classes.by_layer,
+                    old,
+                    new,
+                    shared,
+                    copy,
+                    std::collections::BTreeSet::len,
+                    rustgis_map::layout::MAX_LEGEND_LABELS,
+                ) {
+                    FollowClass::Kept => {}
+                    FollowClass::Shared => unhidden += 1,
+                    FollowClass::AtLimit => hidden_classes_capped += 1,
+                }
                 match new {
                     // Another layer the legend lists bears the new name: carrying the exclusion
                     // over would take that one out too, so the renamed layer is listed with it.
+                    Some(_) if copy && shared => {}
                     Some(n) if shared && !exclude.iter().any(|x| x.eq_ignore_ascii_case(n)) => {
-                        if !copy {
-                            exclude.retain(|x| !x.eq_ignore_ascii_case(old));
-                        }
+                        exclude.retain(|x| !x.eq_ignore_ascii_case(old));
                     }
                     Some(n) if copy => copy_listed(exclude, old, n),
                     Some(n) => rename_listed(exclude, old, n),
                     None => exclude.retain(|x| !x.eq_ignore_ascii_case(old)),
                 }
                 // Its place in the legend's order (#3279) goes with it — next to the old name when
-                // copied (#4142); onto a name already there, the list keeps one entry, where the
-                // first of the two was.
+                // copied to a new name (#4142), not when another layer already bears the new name
+                // (inserting that name would move the existing layer ahead of unlisted ones). Onto
+                // a name already there on a move, the list keeps one entry, where the first of the
+                // two was.
                 match new {
+                    Some(_) if copy && shared => {}
                     Some(n) if copy => copy_listed(layer_order, old, n),
                     Some(n) => rename_listed(layer_order, old, n),
                     None => layer_order.retain(|x| !x.eq_ignore_ascii_case(old)),
@@ -8928,12 +8956,40 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
             ),
         );
     }
+    if let Some(n) = new.filter(|_| hidden_classes_capped > 0) {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedLegendSetting,
+            crate::notice_text::NoticeText::format(
+                "'{old}', renamed '{new}', did not get its hidden classes in {count} legend(s): the legend would pass its limit of {limit} hidden classes",
+                [
+                    ("old", old.to_string().into()),
+                    ("new", n.to_string().into()),
+                    ("count", hidden_classes_capped.to_string().into()),
+                    ("limit", rustgis_map::layout::MAX_LEGEND_LABELS.to_string().into()),
+                ],
+            ),
+        );
+    }
     if let Some(n) = new.filter(|_| unclassed > 0) {
         s.notify_loss(
             rustgis_data::loss::LossCode::DroppedLegendSetting,
             crate::notice_text::NoticeText::format(
                 "'{old}', renamed '{new}', lost its class labels in {count} legend(s): another layer is called '{new}', and a legend labels layers by name",
                 [("old", old.to_string().into()), ("new", n.to_string().into()), ("count", unclassed.to_string().into())],
+            ),
+        );
+    }
+    if let Some(n) = new.filter(|_| class_labels_capped > 0) {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedLegendSetting,
+            crate::notice_text::NoticeText::format(
+                "'{old}', renamed '{new}', did not get its class labels in {count} legend(s): the legend would pass its limit of {limit} class labels",
+                [
+                    ("old", old.to_string().into()),
+                    ("new", n.to_string().into()),
+                    ("count", class_labels_capped.to_string().into()),
+                    ("limit", rustgis_map::layout::MAX_LEGEND_LABELS.to_string().into()),
+                ],
             ),
         );
     }
@@ -8950,17 +9006,29 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
     }
 }
 
+/// What happened to a layer's per-class legend entry on rename or removal.
+enum FollowClass {
+    /// Moved, copied, removed, or absent.
+    Kept,
+    /// Not carried onto the new name because another layer bears it.
+    Shared,
+    /// Not copied onto the new name because the legend would pass its class limit.
+    AtLimit,
+}
+
 /// The entry of `by_layer` for the layer `old` (any case), taken off it; onto `new` unless another
-/// layer bears that name (`shared`). Whether an entry was lost that way.
-/// When another layer still bears `old` (`copy`, #4142) the entry is copied instead, leaving
-/// that layer's.
+/// layer bears that name (`shared`). When another layer still bears `old` (`copy`, #4142) the entry
+/// is copied instead, leaving that layer's, unless copying it would push the legend's combined
+/// entries (measured by `len`) past `limit`.
 fn follow_name<V: Clone>(
     by_layer: &mut std::collections::BTreeMap<String, V>,
     old: &str,
     new: Option<&str>,
     shared: bool,
     copy: bool,
-) -> bool {
+    len: impl Fn(&V) -> usize,
+    limit: usize,
+) -> FollowClass {
     let entry = if copy {
         by_layer.iter().filter(|(n, _)| n.eq_ignore_ascii_case(old)).map(|(_, v)| v.clone()).next_back()
     } else {
@@ -8969,12 +9037,18 @@ fn follow_name<V: Clone>(
     };
     match (new, entry, shared) {
         (Some(n), Some(v), false) => {
+            if copy {
+                let kept: usize = by_layer.iter().filter(|(x, _)| !x.eq_ignore_ascii_case(n)).map(|(_, c)| len(c)).sum();
+                if kept.saturating_add(len(&v)) > limit {
+                    return FollowClass::AtLimit;
+                }
+            }
             by_layer.retain(|x, _| !x.eq_ignore_ascii_case(n));
             by_layer.insert(n.to_string(), v);
-            false
+            FollowClass::Kept
         }
-        (Some(_), Some(_), true) => true,
-        _ => false,
+        (Some(_), Some(_), true) => FollowClass::Shared,
+        _ => FollowClass::Kept,
     }
 }
 
