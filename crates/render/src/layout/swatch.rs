@@ -60,7 +60,7 @@ pub(super) fn swatch(
         crate::approximations::legend_shadow_left_out(&l.name, b.what());
     }
     if gt == GeometryType::Point {
-        if !point_swatch(pm, (x, y, w, h), (s, strokes), opacity, ppp * k) && opacity > 0.0 {
+        if !point_swatch(pm, (x, y, w, h), (s, strokes), opacity, ppp * k) && opacity > 0.0 && shows_ink(gt, s, strokes, fills) {
             crate::approximations::legend_swatch_left_out(&l.name);
         }
         return;
@@ -87,7 +87,7 @@ pub(super) fn swatch(
             capped = stacked_swatch(c, cell, l, (s, strokes, fills), (ppp, across), k);
         }
     });
-    if !drawn && opacity > 0.0 {
+    if !drawn && opacity > 0.0 && shows_ink(gt, s, strokes, fills) {
         crate::approximations::legend_swatch_left_out(&l.name);
     }
     // A line's marks left out, said as a line outside any layer; none from a swatch see-through
@@ -139,12 +139,13 @@ pub(super) fn say_past_row(
 }
 
 /// Whether a swatch of `s`, with its stacked `strokes` and `fills`, shows any ink, as it is drawn:
-/// a point's marks that have ink ([`point_marks::ink_reach`]); a line's or a plain area's outline
-/// with some alpha, whatever its width (a line is stroked at least a hairline, an area's outline
-/// at least half a point); a plain area's fill; a stacked area's fills that draw
-/// ([`rustgis_map::fills::FillLayer::draws`]), or its outline with some alpha and some width. A
-/// line's stack of strokes counts as showing; an area's isn't drawn, so it doesn't count. One that
-/// shows none casts no shadow, so [`say_past_row`] has nothing to say of it.
+/// a point's marks that have ink ([`point_marks::ink_reach`]); a plain line's or a plain area's
+/// outline with some alpha, whatever its width (a line is stroked at least a hairline, an area's
+/// outline at least half a point); a stacked line's strokes that draw; a plain area's fill; a
+/// stacked area's fills that draw ([`rustgis_map::fills::FillLayer::draws`]), or its outline with
+/// some alpha and some width. An area's stacked strokes aren't drawn, so they don't count. One
+/// that shows none casts no shadow, so [`say_past_row`] has nothing to say of it, and leaves no
+/// ink out when its picture can't be allocated.
 pub(super) fn shows_ink(
     gt: GeometryType,
     s: &rustgis_map::Symbol,
@@ -154,7 +155,15 @@ pub(super) fn shows_ink(
     let outline = s.stroke.a() > 0;
     match gt {
         GeometryType::Point => point_marks::ink_reach(s, strokes).is_some(),
-        GeometryType::Polyline => !strokes.is_empty() || outline,
+        GeometryType::Polyline if strokes.is_empty() => outline,
+        GeometryType::Polyline => strokes.iter().any(|st| {
+            let (c, w) = st.resolve(s);
+            let w = if w.is_finite() { w.max(0.0) } else { 0.0 };
+            match &st.markers {
+                Some(m) => crate::line_markers::shows(m, c, w),
+                None => w > 0.0 && c.a() > 0,
+            }
+        }),
         // An area's stacked strokes aren't drawn ([`flat_swatch`], [`stacked_swatch`], as on the map).
         _ if fills.is_empty() => outline || s.fill.a() > 0,
         _ => (outline && s.stroke_width > 0.0) || fills.iter().any(|f| f.draws(s.fill)),
@@ -609,6 +618,76 @@ mod tests {
                 let (_, said) = run(l, s, 0.0, record, true);
                 assert!(said.is_empty(), "{} transparent, recorded {record}: {said:?}", l.name);
             }
+        }
+    }
+
+    /// A symbol with no drawable ink (transparent fill and transparent or zero-width outline where
+    /// unstroked) says nothing when its composited picture can't be allocated at opacity 0.5, while
+    /// a visible outline still reports `DroppedSymbol` (#4127).
+    #[test]
+    fn an_invisible_swatch_without_memory_says_nothing() {
+        use rustgis_data::{Dataset, loss::LossCode};
+        use rustgis_map::{LineStroke, Map, Rgba, Symbol};
+        let clear = Rgba::new(0, 0, 0, 0);
+        let red = Rgba::rgb(200, 0, 0);
+        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle };
+        let run = |l: &rustgis_map::Layer, s: &Symbol, strokes: &[LineStroke], record: bool, fail: bool| {
+            let mut pm = if record { Canvas::recording(60, 40).unwrap() } else { Canvas::new(60, 40).unwrap() };
+            let _ = crate::approximations::take();
+            let _cap = fail.then(|| crate::canvas::SubLimit::set(0));
+            swatch(&mut pm, (10.0, 10.0, 16.0, 15.0), l, (s, strokes, &[]), 0.5, 1.0, (1.0, across, (0.0, 6.0)));
+            drop(_cap);
+            let said: Vec<_> = crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect();
+            let inked = if record {
+                !pm.into_drawing().unwrap().finish().2.is_empty()
+            } else {
+                pm.into_pixmap().pixels().iter().any(|p| p.alpha() > 0)
+            };
+            (inked, said)
+        };
+        let mut map = Map::new("Map");
+        let poly_id = map.add_dataset(Dataset::new("Parks", GeometryType::Polygon, Vec::new()));
+        let poly = map.layer(poly_id).unwrap().clone();
+        let line_id = map.add_dataset(Dataset::new("Roads", GeometryType::Polyline, Vec::new()));
+        let line = map.layer(line_id).unwrap().clone();
+        let point_id = map.add_dataset(Dataset::new("Cities", GeometryType::Point, Vec::new()));
+        let point = map.layer(point_id).unwrap().clone();
+
+        let clear_poly = Symbol { fill: clear, stroke: clear, stroke_width: 1.0, ..Symbol::default_for(GeometryType::Polygon, 0) };
+        let clear_line = Symbol { fill: clear, stroke: clear, stroke_width: 1.0, ..Symbol::default_for(GeometryType::Polyline, 0) };
+        let clear_strokes = [LineStroke { color: Some(clear), width: Some(2.0), ..LineStroke::default() }];
+        let clear_point =
+            Symbol { fill: clear, stroke: clear, stroke_width: 1.0, size: 6.0, ..Symbol::default_for(GeometryType::Point, 0) };
+        let hairless_point = Symbol { fill: clear, stroke: red, stroke_width: 0.0, ..clear_point };
+        let outlined_point = Symbol { fill: clear, stroke: red, stroke_width: 1.0, ..clear_point };
+
+        for record in [false, true] {
+            for (name, l, s, strokes) in [
+                ("clear poly", &poly, &clear_poly, &[][..]),
+                ("clear line", &line, &clear_line, &[][..]),
+                ("clear stacked line", &line, &clear_line, &clear_strokes[..]),
+                ("clear point", &point, &clear_point, &[][..]),
+                ("zero-width outline point", &point, &hairless_point, &[][..]),
+            ] {
+                let (_, said) = run(l, s, strokes, record, true);
+                assert!(said.is_empty(), "{name} failed, recorded {record}: {said:?}");
+                if !record {
+                    let (inked, said) = run(l, s, strokes, false, false);
+                    assert!(!inked, "{name} draws no pixels");
+                    assert!(said.is_empty(), "{name} drawn: {said:?}");
+                }
+            }
+            // A point with transparent fill but a visible outline still reports `DroppedSymbol`.
+            let want = [(
+                Some(LossCode::DroppedSymbol),
+                "Cities: its legend swatch isn't drawn, as there isn't memory for its picture".to_string(),
+            )];
+            let (inked, said) = run(&point, &outlined_point, &[], record, true);
+            assert!(!inked, "outlined point failed, recorded {record}");
+            assert_eq!(said, want, "outlined point failed, recorded {record}");
+            let (inked, said) = run(&point, &outlined_point, &[], record, false);
+            assert!(inked, "outlined point drawn, recorded {record}");
+            assert!(said.is_empty(), "outlined point drawn, recorded {record}: {said:?}");
         }
     }
 }

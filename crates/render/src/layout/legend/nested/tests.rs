@@ -574,3 +574,56 @@ fn an_oversized_nested_block_without_memory_says_so_once() {
     assert!(has_red, "markers drawn when allocation succeeds");
     assert!(said.is_empty(), "no notice when allocation succeeds: {said:?}");
 }
+
+/// A see-through nested block whose markers all have transparent fill and outline needs no marker
+/// picture, reports no `DroppedSymbol` when allocation fails, and still draws its leaders and
+/// labels (#4127).
+#[test]
+fn a_nested_block_with_transparent_markers_says_nothing_and_draws_leaders_and_labels() {
+    let mut map = circles(10.0, 40.0, 1.0);
+    let clear = Rgba::new(0, 0, 0, 0);
+    let Renderer::Proportional { base, .. } = &mut map.layers[0].renderer else { panic!() };
+    (base.fill, base.stroke) = (clear, clear);
+    map.layers[0].transparency = 50.0;
+
+    let run = |record: bool, fail: bool| {
+        let _ = crate::approximations::take();
+        let _cap = fail.then(|| crate::canvas::SubLimit::set(0));
+        let mut pm = Pixmap::new(200, 200).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        let r = Rect::from_xywh(0.0, 0.0, 200.0, 200.0).unwrap();
+        let (strokes, glyphs) = if record {
+            let mut c = Canvas::recording(200, 200).unwrap();
+            legend_missing(&mut c, r, &map, (("", ""), 1, LegendFit::Manual), None, options(LegendSizes::Nested), INK, 1.0);
+            let (_, _, items) = c.into_drawing().unwrap().finish();
+            crate::vector::replay(&items, &mut pm, Transform::identity());
+            let strokes = items.iter().filter(|i| matches!(i, crate::vector::Item::Stroke { .. })).count();
+            let glyphs = items.iter().filter(|i| matches!(i, crate::vector::Item::Glyphs(_))).count();
+            (strokes, glyphs)
+        } else {
+            crate::canvas::with_canvas(&mut pm, |c| {
+                legend_missing(c, r, &map, (("", ""), 1, LegendFit::Manual), None, options(LegendSizes::Nested), INK, 1.0);
+            });
+            (0, 0)
+        };
+        drop(_cap);
+        let said: Vec<_> = crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect();
+        (pm, strokes, glyphs, said)
+    };
+
+    for record in [false, true] {
+        let (pm_fail, strokes_fail, glyphs_fail, said_fail) = run(record, true);
+        let (pm_ok, strokes_ok, glyphs_ok, said_ok) = run(record, false);
+        assert!(said_fail.is_empty(), "no notice when allocation fails, recorded {record}: {said_fail:?}");
+        assert!(said_ok.is_empty(), "no notice when allocation succeeds, recorded {record}: {said_ok:?}");
+        assert!(pm_fail.data() == pm_ok.data(), "drawn output matches with and without allocation cap, recorded {record}");
+        assert!(
+            pm_fail.pixels().iter().any(|p| p.red() < 200 || p.green() < 200 || p.blue() < 200),
+            "leaders and labels still draw, recorded {record}"
+        );
+        if record {
+            assert!(strokes_fail >= 3 && strokes_fail == strokes_ok, "leaders drawn: {strokes_fail} vs {strokes_ok}");
+            assert!(glyphs_fail >= 3 && glyphs_fail == glyphs_ok, "labels drawn: {glyphs_fail} vs {glyphs_ok}");
+        }
+    }
+}
