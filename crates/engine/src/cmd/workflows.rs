@@ -164,6 +164,8 @@ pub(crate) struct Input {
     layer_name: String,
     /// The local file, for a raster read in place.
     file: Option<String>,
+    /// The open guard the layer kept, which its file is read under (#4005).
+    open_guard: rustgis_data::open_guard::Kept,
 }
 
 impl Input {
@@ -174,7 +176,7 @@ impl Input {
         let (l, rl) = rl.ok_or_else(|| format!("no raster layer '{name}'"))?;
         let held = rl.data.clone().ok_or_else(|| format!("no raster layer '{name}'"))?;
         let file = rl.path.clone().filter(|_| rl.tiled);
-        Ok(Input { held, layer_name: l.name.clone(), file })
+        Ok(Input { held, layer_name: l.name.clone(), file, open_guard: rl.open_guard.clone() })
     }
 
     /// The raster the layer holds: for one read in place from a file, its overview, with the
@@ -187,6 +189,12 @@ impl Input {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn file(&self) -> Option<(&str, &str)> {
         self.file.as_deref().map(|path| (self.layer_name.as_str(), path))
+    }
+
+    /// The open guard the layer kept, which its file is read under (#4005).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn open_guard(&self) -> &rustgis_data::open_guard::Kept {
+        &self.open_guard
     }
 
     /// The raster the work reads: within a run ([`reading_files`]), a layer read in place from a
@@ -215,7 +223,7 @@ impl Input {
                     k
                 }
                 None => {
-                    let (raster, count, lost) = super::gp::read_tiled(name, path, &self.held)?;
+                    let (raster, count, lost) = super::gp::read_tiled(name, path, &self.held, &self.open_guard)?;
                     let note = super::gp::ReadNote::of(name, &raster).losses(lost);
                     RUN_READS.with(|r| {
                         if let Some(read) = r.borrow_mut().as_mut() {
@@ -229,7 +237,7 @@ impl Input {
         }
         // The browser has no files to read by path: none is read in place from one there.
         #[cfg(target_arch = "wasm32")]
-        let _ = &self.file;
+        let _ = (&self.file, &self.open_guard);
         Ok(Read {
             raster: self.held.clone(),
             _count: None,
@@ -250,7 +258,7 @@ impl Input {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((name, path)) = self.file()
             && RUN_READS.with(|r| r.borrow().is_some())
-            && let Some((read, count, lost)) = super::gp::read_tiled_part(name, path, part, share, &self.held)?
+            && let Some((read, count, lost)) = super::gp::read_tiled_part(name, path, part, share, &self.held, &self.open_guard)?
         {
             let rustgis_data::raster::PartRead { raster, at, grid, bounds, full } = read;
             let note = super::gp::ReadNote::of_part(name, &raster, (grid.1, grid.2), full).losses(lost);
@@ -445,6 +453,9 @@ pub struct Made {
     /// The file the work wrote, put in its place as the raster is added: a run cancelled or
     /// abandoned before then leaves the file there as it was.
     staged: Option<(rustgis_data::io::StagedWrite, Vec<String>)>,
+    /// Coordinate systems used and approximated on the worker thread, carried back to the landing command.
+    crs_used: Vec<(String, String)>,
+    crs_converted: Vec<(String, String)>,
 }
 
 impl Made {
@@ -526,7 +537,18 @@ pub(crate) fn made_noted(
 
 /// A layer made (styled, say), to be added as `name`.
 pub(crate) fn made_layer(name: String, layer: rustgis_map::RasterLayer, extra: Option<Value>, then: Option<Then>) -> Made {
-    Made { name, layer, extra, then, ran: None, continuation: None, inputs: Vec::new(), staged: None }
+    Made {
+        name,
+        layer,
+        extra,
+        then,
+        ran: None,
+        continuation: None,
+        inputs: Vec::new(),
+        staged: None,
+        crs_used: Vec::new(),
+        crs_converted: Vec::new(),
+    }
 }
 
 /// Adds a made raster as a layer: the command's answer is the layer's (its id, size and bands) and
@@ -664,6 +686,8 @@ pub(crate) fn made_or_ran(s: &mut Session, p: &Value, command: &str) -> CmdResul
         let c = s.raster_results[at].1.continuation.clone().ok_or("the raster has no initiating authority")?;
         s.continuation_owner(&c)?;
         let (_, m) = s.raster_results.remove(at);
+        s.crs_used_elsewhere.extend(m.crs_used.iter().cloned());
+        s.crs_converted_elsewhere.extend(m.crs_converted.iter().cloned());
         return s.resume(&c, |s| add_made(s, m))?;
     }
     let owner = s.continuation()?;
@@ -704,19 +728,27 @@ impl RasterRun {
         let current = continuation.clone();
         let still = std::sync::Arc::new(move || current.check().is_ok()) as crate::render::rustgis_tiles::cache::Still;
         // A bug in the work, as one in a tool, must not take the app down.
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::render::rustgis_tiles::cache::with_still(still, || {
-                rustgis_analysis::run_under(name, control, || reading_files(name, work))
+        let _ = rustgis_data::raster::crs::take_used();
+        let _ = rustgis_data::raster::crs::take_approximated();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rustgis_data::raster::crs::on_worker(|| {
+                crate::render::rustgis_tiles::cache::with_still(still, || {
+                    rustgis_analysis::run_under(name, control, || reading_files(name, work))
+                })
             })
         }))
         .unwrap_or_else(|payload| {
             let incident = rustgis_data::incident::caught(payload.as_ref());
             Err(rustgis_data::incident::message(name, false, &incident.id))
-        })
-        .map(|m| Made {
+        });
+        let crs_used = rustgis_data::raster::crs::take_used();
+        let crs_converted = rustgis_data::raster::crs::take_approximated();
+        result.map(|m| Made {
             ran: Some((name, map)),
             continuation: Some(continuation),
             inputs: inputs.as_ref().map_or_else(Vec::new, rustgis_data::provenance::Capture::inputs),
+            crs_used,
+            crs_converted,
             ..m
         })
     }
@@ -2968,6 +3000,8 @@ pub(crate) fn convert_work(s: &Session, p: &Value) -> Result<super::exports::Wor
             owner: None,
             #[cfg(not(target_arch = "wasm32"))]
             crs_used: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            crs_converted: Vec::new(),
         })
     }))
 }
