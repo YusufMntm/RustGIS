@@ -1028,6 +1028,18 @@ fn singlebandcolordata_is_not_a_loss_and_notes_unapplied_pipe_settings() {
             "",
             "resampling",
         ),
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"/>"#,
+            r#"<provider><resampling enabled="true" zoomedInResamplingMethod="nearestNeighbour" zoomedOutResamplingMethod="bilinear"/></provider>"#,
+            "",
+            "resampling",
+        ),
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"/>"#,
+            r#"<rasterresampler zoomedOutResampler="bilinear"/>"#,
+            "",
+            "resampling",
+        ),
         (r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="2" band="1"/>"#, "", "", "a raster band as its transparency"),
         (
             r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"><rasterTransparency><singleValuePixelList>

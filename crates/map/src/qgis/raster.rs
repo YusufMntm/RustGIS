@@ -59,13 +59,22 @@ fn color_data_notes(node: Node, pipe: Node, r: Node, layer: &str, report: &mut R
     if !mask.values.is_empty() {
         report.approximated(layer, "raster values set as no data, left out");
     }
-    if resampling(pipe) != Resampling::Nearest {
+    if resampling(pipe) != Resampling::Nearest || zoomed_out_smoothing(pipe) {
         report.approximated(layer, "raster resampling settings, left out");
     }
     if brightness_contrast(pipe) != (0.0, 0.0, 1.0) {
         report.approximated(layer, "raster brightness, contrast and gamma settings, left out");
     }
     note_hue_saturation(pipe, layer, report);
+}
+
+/// Whether `pipe` asks for smoothing when zoomed out (the provider's or the resampler's), which
+/// RustGIS never applies: [`resampling`] reads the zoomed-in method only.
+fn zoomed_out_smoothing(pipe: Node) -> bool {
+    let smooth = |m: Option<&str>| m.is_some_and(|m| m != "nearestNeighbour" && !m.is_empty());
+    let provider = child(pipe, "provider").and_then(|p| child(p, "resampling"));
+    provider.is_some_and(|p| p.attribute("enabled") == Some("true") && smooth(p.attribute("zoomedOutResamplingMethod")))
+        || child(pipe, "rasterresampler").is_some_and(|r| smooth(r.attribute("zoomedOutResampler")))
 }
 
 /// [`read`]'s style from the renderer `r` in `pipe`, noting what it drops.
