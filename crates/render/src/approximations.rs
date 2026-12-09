@@ -602,6 +602,16 @@ pub(crate) fn legend_shadow_left_out(name: &str, what: &str) {
     );
 }
 
+/// Layer `name`'s legend swatch isn't drawn (#4127): the picture it is composited in couldn't be
+/// allocated.
+pub(crate) fn legend_swatch_left_out(name: &str) {
+    note_loss(
+        format!("\0legend swatch\0{name}"),
+        LossCode::DroppedSymbol,
+        format!("{name}: its legend swatch isn't drawn, as there isn't memory for its picture"),
+    );
+}
+
 /// Layer `name`'s drop shadow (#3734) falls mostly outside a legend row of it: its offset moves
 /// more than half of the swatch's shape out of the room the row gives it. Said as a dropped effect
 /// (#4109): the rows cut off what they don't show of it.

@@ -60,7 +60,9 @@ pub(super) fn swatch(
         crate::approximations::legend_shadow_left_out(&l.name, b.what());
     }
     if gt == GeometryType::Point {
-        point_swatch(pm, (x, y, w, h), (s, strokes), opacity, ppp * k);
+        if !point_swatch(pm, (x, y, w, h), (s, strokes), opacity, ppp * k) && opacity > 0.0 {
+            crate::approximations::legend_swatch_left_out(&l.name);
+        }
         return;
     }
     // Every line or polygon swatch is cut to its row's top and bottom, so a line wider than its row,
@@ -77,7 +79,7 @@ pub(super) fn swatch(
     }
     let (left, right) = ink.map_or((x, x + w), |b| (x.min(b.left()).max(lo), (x + w).max(b.right()).min(hi)));
     let mut capped = false;
-    composited(pm, (left, y, right - left, h), opacity, |c, (cl, ct)| {
+    let drawn = composited(pm, (left, y, right - left, h), opacity, |c, (cl, ct)| {
         let cell = (x - cl, y - ct, w, h);
         if plain {
             flat_swatch(c, cell, gt, s, (across, ppp * k));
@@ -85,6 +87,9 @@ pub(super) fn swatch(
             capped = stacked_swatch(c, cell, l, (s, strokes, fills), (ppp, across), k);
         }
     });
+    if !drawn && opacity > 0.0 {
+        crate::approximations::legend_swatch_left_out(&l.name);
+    }
     // A line's marks left out, said as a line outside any layer; none from a swatch see-through
     // to nothing.
     if capped && opacity > 0.0 {
@@ -398,22 +403,24 @@ pub(super) fn draw_point(pm: &mut Canvas, (x, y): (f32, f32), s: &rustgis_map::S
 /// marks or its marker, at `ppp` (with the layer's reference scale), unturned. See-through, the
 /// marks are composited as one, as the map composites the layer, in a picture no larger than the
 /// page. So are those too large for the box (past [`LegendRow::symbol_side`]'s limit), which the
-/// picture cuts to it.
+/// picture cuts to it. Gives whether it was drawn (or needed no picture); false when its picture
+/// couldn't be allocated ([`composited`]).
+#[must_use]
 pub(super) fn point_swatch(
     pm: &mut Canvas,
     (x, y, w, h): (f32, f32, f32, f32),
     (s, strokes): (&rustgis_map::Symbol, &[rustgis_map::LineStroke]),
     opacity: f32,
     ppp: f32,
-) {
+) -> bool {
     let (cx, cy) = (x + w / 2.0, y + h / 2.0);
     // A thousandth of slack: the box's size went through a rounding of its own.
     let fits = 2.0 * point_marks::reach(s, strokes) * ppp <= w.min(h) * 1.001;
     if opacity >= 0.999 && fits {
         draw_point(pm, (cx, cy), s, strokes, ppp);
-        return;
+        return true;
     }
-    composited(pm, (x, y, w, h), opacity, |c, (left, top)| draw_point(c, (cx - left, cy - top), s, strokes, ppp));
+    composited(pm, (x, y, w, h), opacity, |c, (left, top)| draw_point(c, (cx - left, cy - top), s, strokes, ppp))
 }
 
 /// Draws by `draw` into a picture of the box (`x`, `y`, `w`, `h`), no larger than the room the
@@ -421,6 +428,7 @@ pub(super) fn point_swatch(
 /// gets the picture and where its corner sits on the canvas, in pixels. A box wholly off the canvas,
 /// covering no pixel or not finite isn't drawn, and needs no picture: true, as when it is drawn. False when
 /// the picture couldn't be allocated, and nothing is drawn.
+#[must_use]
 pub(super) fn composited(
     pm: &mut Canvas,
     (x, y, w, h): (f32, f32, f32, f32),
@@ -497,6 +505,110 @@ mod tests {
         assert_eq!(said(100_000.0, 1.0, (-20.0, 10.0)), vec![capped.to_string()]);
         for at in [(150.0, 10.0), (210.0, 10.0), (10.0, 50.0), (-200.0, 10.0), (10.0, -40.0)] {
             assert_eq!(said(100_000.0, 1.0, at), none, "{at:?}");
+        }
+    }
+
+    /// A composited line or polygon swatch whose picture can't be allocated draws nothing and says
+    /// so once per layer with `DroppedSymbol` (#4127); when allocation succeeds, or the layer has
+    /// no opacity, it says nothing.
+    #[test]
+    fn a_composited_line_or_polygon_swatch_without_memory_says_so() {
+        use rustgis_data::{Dataset, loss::LossCode};
+        use rustgis_map::{LineStroke, Map, Rgba};
+        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle };
+        let run = |l: &rustgis_map::Layer, strokes: &[LineStroke], opacity: f32, record: bool, fail: bool| {
+            let mut pm = if record { Canvas::recording(60, 40).unwrap() } else { Canvas::new(60, 40).unwrap() };
+            let s = l.symbol(0);
+            let _ = crate::approximations::take();
+            let _cap = fail.then(|| crate::canvas::SubLimit::set(0));
+            swatch(&mut pm, (10.0, 10.0, 16.0, 15.0), l, (&s, strokes, &[]), opacity, 1.0, (1.0, across, (0.0, 6.0)));
+            // A second row of the same layer reports the loss once, not twice.
+            swatch(&mut pm, (10.0, 25.0, 16.0, 15.0), l, (&s, strokes, &[]), opacity, 1.0, (1.0, across, (0.0, 6.0)));
+            drop(_cap);
+            let said: Vec<_> = crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect();
+            let inked = if record {
+                !pm.into_drawing().unwrap().finish().2.is_empty()
+            } else {
+                pm.into_pixmap().pixels().iter().any(|p| p.alpha() > 0)
+            };
+            (inked, said)
+        };
+        let mut map = Map::new("Map");
+        let poly_id = map.add_dataset(Dataset::new("Parks", GeometryType::Polygon, Vec::new()));
+        let poly = map.layer(poly_id).unwrap().clone();
+        let line_id = map.add_dataset(Dataset::new("Roads", GeometryType::Polyline, Vec::new()));
+        let line = map.layer(line_id).unwrap().clone();
+        let stacked = [LineStroke { color: Some(Rgba::rgb(200, 0, 0)), width: Some(2.0), ..LineStroke::default() }];
+        for record in [false, true] {
+            for (l, strokes, opacity) in [(&poly, &[][..], 0.5), (&line, &stacked[..], 1.0)] {
+                let want = [(
+                    Some(LossCode::DroppedSymbol),
+                    format!("{}: its legend swatch isn't drawn, as there isn't memory for its picture", l.name),
+                )];
+                let (inked, said) = run(l, strokes, opacity, record, true);
+                assert!(!inked, "{} failed, recorded {record}", l.name);
+                assert_eq!(said, want, "{} failed, recorded {record}", l.name);
+
+                let (inked, said) = run(l, strokes, opacity, record, false);
+                assert!(inked, "{} drawn, recorded {record}", l.name);
+                assert!(said.is_empty(), "{} drawn, recorded {record}: {said:?}", l.name);
+
+                // A layer of no opacity shows nothing either way: no loss notice.
+                let (_, said) = run(l, strokes, 0.0, record, true);
+                assert!(said.is_empty(), "{} transparent, recorded {record}: {said:?}", l.name);
+            }
+        }
+    }
+
+    /// A see-through or oversized point swatch whose picture can't be allocated draws nothing and
+    /// says so once per layer with `DroppedSymbol` (#4127); when allocation succeeds, or the layer
+    /// has no opacity, it says nothing.
+    #[test]
+    fn a_point_swatch_without_memory_says_so() {
+        use rustgis_data::{Dataset, loss::LossCode};
+        use rustgis_map::{Map, Rgba};
+        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle };
+        let run = |l: &rustgis_map::Layer, s: &rustgis_map::Symbol, opacity: f32, record: bool, fail: bool| {
+            let mut pm = if record { Canvas::recording(60, 40).unwrap() } else { Canvas::new(60, 40).unwrap() };
+            let _ = crate::approximations::take();
+            let _cap = fail.then(|| crate::canvas::SubLimit::set(0));
+            swatch(&mut pm, (10.0, 10.0, 16.0, 15.0), l, (s, &[], &[]), opacity, 1.0, (1.0, across, (0.0, 6.0)));
+            swatch(&mut pm, (10.0, 25.0, 16.0, 15.0), l, (s, &[], &[]), opacity, 1.0, (1.0, across, (0.0, 6.0)));
+            drop(_cap);
+            let said: Vec<_> = crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect();
+            let inked = if record {
+                !pm.into_drawing().unwrap().finish().2.is_empty()
+            } else {
+                pm.into_pixmap().pixels().iter().any(|p| p.alpha() > 0)
+            };
+            (inked, said)
+        };
+        let mut map = Map::new("Map");
+        let id = map.add_dataset(Dataset::new("Cities", GeometryType::Point, Vec::new()));
+        let cities = map.layer(id).unwrap().clone();
+        let small =
+            rustgis_map::Symbol { fill: Rgba::rgb(200, 0, 0), size: 6.0, ..rustgis_map::Symbol::default_for(GeometryType::Point, 0) };
+        let id2 = map.add_dataset(Dataset::new("Peaks", GeometryType::Point, Vec::new()));
+        let peaks = map.layer(id2).unwrap().clone();
+        // Larger than the 16 × 15 box, so `point_swatch` composites it even at full opacity.
+        let big = rustgis_map::Symbol { size: 40.0, ..small };
+        for record in [false, true] {
+            for (l, s, opacity) in [(&cities, &small, 0.5), (&peaks, &big, 1.0)] {
+                let want = [(
+                    Some(LossCode::DroppedSymbol),
+                    format!("{}: its legend swatch isn't drawn, as there isn't memory for its picture", l.name),
+                )];
+                let (inked, said) = run(l, s, opacity, record, true);
+                assert!(!inked, "{} failed, recorded {record}", l.name);
+                assert_eq!(said, want, "{} failed, recorded {record}", l.name);
+
+                let (inked, said) = run(l, s, opacity, record, false);
+                assert!(inked, "{} drawn, recorded {record}", l.name);
+                assert!(said.is_empty(), "{} drawn, recorded {record}: {said:?}", l.name);
+
+                let (_, said) = run(l, s, 0.0, record, true);
+                assert!(said.is_empty(), "{} transparent, recorded {record}: {said:?}", l.name);
+            }
         }
     }
 }
