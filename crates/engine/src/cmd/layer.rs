@@ -8807,19 +8807,34 @@ fn rename_listed(names: &mut Vec<String>, old: &str, new: &str) {
     names.retain(|x| seen.insert(x.to_ascii_lowercase()));
 }
 
+/// Lists `new` right after `old` in a legend's list of layer names when `old` is there and `new`
+/// is not (#4142).
+fn copy_listed(names: &mut Vec<String>, old: &str, new: &str) {
+    if let Some(i) = names.iter().position(|x| x.eq_ignore_ascii_case(old))
+        && !names.iter().any(|x| x.eq_ignore_ascii_case(new))
+    {
+        names.insert(i + 1, new.to_string());
+    }
+}
+
 /// Legends that leave out, order or label layer `old` of the active map, in the frames that show it,
 /// follow it: to its new name, or (`None`, the layer deleted) by dropping it, so a later layer of
 /// that name isn't left out or labelled unasked. Called once the layer is renamed or gone: while
-/// another layer still bears `old` (names may repeat), the legends keep it for that one. Renamed
-/// onto the name of another layer a legend lists, the layer is listed with it rather than taking
-/// that one out, and under that one's label rather than giving it its own, which is said. A WMS or
-/// WMTS layer's name counts as a layer's: legends list those too.
+/// another layer still bears `old` (names may repeat), `old` keeps its settings and a rename copies
+/// them to the new name (#4142), except column breaks (which open one column at the first row of a
+/// name). Renamed onto the name of another layer a legend lists, the layer is listed with it rather
+/// than taking that one out, and under that one's label rather than giving it its own, which is
+/// said. A WMS or WMTS layer's name counts as a layer's: legends list those too.
 pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>) {
+    if new.is_some_and(|n| n.eq_ignore_ascii_case(old)) {
+        return;
+    }
     let named = |s: &Session, n: &str| {
         let m = s.map();
         m.layers.iter().map(|l| &l.name).chain(m.tiles.iter().map(|t| &t.name)).filter(|x| x.eq_ignore_ascii_case(n)).count()
     };
-    if named(s, old) > 0 {
+    let copy = named(s, old) > 0;
+    if copy && new.is_none() {
         return;
     }
     let shared = new.is_some_and(|n| named(s, n) > 1);
@@ -8837,10 +8852,15 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
                 &mut e.kind
                 && frames.contains(frame)
             {
-                // Its label (#1654), taken off the old name; onto the new one unless another layer
-                // bears that name, whose label (or none) the renamed layer then shares.
-                let keys: Vec<String> = labels.keys().filter(|n| n.eq_ignore_ascii_case(old)).cloned().collect();
-                let label = keys.iter().filter_map(|k| labels.remove(k)).last();
+                // Its label (#1654), moved off the old name — or copied when another layer still
+                // bears it (#4142) — onto the new one unless another layer bears that name, whose
+                // label (or none) the renamed layer then shares.
+                let label = if copy {
+                    labels.iter().filter(|(n, _)| n.eq_ignore_ascii_case(old)).map(|(_, l)| l.clone()).next_back()
+                } else {
+                    let keys: Vec<String> = labels.keys().filter(|n| n.eq_ignore_ascii_case(old)).cloned().collect();
+                    keys.iter().filter_map(|k| labels.remove(k)).last()
+                };
                 match (new, label, shared) {
                     (Some(n), Some(l), false) => {
                         labels.retain(|x, _| !x.eq_ignore_ascii_case(n));
@@ -8850,8 +8870,12 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
                     _ => {}
                 }
                 // Its classes' labels (#3187) go the same way.
-                let keys: Vec<String> = class_labels.by_layer.keys().filter(|n| n.eq_ignore_ascii_case(old)).cloned().collect();
-                let classes = keys.iter().filter_map(|k| class_labels.by_layer.remove(k)).last();
+                let classes = if copy {
+                    class_labels.by_layer.iter().filter(|(n, _)| n.eq_ignore_ascii_case(old)).map(|(_, c)| c.clone()).next_back()
+                } else {
+                    let keys: Vec<String> = class_labels.by_layer.keys().filter(|n| n.eq_ignore_ascii_case(old)).cloned().collect();
+                    keys.iter().filter_map(|k| class_labels.by_layer.remove(k)).last()
+                };
                 match (new, classes, shared) {
                     (Some(n), Some(c), false) => {
                         class_labels.by_layer.retain(|x, _| !x.eq_ignore_ascii_case(n));
@@ -8864,18 +8888,29 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
                     // Another layer the legend lists bears the new name: carrying the exclusion
                     // over would take that one out too, so the renamed layer is listed with it.
                     Some(n) if shared && !exclude.iter().any(|x| x.eq_ignore_ascii_case(n)) => {
-                        exclude.retain(|x| !x.eq_ignore_ascii_case(old));
+                        if !copy {
+                            exclude.retain(|x| !x.eq_ignore_ascii_case(old));
+                        }
                     }
+                    Some(n) if copy => copy_listed(exclude, old, n),
                     Some(n) => rename_listed(exclude, old, n),
                     None => exclude.retain(|x| !x.eq_ignore_ascii_case(old)),
                 }
-                // Its place in the legend's order (#3279) goes with it, and the column it starts
-                // (#3445); onto a name already there, the list keeps one entry, where the first
-                // of the two was.
-                for list in [layer_order, column_breaks] {
+                // Its place in the legend's order (#3279) goes with it — next to the old name when
+                // copied (#4142); onto a name already there, the list keeps one entry, where the
+                // first of the two was.
+                match new {
+                    Some(n) if copy => copy_listed(layer_order, old, n),
+                    Some(n) => rename_listed(layer_order, old, n),
+                    None => layer_order.retain(|x| !x.eq_ignore_ascii_case(old)),
+                }
+                // The column it starts (#3445) moves with a sole layer, not on a copy: a name opens
+                // only one column at its first row, so copying the break would split the column
+                // (#4142).
+                if !copy {
                     match new {
-                        Some(n) => rename_listed(list, old, n),
-                        None => list.retain(|x| !x.eq_ignore_ascii_case(old)),
+                        Some(n) => rename_listed(column_breaks, old, n),
+                        None => column_breaks.retain(|x| !x.eq_ignore_ascii_case(old)),
                     }
                 }
             }
