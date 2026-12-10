@@ -5363,14 +5363,33 @@ where
     let no_memory = |_| DataError::Format("not enough memory for the inferred field names".into());
     let mut fields = Vec::new();
     fields.try_reserve_exact(width).map_err(no_memory)?;
-    for (i, header) in columns() {
-        let ty = types
-            .and_then(|t| t.get(i).copied().flatten())
+    // Columns of numbers written with thousands separators (by their place among the attribute columns) and what to say of them.
+    let mut grouped: Vec<(usize, Grouping)> = Vec::new();
+    let mut grouped_notes = Vec::new();
+    for (k, (i, header)) in columns().enumerate() {
+        let ty = match types.and_then(|t| t.get(i).copied().flatten()) {
+            Some(ty) => ty,
             // `<Null>` is read as empty, so it types a column no more than an empty cell does.
-            .unwrap_or_else(|| text_type(rows.iter().filter_map(|r| r.cell(i)).filter(|s| !Value::is_null_marker(s))));
+            None => match text_type(rows.iter().filter_map(|r| r.cell(i)).filter(|s| !Value::is_null_marker(s))) {
+                FieldType::Text => {
+                    let verdict = grouped_column(rows, i);
+                    grouped_notes.extend(grouped_note(header.trim(), &verdict));
+                    match verdict {
+                        GroupedColumn::Numbers { grouping, ty, .. } => {
+                            grouped.try_reserve(1).map_err(no_memory)?;
+                            grouped.push((k, grouping));
+                            ty
+                        }
+                        _ => FieldType::Text,
+                    }
+                }
+                ty => ty,
+            },
+        };
         fields.push(Field::new(copy_read_text(header.trim()).map_err(no_memory)?, ty));
     }
     let mut report = ReadReport { skipped: malformed, ..ReadReport::default() };
+    report.messages.extend(grouped_notes);
     report.columns_lacking = lacking.map(Box::new);
     if let Some((_, names)) = coordinate_names {
         let note = try_header_list(UNMATCHED_COORDINATES_PREFIX, names, UNMATCHED_COORDINATES_SUFFIX, coordinate_note_len)?;
@@ -5410,6 +5429,7 @@ where
     }
     let (mut bad_wkt, mut zm_rows, mut collection_rows) = (0usize, 0usize, 0usize);
     let (mut extra_cells, mut extra_rows) = (0usize, 0usize);
+    let mut grouped_text = String::new();
     for row in text_rows {
         let r = row.borrow();
         crate::progress::step(1)?;
@@ -5468,6 +5488,14 @@ where
         let mut attrs = Vec::new();
         attrs.try_reserve_exact(width).map_err(no_memory)?;
         for (k, (text, ty)) in cells().enumerate() {
+            // A column read as grouped numbers is parsed as the plain numbers they say.
+            let text = match grouped.iter().find(|(column, _)| *column == k) {
+                Some((_, grouping)) if !text.trim().is_empty() && !Value::is_null_marker(text) => {
+                    grouped_plain(text, *grouping, &mut grouped_text);
+                    grouped_text.as_str()
+                }
+                _ => text,
+            };
             let marker = Value::is_null_marker(text);
             if marker {
                 crate::source::null_text_at(&mut null_text, k);
@@ -5721,6 +5749,194 @@ impl TextColumn {
             ty => ty.unwrap_or(FieldType::Text),
         }
     }
+}
+
+/// The two characters a number written with thousands groups uses: `1,234,567.5` or `1.234.567,5`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Grouping {
+    thousands: char,
+    decimal: char,
+}
+
+const COMMA_THOUSANDS: Grouping = Grouping { thousands: ',', decimal: '.' };
+const DOT_THOUSANDS: Grouping = Grouping { thousands: '.', decimal: ',' };
+
+/// How a value is written in one [`Grouping`]: with how many thousands separators, and whether it
+/// has a decimal part.
+#[derive(Clone, Copy, Debug)]
+struct GroupedShape {
+    groups: usize,
+    decimal: bool,
+}
+
+impl GroupedShape {
+    /// Only this grouping reads it: two or more separators (`1,234,567`), or a separator and a
+    /// decimal part (`1,234.5`). `1,234` is 1234 or 1.234.
+    fn is_unambiguous(self) -> bool {
+        self.groups >= 2 || self.groups >= 1 && self.decimal
+    }
+}
+
+/// Whether `v` (trimmed) is a number in `g`: digits in groups of three after a first group of one to
+/// three digits (`1,234,567`), or plain digits, and a decimal part (`+1,234.5`, `12.5`). A code with
+/// a leading zero (`007`) is not a number.
+fn grouped_shape(v: &str, g: Grouping) -> Option<GroupedShape> {
+    let digits = v.strip_prefix(['-', '+']).unwrap_or(v);
+    let (whole, fraction) = match digits.split_once(g.decimal) {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (digits, None),
+    };
+    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if fraction.is_some_and(|f| !all_digits(f)) {
+        return None;
+    }
+    let mut parts = whole.split(g.thousands);
+    let first = parts.next().filter(|first| all_digits(first))?;
+    let mut groups = 0;
+    for part in parts {
+        if part.len() != 3 || !all_digits(part) {
+            return None;
+        }
+        groups += 1;
+    }
+    let first_fits = if groups == 0 { !has_leading_zero(first) } else { first.len() <= 3 && !first.starts_with('0') };
+    first_fits.then_some(GroupedShape { groups, decimal: fraction.is_some() })
+}
+
+/// `v` as plain number text: no thousands separators, a `.` for the decimal one.
+fn grouped_plain(v: &str, g: Grouping, out: &mut String) {
+    out.clear();
+    out.extend(v.trim().chars().filter(|c| *c != g.thousands).map(|c| if c == g.decimal { '.' } else { c }));
+}
+
+/// What a text column, none of whose values is a plain number, says about grouped numbers.
+#[derive(Debug, PartialEq)]
+enum GroupedColumn {
+    /// Nothing grouped in it: an ordinary text column, read as before.
+    NotGrouped,
+    /// Every value is a number in one grouping, and one only that grouping reads.
+    Numbers { grouping: Grouping, ty: FieldType, values: usize },
+    /// The values fit both groupings: `1,234` is 1234 or 1.234.
+    Ambiguous { value: String, as_comma: String, as_dot: String, values: usize },
+    /// Some values are grouped numbers and some aren't.
+    Mixed { numbers: usize, others: usize, first: String },
+    /// Grouped numbers a Double doesn't hold exactly.
+    TooLong,
+}
+
+/// A value as a note quotes it: control characters escaped, cut at 20 characters.
+fn quoted_value(v: &str) -> String {
+    let cut: String = v.chars().take(20).collect();
+    let more = if v.chars().nth(20).is_some() { "…" } else { "" };
+    format!("{}{more}", crate::loss::shown(&cut))
+}
+
+/// Sniffs column `i` of `rows`, a column that isn't plain numbers, for numbers written with
+/// thousands separators. It reads them only when every value fits one grouping and one value only
+/// that grouping allows; otherwise the column stays text, and a column with grouped-looking values
+/// says why.
+fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
+    #[derive(Default)]
+    struct Fit {
+        good: usize,
+        bad: usize,
+        unambiguous: bool,
+        first_bad: Option<String>,
+    }
+    let values = || rows.iter().filter_map(move |r| r.cell(i)).map(str::trim).filter(|v| !v.is_empty() && !Value::is_null_marker(v));
+    let (mut comma, mut dot) = (Fit::default(), Fit::default());
+    let (mut looks_grouped, mut both, mut first_both, mut count) = (false, 0usize, None::<&str>, 0usize);
+    for v in values() {
+        count += 1;
+        let (a, b) = (grouped_shape(v, COMMA_THOUSANDS), grouped_shape(v, DOT_THOUSANDS));
+        for (fit, shape) in [(&mut comma, a), (&mut dot, b)] {
+            match shape {
+                Some(s) => {
+                    fit.good += 1;
+                    fit.unambiguous |= s.is_unambiguous();
+                }
+                None => {
+                    fit.bad += 1;
+                    if fit.first_bad.is_none() {
+                        fit.first_bad = Some(quoted_value(v));
+                    }
+                }
+            }
+        }
+        // A dot alone (`1.234`) is a decimal point as often as a group: only commas, two dot groups,
+        // or both marks say "grouped".
+        looks_grouped |= a.is_some_and(|s| s.groups > 0) || b.is_some_and(GroupedShape::is_unambiguous);
+        if a.is_some() && b.is_some() && v.contains([',', '.']) {
+            both += 1;
+            first_both = first_both.or(Some(v));
+        }
+    }
+    if !looks_grouped {
+        return GroupedColumn::NotGrouped;
+    }
+    let grouping = match (comma.bad == 0 && comma.unambiguous, dot.bad == 0 && dot.unambiguous) {
+        (true, false) => Some(COMMA_THOUSANDS),
+        (false, true) => Some(DOT_THOUSANDS),
+        _ => None,
+    };
+    if let Some(grouping) = grouping {
+        let (mut column, mut plain) = (TextColumn::default(), String::new());
+        for v in values() {
+            grouped_plain(v, grouping, &mut plain);
+            column.add(&plain);
+        }
+        return match column.ty() {
+            FieldType::Text => GroupedColumn::TooLong,
+            ty => GroupedColumn::Numbers { grouping, ty, values: count },
+        };
+    }
+    if comma.bad == 0 || dot.bad == 0 {
+        // Every value fits a grouping, but none of them only that one.
+        return match first_both {
+            Some(v) => {
+                let plain = |g| {
+                    let mut out = String::new();
+                    grouped_plain(v, g, &mut out);
+                    out
+                };
+                GroupedColumn::Ambiguous {
+                    value: quoted_value(v),
+                    as_comma: plain(COMMA_THOUSANDS),
+                    as_dot: plain(DOT_THOUSANDS),
+                    values: both,
+                }
+            }
+            None => GroupedColumn::NotGrouped,
+        };
+    }
+    let best = if dot.good > comma.good { dot } else { comma };
+    GroupedColumn::Mixed { numbers: best.good, others: best.bad, first: best.first_bad.unwrap_or_default() }
+}
+
+/// What a read says of a column [`grouped_column`] looked at, if anything.
+fn grouped_note(column: &str, verdict: &GroupedColumn) -> Option<crate::loss::Note> {
+    let column = crate::loss::shown(column);
+    let count = |n: usize| if n == 1 { "1 value".to_string() } else { format!("{n} values") };
+    let text = match verdict {
+        GroupedColumn::NotGrouped => return None,
+        GroupedColumn::Numbers { grouping, values, .. } => {
+            format!("'{column}': read as numbers, '{}' taken as thousands separator ({})", grouping.thousands, count(*values))
+        }
+        GroupedColumn::Ambiguous { value, as_comma, as_dot, values } => {
+            format!("'{column}' kept as text: '{value}' could be {as_comma} or {as_dot} ({})", count(*values))
+        }
+        GroupedColumn::Mixed { numbers, others, first } => {
+            let look = if *numbers == 1 {
+                "1 value looks like a grouped number".to_string()
+            } else {
+                format!("{numbers} values look like grouped numbers")
+            };
+            let other = if *others == 1 { "1 doesn't".to_string() } else { format!("{others} don't") };
+            format!("'{column}' kept as text: {look} and {other} ('{first}')")
+        }
+        GroupedColumn::TooLong => format!("'{column}' kept as text: its grouped numbers are too long to hold exactly"),
+    };
+    Some(crate::loss::Note::plain(text))
 }
 
 /// Whether a number's text reads as a finite Double that, written with as many significant digits,
@@ -12459,6 +12675,93 @@ mod tests {
         assert_eq!(losses[0].as_str(), "4 whitespace-only values were read as empty (null), in 'value'");
         let (_, clean) = read_csv("value,note\n1,keep\n,empty\n", "clean").unwrap();
         assert!(clean.messages.iter().all(|n| !n.contains("whitespace-only")));
+    }
+
+    fn grouped_notes(report: &ReadReport) -> Vec<&str> {
+        report.messages.iter().map(crate::loss::Note::as_str).collect()
+    }
+
+    #[test]
+    fn csv_reads_comma_thousands_as_numbers_and_says_so() {
+        let csv = "name,lon,lat,affected\nA,0.5,0.5,\"12,345\"\nB,2.5,0.5,\"1,234,567\"\nC,4.5,0.5,900\n";
+        let (ds, report) = read_csv(csv, "points").unwrap();
+        assert_eq!(ds.fields[3].ty, FieldType::Integer);
+        let column: Vec<_> = (0..3).map(|r| ds.value(r, 3).clone()).collect();
+        assert_eq!(column, [Value::Int(12345), Value::Int(1234567), Value::Int(900)]);
+        assert_eq!(grouped_notes(&report), ["'affected': read as numbers, ',' taken as thousands separator (3 values)"]);
+        assert!(report.messages.iter().all(|n| n.loss.is_none()));
+    }
+
+    #[test]
+    fn csv_reads_dot_thousands_and_decimal_commas_as_doubles() {
+        let csv = "id,n\na,\"1.234.567\"\nb,\"12,5\"\nc,7\n";
+        let (ds, report) = read_csv(csv, "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Double);
+        let column: Vec<_> = (0..3).map(|r| ds.value(r, 1).clone()).collect();
+        assert_eq!(column, [Value::Float(1234567.0), Value::Float(12.5), Value::Float(7.0)]);
+        assert_eq!(grouped_notes(&report), ["'n': read as numbers, '.' taken as thousands separator (3 values)"]);
+    }
+
+    #[test]
+    fn csv_grouped_numbers_keep_nulls_signs_and_decimals() {
+        let csv = "id,n\na,\"-1,234,567\"\nb,\n c ,\" +2,000.5 \"\nd,<Null>\n";
+        let (ds, report) = read_csv(csv, "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Double);
+        let column: Vec<_> = (0..4).map(|r| ds.value(r, 1).clone()).collect();
+        assert_eq!(column, [Value::Float(-1234567.0), Value::Null, Value::Float(2000.5), Value::Null]);
+        assert!(
+            grouped_notes(&report).contains(&"'n': read as numbers, ',' taken as thousands separator (2 values)"),
+            "{:?}",
+            report.messages
+        );
+    }
+
+    #[test]
+    fn csv_keeps_ambiguous_grouped_columns_as_text_and_says_why() {
+        let (ds, report) = read_csv("id,affected\na,\"1,234\"\nb,\"5,678\"\n", "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Text);
+        assert_eq!(ds.value(0, 1), &Value::Text("1,234".into()));
+        assert_eq!(grouped_notes(&report), ["'affected' kept as text: '1,234' could be 1234 or 1.234 (2 values)"]);
+    }
+
+    #[test]
+    fn csv_keeps_mixed_grouped_columns_as_text_and_says_why() {
+        let (ds, report) = read_csv("id,affected\na,\"1,234,567\"\nb,\"2,000,000\"\nc,n/a\n", "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Text);
+        assert_eq!(grouped_notes(&report), ["'affected' kept as text: 2 values look like grouped numbers and 1 doesn't ('n/a')"]);
+        let (_, report) = read_csv("id,affected\na,\"1,234,567\"\nb,n/a\n", "t").unwrap();
+        assert_eq!(grouped_notes(&report), ["'affected' kept as text: 1 value looks like a grouped number and 1 doesn't ('n/a')"]);
+        // The two groupings in one column don't agree with each other.
+        let (ds, report) = read_csv("id,n\na,\"1,234,567\"\nb,\"1.234.567\"\n", "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Text);
+        assert_eq!(grouped_notes(&report).len(), 1, "{:?}", report.messages);
+    }
+
+    #[test]
+    fn csv_ordinary_columns_say_nothing_about_grouped_numbers() {
+        let csv = "name,count,ratio,note\nA,1,0.5,\"Smith, John\"\nB,2,1.25,3.141\nC,3,2,n/a\n";
+        let (ds, report) = read_csv(csv, "t").unwrap();
+        let types: Vec<_> = ds.fields.iter().map(|f| f.ty).collect();
+        assert_eq!(types, [FieldType::Text, FieldType::Integer, FieldType::Double, FieldType::Text]);
+        assert!(report.messages.is_empty(), "{:?}", report.messages);
+        // Codes with leading zeros stay text, without a note.
+        let (ds, report) = read_csv("zip\n01234\n\"2,000,000\"\n", "t").unwrap();
+        assert_eq!(ds.fields[0].ty, FieldType::Text);
+        assert_eq!(grouped_notes(&report).len(), 1);
+    }
+
+    /// Every way into a CSV (text, bytes, gzip, a zip's member) types a grouped column alike.
+    #[test]
+    fn csv_routes_read_grouped_numbers_alike() {
+        let csv = "id,affected\na,\"12,345\"\nb,\"1,234,567\"\n";
+        let expect = |(ds, report): (Dataset, ReadReport), route: &str| {
+            assert_eq!(ds.fields[1].ty, FieldType::Integer, "{route}");
+            assert_eq!(ds.value(1, 1), &Value::Int(1234567), "{route}");
+            assert!(grouped_notes(&report).iter().any(|n| n.contains("read as numbers")), "{route}: {:?}", report.messages);
+        };
+        expect(read_csv(csv, "t").unwrap(), "text");
+        expect(read_delimited_bytes("t.csv", csv.as_bytes(), &CsvOptions::default()).unwrap(), "bytes");
+        expect(read_bytes("t.csv", csv.as_bytes()).unwrap(), "read_bytes");
     }
 
     /// CSV and dBase read text `<Null>`, in any case and with spaces around it, as null.
