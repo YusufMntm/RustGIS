@@ -67,6 +67,19 @@ pub struct DataTile {
 /// here), for the caller to draw it as before. With `labels`, the labels of a pixmap that size
 /// at `frame`.
 pub fn vector_tiles(spec: &Spec, frame: &Frame, view: &Extent, reach: Option<&Extent>, labels: Option<(u32, u32)>) -> Option<VectorTiles> {
+    vector_tiles_in_view(spec, frame, view, reach, labels, view)
+}
+
+/// Like [`vector_tiles`], counting fetch status only over tiles intersecting `status_view`
+/// (the actual viewport, excluding any fetch margin).
+pub fn vector_tiles_in_view(
+    spec: &Spec,
+    frame: &Frame,
+    view: &Extent,
+    reach: Option<&Extent>,
+    labels: Option<(u32, u32)>,
+    status_view: &Extent,
+) -> Option<VectorTiles> {
     let Resolve::Ready(r) = resolve(spec) else { return None };
     if !(frame.m_per_px.is_finite() && frame.m_per_px > 0.0 && frame.ppp.is_finite() && frame.ppp > 0.0) {
         return None;
@@ -78,7 +91,7 @@ pub fn vector_tiles(spec: &Spec, frame: &Frame, view: &Extent, reach: Option<&Ex
     let mut pending = false;
     let mut error = crate::draw::left_out(&r, frame, true);
     let mut selection_error = None;
-    let selection = tiles_in(src, view, reach, frame, zoom, &mut pending, &mut selection_error);
+    let selection = tiles_in(src, view, reach, frame, zoom, &mut pending, &mut selection_error, Some((source.as_str(), status_view)));
     // Mesh backgrounds cover only returned data squares. When selection leaves holes,
     // ordinary drawing paints the whole background and the remaining geometry together.
     if selection.mesh_gaps
@@ -93,8 +106,9 @@ pub fn vector_tiles(spec: &Spec, frame: &Frame, view: &Extent, reach: Option<&Ex
     let mut outcome = selection.outcome;
     let mut d = Drawn::default();
     if let Some(size) = labels {
-        let (_, label_outcome) = draw_layers_outcome(None, size, &frame.extent(size.0, size.1), &r, frame, Pass::Labels, &mut d);
-        outcome.merge_pass(label_outcome);
+        let (_, label_outcome) =
+            draw_layers_outcome(None, size, &frame.extent(size.0, size.1), Some(status_view), &r, frame, Pass::Labels, &mut d);
+        outcome.merge(label_outcome);
     }
     crate::status::record_outcome(spec, &outcome);
     if let Some(refused) = d.error {

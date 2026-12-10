@@ -1254,7 +1254,7 @@ fn forget_resources(resources: &std::collections::HashSet<String>, bases: &std::
     // Map tiles made from a service's pictures, kept only while one is missing or on its way,
     // and their plans: all are made again (those kept in the cache stay till `clear`).
     crate::warp::forget();
-    crate::status::retain_urls(|url| !resources.contains(resource_of(url)) && !bases.contains(canonical_resource(url)));
+    crate::status::retain_urls(|url| !resources.contains(forgotten_as(resource_of(url))) && !bases.contains(canonical_resource(url)));
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 

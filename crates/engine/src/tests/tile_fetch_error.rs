@@ -150,3 +150,63 @@ fn routine_404_only_sets_no_fetch_error() {
     assert!(listed[0].get("fetchError").is_none(), "404-only must not set fetchError: {listed}");
     let _ = std::fs::remove_file(&out);
 }
+
+/// Display-only `map.setTiles` edits (such as toggling `resampling` to `nearest`) preserve
+/// `fetchError`, and off-viewport `share.exportRaster` draws do not clear or overwrite it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn export_raster_and_resampling_edit_preserve_fetch_error() {
+    if isolate_process_test("tests::tile_fetch_error::export_raster_and_resampling_edit_preserve_fetch_error") {
+        return;
+    }
+    let png = red_tile_png();
+    crate::render::rustgis_tiles::cache::set_fetcher(move |url, done| {
+        // Tiles in the western half (where the map view sits) fail with 400; tiles in the eastern
+        // half (exported by `share.exportRaster`) succeed.
+        let coords = url.strip_prefix("https://export-keep.example/").and_then(|rest| {
+            let mut parts = rest.split('/');
+            let z: u32 = parts.next()?.parse().ok()?;
+            let x: u32 = parts.next()?.parse().ok()?;
+            Some((z, x))
+        });
+        if coords.is_some_and(|(z, x)| z == 0 || x < (1u32 << z) / 2) {
+            done(Err("http status: 400".into()));
+        } else {
+            done(Ok(png.clone()));
+        }
+    });
+
+    let map_png = temp_png("export-keep-map");
+    let export_tif = map_png.with_file_name("export.tif");
+    let mut s = Session::new(Project::default());
+    s.map_mut().basemap = rustgis_map::Basemap::Blank;
+    // View strictly in the western hemisphere (lon -90, lat 20) so all on-screen tiles fail.
+    s.map_mut().camera = rustgis_map::Camera {
+        center: rustgis_geom::lonlat_to_merc(rustgis_geom::Coord::new(-90.0, 20.0)),
+        res: 2000.0,
+        bearing: 0.0,
+        pitch: 0.0,
+    };
+    s.run("map.addTiles", &json!({"url": "https://export-keep.example/{z}/{x}/{y}.png", "kind": "raster", "name": "Web"})).unwrap();
+    export_map(&mut s, &map_png);
+
+    let initial = s.run("map.tiles", &json!({})).unwrap()[0]["fetchError"].as_str().expect("fetchError should be set").to_string();
+    assert!(initial.starts_with("every tile in view failed: http status: 400 ("), "{initial}");
+
+    // Display-only resampling edit (`nearest`) must keep the recorded `fetchError`.
+    s.run("map.setTiles", &json!({"name": "Web", "resampling": "nearest"})).unwrap();
+    let after_nearest = s.run("map.tiles", &json!({})).unwrap()[0]["fetchError"].as_str().map(str::to_string);
+    assert_eq!(after_nearest.as_deref(), Some(initial.as_str()), "changing resampling must keep fetchError");
+
+    // Exporting another bbox (eastern hemisphere, where tiles succeed) must not clear the map's `fetchError`.
+    s.run(
+        "share.exportRaster",
+        &json!({"tiles": "Web", "path": export_tif.display().to_string(), "bbox": [40.0, 10.0, 50.0, 20.0], "zoom": 3}),
+    )
+    .unwrap();
+    let after_export = s.run("map.tiles", &json!({})).unwrap()[0]["fetchError"].as_str().map(str::to_string);
+    assert_eq!(after_export.as_deref(), Some(initial.as_str()), "share.exportRaster must not clear map fetchError");
+
+    let _ = std::fs::remove_file(&map_png);
+    let _ = std::fs::remove_file(&export_tif);
+}

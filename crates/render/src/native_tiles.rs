@@ -232,6 +232,7 @@ pub(crate) fn draw(pm: &mut Pixmap, n: &Native, t: &TileLayer, view: &View, flat
             // layer's error.
             State::Failed(e) if matches!(n.how, How::Tiles(_)) && rustgis_tiles::warp::missing(&e) => {
                 not_there += 1;
+                outcome.absent += 1;
                 first_status = first_status.or_else(|| cache::http_status(&e));
             }
             State::Failed(e) if e == cache::DROPPED => {
