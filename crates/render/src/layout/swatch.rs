@@ -42,7 +42,7 @@ pub(super) fn swatch(
         let cast = composited(pm, (lo, y, hi - lo, h), opacity, |c, (cl, ct)| {
             // Said only of a row that shows, as its marks are. A swatch that shows no ink casts no
             // shadow: none of it is cut off.
-            let shows = shows_ink((x, y, w, h), (lo, y, hi - lo, h), gt, (s, strokes, fills), (across, ppp * k));
+            let shows = ink.is_some() && shows_ink((x, y, w, h), (lo, y, hi - lo, h), gt, (s, strokes, fills), (across, ppp * k));
             say_past_row(l, b, ink.filter(|_| shows), (lo, y, hi - lo, h), ppp * k);
             let cell = (x - cl, y - ct, w, h);
             if gt == GeometryType::Point {
@@ -94,7 +94,10 @@ pub(super) fn swatch(
             capped = stacked_swatch(c, cell, l, (s, strokes, fills), (ppp, across), k);
         }
     });
-    if !drawn && shows_ink((x, y, w, h), (left, y, right - left, h), gt, (s, strokes, fills), (across, ppp * k)) {
+    if !drawn
+        && on_canvas(pm, (left, y, right - left, h))
+            .is_some_and(|clip| shows_ink((x, y, w, h), clip, gt, (s, strokes, fills), (across, ppp * k)))
+    {
         crate::approximations::legend_swatch_left_out(&l.name);
     }
     // A line's marks left out, said as a line outside any layer.
@@ -147,6 +150,17 @@ pub(super) fn say_past_row(
 /// Whether `b` overlaps the box `(x, y, w, h)` with positive area.
 fn overlaps(b: Rect, (x, y, w, h): (f32, f32, f32, f32)) -> bool {
     w > 0.0 && h > 0.0 && b.right() > x && b.left() < x + w && b.bottom() > y && b.top() < y + h
+}
+
+/// The part of the box `(x, y, w, h)` that lies on `pm` (`0..width`, `0..height`), or `None` when
+/// it is empty or not finite.
+fn on_canvas(pm: &Canvas, (x, y, w, h): (f32, f32, f32, f32)) -> Option<(f32, f32, f32, f32)> {
+    if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) {
+        return None;
+    }
+    let (x0, y0) = (x.max(0.0), y.max(0.0));
+    let (x1, y1) = ((x + w).min(pm.width() as f32), (y + h).min(pm.height() as f32));
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
 }
 
 /// Pixel bounds `(left, top, right, bottom)` enclosing the polyline `pts` shifted `d` pixels to the
@@ -868,6 +882,85 @@ mod tests {
                 let (inked, said) = run(&inside, record, false);
                 assert!(inked, "{name} drawn, recorded {record}");
                 assert!(said.is_empty(), "{name} drawn, recorded {record}: {said:?}");
+            }
+        }
+    }
+
+    /// A row partly above the canvas whose line ink lies wholly above `y = 0` draws no pixels on
+    /// the page, so a failed sub-canvas allocation emits no `DroppedLegendSwatch` (#4127).
+    #[test]
+    fn a_row_whose_line_ink_lies_above_the_canvas_says_nothing_when_unallocated() {
+        use rustgis_data::Dataset;
+        use rustgis_map::{Map, Rgba, Symbol};
+        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle };
+        let mut map = Map::new("Map");
+        let id = map.add_dataset(Dataset::new("Roads", GeometryType::Polyline, Vec::new()));
+        let line = map.layer(id).unwrap().clone();
+        let s = Symbol { stroke: Rgba::rgb(200, 0, 0), stroke_width: 1.0, ..Symbol::default_for(GeometryType::Polyline, 0) };
+        let run = |record: bool, fail: bool| {
+            let mut pm = if record { Canvas::recording(60, 40).unwrap() } else { Canvas::new(60, 40).unwrap() };
+            let _ = crate::approximations::take();
+            let _cap = fail.then(|| crate::canvas::SubLimit::set(0));
+            swatch(&mut pm, (10.0, -13.0, 16.0, 15.0), &line, (&s, &[], &[]), 0.5, 1.0, (1.0, across, (0.0, 6.0)));
+            drop(_cap);
+            let said: Vec<_> = crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect();
+            let inked = if record {
+                !pm.into_drawing().unwrap().finish().2.is_empty()
+            } else {
+                pm.into_pixmap().pixels().iter().any(|p| p.alpha() > 0)
+            };
+            (inked, said)
+        };
+        for record in [false, true] {
+            let (_, said) = run(record, true);
+            assert!(said.is_empty(), "above canvas failed, recorded {record}: {said:?}");
+            if !record {
+                let (inked, said) = run(false, false);
+                assert!(!inked, "above canvas draws no pixels on the page");
+                assert!(said.is_empty(), "above canvas drawn: {said:?}");
+            }
+        }
+    }
+
+    /// The same width-1 line row positioned where its ink intersects the canvas (both fully on the
+    /// page and partly clipped at the top edge) reports `DroppedLegendSwatch` when sub-canvas
+    /// allocation fails (#4127).
+    #[test]
+    fn a_row_whose_line_ink_meets_the_canvas_says_so_when_unallocated() {
+        use rustgis_data::{Dataset, loss::LossCode};
+        use rustgis_map::{Map, Rgba, Symbol};
+        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle };
+        let mut map = Map::new("Map");
+        let id = map.add_dataset(Dataset::new("Roads", GeometryType::Polyline, Vec::new()));
+        let line = map.layer(id).unwrap().clone();
+        let s = Symbol { stroke: Rgba::rgb(200, 0, 0), stroke_width: 1.0, ..Symbol::default_for(GeometryType::Polyline, 0) };
+        let want = [(
+            Some(LossCode::DroppedLegendSwatch),
+            "Roads: its legend swatch isn't drawn, as there isn't memory for its picture".to_string(),
+        )];
+        let run = |y: f32, record: bool, fail: bool| {
+            let mut pm = if record { Canvas::recording(60, 40).unwrap() } else { Canvas::new(60, 40).unwrap() };
+            let _ = crate::approximations::take();
+            let _cap = fail.then(|| crate::canvas::SubLimit::set(0));
+            swatch(&mut pm, (10.0, y, 16.0, 15.0), &line, (&s, &[], &[]), 0.5, 1.0, (1.0, across, (0.0, 6.0)));
+            drop(_cap);
+            let said: Vec<_> = crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect();
+            let inked = if record {
+                !pm.into_drawing().unwrap().finish().2.is_empty()
+            } else {
+                pm.into_pixmap().pixels().iter().any(|p| p.alpha() > 0)
+            };
+            (inked, said)
+        };
+        for record in [false, true] {
+            for y in [10.0, -5.0] {
+                let (inked, said) = run(y, record, true);
+                assert!(!inked, "y={y} failed, recorded {record}");
+                assert_eq!(said, want, "y={y} failed, recorded {record}");
+
+                let (inked, said) = run(y, record, false);
+                assert!(inked, "y={y} drawn, recorded {record}");
+                assert!(said.is_empty(), "y={y} drawn, recorded {record}: {said:?}");
             }
         }
     }
