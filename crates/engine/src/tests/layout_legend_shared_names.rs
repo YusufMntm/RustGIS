@@ -365,3 +365,161 @@ fn copy_rename_onto_shared_name_leaves_layer_order_and_exclude_unchanged() {
     assert_eq!(got["layer_order"], json!(["Rivers", "Streams"]));
     assert_eq!(got["exclude"], json!(["Rivers", "Streams"]));
 }
+
+#[test]
+fn copying_listed_layers_respects_the_limit() {
+    let limit = rustgis_map::layout::MAX_LEGEND_EXCLUDED;
+    let mut full: Vec<String> = Vec::with_capacity(limit);
+    full.push("Rivers".into());
+    for i in 1..limit - 1 {
+        full.push(format!("Layer{i}"));
+    }
+    full.push("Tail".into());
+    assert_eq!(full.len(), limit);
+
+    // Both `exclude` and `layer_order` at the limit: neither grows, last entry stays, one notice.
+    let (mut s, legend, cities, _) = shared_rivers();
+    let el = s.project.layouts[0].elements.iter_mut().find(|e| e.id == legend as u32).unwrap();
+    let rustgis_map::layout::ElementKind::Legend { exclude, layer_order, .. } = &mut el.kind else {
+        panic!("expected legend");
+    };
+    *exclude = full.clone();
+    *layer_order = full.clone();
+
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer": cities, "name": "Brooks"})).unwrap();
+
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].loss, Some(rustgis_data::loss::LossCode::DroppedLegendSetting));
+    assert!(
+        notices[0].text.contains("'Rivers', renamed 'Brooks', did not get its exclusion or place in the order in 1 legend(s)")
+            && notices[0].text.contains(&limit.to_string()),
+        "{:?}",
+        notices[0].text
+    );
+    assert!(matches!(
+        &notices[0].localized,
+        Some(crate::notice_text::NoticeText::Format { key, .. }) if key.contains("did not get its exclusion or place in the order")
+    ));
+    let el = s.project.layouts[0].elements.iter().find(|e| e.id == legend as u32).unwrap();
+    let rustgis_map::layout::ElementKind::Legend { exclude, layer_order, labels, .. } = &el.kind else {
+        panic!("expected legend");
+    };
+    assert_eq!(exclude, &full);
+    assert_eq!(exclude.last().map(String::as_str), Some("Tail"));
+    assert_eq!(layer_order, &full);
+    assert_eq!(layer_order.last().map(String::as_str), Some("Tail"));
+    // Other legend settings still copied to the new name.
+    assert_eq!(labels.get("Brooks").map(String::as_str), Some("Water"));
+
+    // Only `layer_order` at the limit: `layer_order` stays unchanged, `exclude` still copies, notice fires.
+    let (mut s, legend, cities, _) = shared_rivers();
+    let el = s.project.layouts[0].elements.iter_mut().find(|e| e.id == legend as u32).unwrap();
+    let rustgis_map::layout::ElementKind::Legend { layer_order, .. } = &mut el.kind else {
+        panic!("expected legend");
+    };
+    *layer_order = full.clone();
+
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer": cities, "name": "Brooks"})).unwrap();
+
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].loss, Some(rustgis_data::loss::LossCode::DroppedLegendSetting));
+    let el = s.project.layouts[0].elements.iter().find(|e| e.id == legend as u32).unwrap();
+    let rustgis_map::layout::ElementKind::Legend { exclude, layer_order, .. } = &el.kind else {
+        panic!("expected legend");
+    };
+    assert_eq!(layer_order, &full);
+    assert_eq!(exclude, &vec!["Rivers".to_string(), "Brooks".to_string()]);
+
+    // One below the limit: both lists copy cleanly to the limit with no notice.
+    let mut fits = full;
+    fits.pop();
+    assert_eq!(fits.len(), limit - 1);
+    let (mut s, legend, cities, _) = shared_rivers();
+    let el = s.project.layouts[0].elements.iter_mut().find(|e| e.id == legend as u32).unwrap();
+    let rustgis_map::layout::ElementKind::Legend { exclude, layer_order, .. } = &mut el.kind else {
+        panic!("expected legend");
+    };
+    *exclude = fits.clone();
+    *layer_order = fits;
+
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer": cities, "name": "Brooks"})).unwrap();
+
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
+    let el = s.project.layouts[0].elements.iter().find(|e| e.id == legend as u32).unwrap();
+    let rustgis_map::layout::ElementKind::Legend { exclude, layer_order, .. } = &el.kind else {
+        panic!("expected legend");
+    };
+    assert_eq!(exclude.len(), limit);
+    assert_eq!(&exclude[..2], ["Rivers", "Brooks"]);
+    assert_eq!(layer_order.len(), limit);
+    assert_eq!(&layer_order[..2], ["Rivers", "Brooks"]);
+}
+
+#[test]
+fn copying_labels_respects_the_limit() {
+    let limit = rustgis_map::layout::MAX_LEGEND_LABELS;
+    let mut full: std::collections::BTreeMap<String, String> = (1..limit).map(|i| (format!("Layer{i:04}"), format!("Label {i}"))).collect();
+    full.insert("Rivers".into(), "Water".into());
+    assert_eq!(full.len(), limit);
+
+    let (mut s, legend, cities, _) = shared_rivers();
+    let el = s.project.layouts[0].elements.iter_mut().find(|e| e.id == legend as u32).unwrap();
+    let rustgis_map::layout::ElementKind::Legend { labels, .. } = &mut el.kind else {
+        panic!("expected legend");
+    };
+    *labels = full.clone();
+
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer": cities, "name": "Brooks"})).unwrap();
+
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].loss, Some(rustgis_data::loss::LossCode::DroppedLegendSetting));
+    assert!(
+        notices[0].text.contains("'Rivers', renamed 'Brooks', did not get its label in 1 legend(s)")
+            && notices[0].text.contains(&limit.to_string()),
+        "{:?}",
+        notices[0].text
+    );
+    assert!(matches!(
+        &notices[0].localized,
+        Some(crate::notice_text::NoticeText::Format { key, .. }) if key.contains("did not get its label")
+    ));
+    let el = s.project.layouts[0].elements.iter().find(|e| e.id == legend as u32).unwrap();
+    let rustgis_map::layout::ElementKind::Legend { labels, exclude, .. } = &el.kind else {
+        panic!("expected legend");
+    };
+    assert_eq!(labels, &full);
+    assert_eq!(labels.get("Rivers").map(String::as_str), Some("Water"));
+    assert!(!labels.contains_key("Brooks"));
+    // Other legend settings still copied to the new name.
+    assert_eq!(exclude, &vec!["Rivers".to_string(), "Brooks".to_string()]);
+
+    // One below the limit: label copies cleanly with no notice.
+    let mut fits = full;
+    fits.remove("Layer0001");
+    assert_eq!(fits.len(), limit - 1);
+    let (mut s, legend, cities, _) = shared_rivers();
+    let el = s.project.layouts[0].elements.iter_mut().find(|e| e.id == legend as u32).unwrap();
+    let rustgis_map::layout::ElementKind::Legend { labels, .. } = &mut el.kind else {
+        panic!("expected legend");
+    };
+    *labels = fits;
+
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer": cities, "name": "Brooks"})).unwrap();
+
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
+    let el = s.project.layouts[0].elements.iter().find(|e| e.id == legend as u32).unwrap();
+    let rustgis_map::layout::ElementKind::Legend { labels, .. } = &el.kind else {
+        panic!("expected legend");
+    };
+    assert_eq!(labels.len(), limit);
+    assert_eq!(labels.get("Rivers").map(String::as_str), Some("Water"));
+    assert_eq!(labels.get("Brooks").map(String::as_str), Some("Water"));
+}

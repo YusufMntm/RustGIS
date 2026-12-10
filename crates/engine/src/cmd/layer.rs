@@ -8814,13 +8814,18 @@ fn rename_listed(names: &mut Vec<String>, old: &str, new: &str) {
 }
 
 /// Lists `new` right after `old` in a legend's list of layer names when `old` is there and `new`
-/// is not (#4142).
-fn copy_listed(names: &mut Vec<String>, old: &str, new: &str) {
+/// is not (#4142), unless the list is already at `MAX_LEGEND_EXCLUDED`. Returns whether insertion
+/// was skipped for the limit.
+fn copy_listed(names: &mut Vec<String>, old: &str, new: &str) -> bool {
     if let Some(i) = names.iter().position(|x| x.eq_ignore_ascii_case(old))
         && !names.iter().any(|x| x.eq_ignore_ascii_case(new))
     {
+        if names.len() >= rustgis_map::layout::MAX_LEGEND_EXCLUDED {
+            return true;
+        }
         names.insert(i + 1, new.to_string());
     }
+    false
 }
 
 /// Legends that leave out, order or label layer `old` of the active map, in the frames that show it,
@@ -8846,7 +8851,7 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
     let shared = new.is_some_and(|n| named(s, n) > 1);
     let map = s.map().name.clone();
     let (mut unlabelled, mut unclassed, mut unhidden) = (0usize, 0usize, 0usize);
-    let (mut class_labels_capped, mut hidden_classes_capped) = (0usize, 0usize);
+    let (mut labels_capped, mut listed_capped, mut class_labels_capped, mut hidden_classes_capped) = (0usize, 0usize, 0usize, 0usize);
     for layout in &mut s.project.layouts {
         let frames: Vec<u32> = layout
             .elements
@@ -8869,7 +8874,8 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
             {
                 // Its label (#1654), moved off the old name — or copied when another layer still
                 // bears it (#4142) — onto the new one unless another layer bears that name, whose
-                // label (or none) the renamed layer then shares.
+                // label (or none) the renamed layer then shares, or copying would push the legend
+                // past its layer-label limit.
                 let label = if copy {
                     labels.iter().filter(|(n, _)| n.eq_ignore_ascii_case(old)).map(|(_, l)| l.clone()).next_back()
                 } else {
@@ -8878,8 +8884,12 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
                 };
                 match (new, label, shared) {
                     (Some(n), Some(l), false) => {
-                        labels.retain(|x, _| !x.eq_ignore_ascii_case(n));
-                        labels.insert(n.to_string(), l);
+                        if copy && labels.keys().filter(|x| !x.eq_ignore_ascii_case(n)).count() >= rustgis_map::layout::MAX_LEGEND_LABELS {
+                            labels_capped += 1;
+                        } else {
+                            labels.retain(|x, _| !x.eq_ignore_ascii_case(n));
+                            labels.insert(n.to_string(), l);
+                        }
                     }
                     (Some(_), Some(_), true) => unlabelled += 1,
                     _ => {}
@@ -8913,6 +8923,7 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
                     FollowClass::Shared => unhidden += 1,
                     FollowClass::AtLimit => hidden_classes_capped += 1,
                 }
+                let mut listed_capped_here = false;
                 match new {
                     // Another layer the legend lists bears the new name: carrying the exclusion
                     // over would take that one out too, so the renamed layer is listed with it.
@@ -8920,7 +8931,7 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
                     Some(n) if shared && !exclude.iter().any(|x| x.eq_ignore_ascii_case(n)) => {
                         exclude.retain(|x| !x.eq_ignore_ascii_case(old));
                     }
-                    Some(n) if copy => copy_listed(exclude, old, n),
+                    Some(n) if copy => listed_capped_here |= copy_listed(exclude, old, n),
                     Some(n) => rename_listed(exclude, old, n),
                     None => exclude.retain(|x| !x.eq_ignore_ascii_case(old)),
                 }
@@ -8931,9 +8942,12 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
                 // two was.
                 match new {
                     Some(_) if copy && shared => {}
-                    Some(n) if copy => copy_listed(layer_order, old, n),
+                    Some(n) if copy => listed_capped_here |= copy_listed(layer_order, old, n),
                     Some(n) => rename_listed(layer_order, old, n),
                     None => layer_order.retain(|x| !x.eq_ignore_ascii_case(old)),
+                }
+                if listed_capped_here {
+                    listed_capped += 1;
                 }
                 // The column it starts (#3445) moves with a sole layer, not on a copy: a name opens
                 // only one column at its first row, so copying the break would split the column
@@ -9001,6 +9015,34 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
             crate::notice_text::NoticeText::format(
                 "'{old}', renamed '{new}', lost its label in {count} legend(s): another layer is called '{new}', and a legend labels layers by name",
                 [("old", old.to_string().into()), ("new", n.to_string().into()), ("count", unlabelled.to_string().into())],
+            ),
+        );
+    }
+    if let Some(n) = new.filter(|_| labels_capped > 0) {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedLegendSetting,
+            crate::notice_text::NoticeText::format(
+                "'{old}', renamed '{new}', did not get its label in {count} legend(s): the legend would pass its limit of {limit} layer labels",
+                [
+                    ("old", old.to_string().into()),
+                    ("new", n.to_string().into()),
+                    ("count", labels_capped.to_string().into()),
+                    ("limit", rustgis_map::layout::MAX_LEGEND_LABELS.to_string().into()),
+                ],
+            ),
+        );
+    }
+    if let Some(n) = new.filter(|_| listed_capped > 0) {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedLegendSetting,
+            crate::notice_text::NoticeText::format(
+                "'{old}', renamed '{new}', did not get its exclusion or place in the order in {count} legend(s): the legend would pass its limit of {limit} listed layers",
+                [
+                    ("old", old.to_string().into()),
+                    ("new", n.to_string().into()),
+                    ("count", listed_capped.to_string().into()),
+                    ("limit", rustgis_map::layout::MAX_LEGEND_EXCLUDED.to_string().into()),
+                ],
             ),
         );
     }
