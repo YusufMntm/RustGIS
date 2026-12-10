@@ -66,6 +66,9 @@ pub struct DataTile {
 /// otherwise (the style isn't ready, has more than one vector source or shows raster layers
 /// here), for the caller to draw it as before. With `labels`, the labels of a pixmap that size
 /// at `frame`.
+///
+/// Records fetch status against `view` (the fetch extent); callers drawing a screen must use
+/// [`vector_tiles_in_view`] with the screen extent instead.
 pub fn vector_tiles(spec: &Spec, frame: &Frame, view: &Extent, reach: Option<&Extent>, labels: Option<(u32, u32)>) -> Option<VectorTiles> {
     vector_tiles_in_view(spec, frame, view, reach, labels, view)
 }
@@ -91,7 +94,8 @@ pub fn vector_tiles_in_view(
     let mut pending = false;
     let mut error = crate::draw::left_out(&r, frame, true);
     let mut selection_error = None;
-    let selection = tiles_in(src, view, reach, frame, zoom, &mut pending, &mut selection_error, Some((source.as_str(), status_view)));
+    let status = draws_shapes_at(&r, &source, zoom).then_some((source.as_str(), status_view));
+    let selection = tiles_in(src, view, reach, frame, zoom, &mut pending, &mut selection_error, status);
     // Mesh backgrounds cover only returned data squares. When selection leaves holes,
     // ordinary drawing paints the whole background and the remaining geometry together.
     if selection.mesh_gaps
@@ -167,6 +171,20 @@ fn drawn_source(r: &Resolved, level: u8) -> Option<String> {
         }
     }
     source.map(String::from)
+}
+
+/// Whether a drawable shape layer uses `source` at the current fractional `zoom`.
+///
+/// [`drawn_source`] checks the whole integer level `[level, level + 1)` so tiles can be fetched
+/// for mesh preparation ahead of a sub-level `minzoom`, while the GPU filters mesh runs by the
+/// current zoom; only an active shape source should count toward fetch status.
+fn draws_shapes_at(r: &Resolved, source: &str, zoom: f32) -> bool {
+    r.style.layers.iter().any(|l| {
+        l.visible_at(zoom)
+            && l.source.as_deref() == Some(source)
+            && matches!(l.kind, LayerKind::Fill | LayerKind::FillExtrusion | LayerKind::Line | LayerKind::Circle)
+            && !l.has_paint("line-pattern")
+    })
 }
 
 /// The shapes of one style layer in a tile, the zooms they show at, and the size of the tile's
@@ -745,5 +763,86 @@ mod tests {
         let f = Frame { m_per_px: f64::NAN, ..frame(2.5) };
         assert!(vector_tiles(&spec, &f, &frame(2.5).extent(300, 200), None, None).is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn inactive_shape_source_does_not_clear_label_fetch_error() {
+        let _turn = crate::cache::turn();
+        crate::cache::clear();
+
+        let empty_mvt = crate::mvt::encode(&Tile { layers: Vec::new() });
+        crate::cache::set_fetcher(move |url, done| {
+            if url == "https://inactive-shape.example/style.json" {
+                done(Ok(serde_json::json!({
+                    "version": 8,
+                    "sources": {
+                        "fills": {"type": "vector", "tiles": ["https://inactive-fills.example/{z}/{x}/{y}.pbf"]},
+                        "labels": {"type": "vector", "tiles": ["https://inactive-labels.example/{z}/{x}/{y}.pbf"]}
+                    },
+                    "layers": [
+                        {"id": "f", "type": "fill", "source": "fills", "source-layer": "parks", "minzoom": 2.5, "paint": {"fill-color": "#99cc99"}},
+                        {"id": "l", "type": "symbol", "source": "labels", "source-layer": "pois", "layout": {"text-field": "name"}}
+                    ]
+                })
+                .to_string()
+                .into_bytes()));
+            } else if url.starts_with("https://inactive-fills.example/") {
+                done(Ok(empty_mvt.clone()));
+            } else {
+                done(Err("http status: 400".into()));
+            }
+        });
+
+        let spec = Spec {
+            kind: Kind::Style,
+            url: "https://inactive-shape.example/style.json".into(),
+            subdomains: Vec::new(),
+            min_zoom: 0,
+            max_zoom: 14,
+            tile_size: 512,
+            tms: false,
+            attribution: String::new(),
+            layers: Vec::new(),
+            style_layers: String::new(),
+            hidden_layers: Vec::new(),
+            nearest: false,
+        };
+        let _ = resolve(&spec);
+        crate::cache::wait(std::time::Duration::from_secs(5));
+        assert!(matches!(resolve(&spec), Resolve::Ready(_)));
+
+        let tile_ext = crate::template::TileId { z: 2, x: 1, y: 1 }.extent();
+        let frame_at = |z: f64| {
+            let m_per_px = 2.0 * template::HALF_WORLD / (512.0 * z.exp2());
+            Frame {
+                left: (tile_ext.min_x + tile_ext.max_x) * 0.5 - 64.0 * m_per_px,
+                top: (tile_ext.min_y + tile_ext.max_y) * 0.5 + 64.0 * m_per_px,
+                m_per_px,
+                ppp: 1.0,
+            }
+        };
+
+        // At zoom 2.2 the fill (`minzoom: 2.5`) is inactive: its tiles are still fetched for mesh
+        // preparation, but its Ready tiles must not hide the always-visible label source's failure.
+        let f22 = frame_at(2.2);
+        let v22 = f22.extent(128, 128);
+        let _ = vector_tiles_in_view(&spec, &f22, &v22, None, Some((128, 128)), &v22);
+        crate::cache::wait(std::time::Duration::from_secs(5));
+        let vt22 = vector_tiles_in_view(&spec, &f22, &v22, None, Some((128, 128)), &v22).expect("mesh-eligible style");
+        assert!(!vt22.pending && !vt22.tiles.is_empty(), "fill tiles still fetched for mesh preparation");
+        assert_eq!(
+            crate::status::fetch_error(&spec).as_deref(),
+            Some("every tile in view failed: http status: 400 (1 tile)"),
+            "inactive fill source's Ready tile must not clear failing label source's fetchError"
+        );
+
+        // At zoom 2.6 the fill is active (`>= minzoom: 2.5`), so its Ready tile clears `fetchError`.
+        let f26 = frame_at(2.6);
+        let v26 = f26.extent(128, 128);
+        let vt26 = vector_tiles_in_view(&spec, &f26, &v26, None, Some((128, 128)), &v26).expect("mesh-eligible style");
+        assert!(!vt26.pending && !vt26.tiles.is_empty());
+        assert_eq!(crate::status::fetch_error(&spec), None, "active fill source's Ready tile clears fetchError");
+
+        crate::cache::clear();
     }
 }

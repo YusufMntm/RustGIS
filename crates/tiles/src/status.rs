@@ -3,8 +3,9 @@
 //! Tracks when visible tiles of a tile layer fail with non-routine errors (HTTP 400, 401, 403,
 //! 5xx, transport refusal, or a style/TileJSON resolution failure) and none load, without setting
 //! `TileLayer.error`, so the layer keeps drawing and retrying. Any visible tile reaching
-//! `State::Ready` clears the entry immediately; routine 404/410 tile absences and pending-only
-//! frames leave it untouched.
+//! `State::Ready`, or a pass with nothing pending and nothing failed (such as routine 404/410
+//! tile absences only or no visible tiles), clears the entry immediately; pending-only frames
+//! leave it untouched.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry as MapEntry;
@@ -192,11 +193,12 @@ pub fn record_tiles_failed(spec: &Spec, reason: &str, failed: usize, absent: usi
 }
 
 /// Updates `spec`'s fetch status from one draw pass's visible-tile counts:
-/// - Any `Ready` visible tile clears the entry.
+/// - Any `Ready` visible tile, or a pass with nothing pending and nothing failed (routine
+///   404/410 absences only or no visible tiles), clears the entry.
 /// - Otherwise, when nothing is pending and non-routine failures occurred, records the failure.
-/// - Pending-only frames and routine 404/410-only frames change nothing.
+/// - Pending-only frames change nothing.
 pub fn record_outcome(spec: &Spec, outcome: &FetchOutcome) {
-    if outcome.ready > 0 {
+    if outcome.ready > 0 || (outcome.pending == 0 && outcome.failed == 0) {
         record_ready(spec);
     } else if outcome.pending == 0
         && outcome.failed > 0
@@ -417,6 +419,32 @@ mod tests {
         assert_eq!(pass1.failed, 1);
         record_outcome(&s, &pass1);
         assert_eq!(fetch_error(&s).as_deref(), Some("every tile in view failed: http status: 400 (1 tile)"));
+
+        crate::cache::clear();
+    }
+
+    #[test]
+    fn absence_only_pass_clears_stale_failure_while_pending_preserves_it() {
+        let _turn = crate::cache::turn();
+        crate::cache::clear();
+
+        let s = spec("https://stale-clear.example/{z}/{x}/{y}.png");
+        record_outcome(&s, &FetchOutcome { failed: 4, first_error: Some("http status: 400".into()), ..FetchOutcome::default() });
+        assert_eq!(fetch_error(&s).as_deref(), Some("every tile in view failed: http status: 400 (4 tiles)"));
+
+        // Pending-only pass while failing keeps the recorded failure.
+        record_outcome(&s, &FetchOutcome { pending: 3, ..FetchOutcome::default() });
+        assert_eq!(fetch_error(&s).as_deref(), Some("every tile in view failed: http status: 400 (4 tiles)"));
+
+        // Routine 404/410 absence-only pass clears the stale failure.
+        record_outcome(&s, &FetchOutcome { absent: 4, ..FetchOutcome::default() });
+        assert_eq!(fetch_error(&s), None);
+
+        // Pass with no visible tiles (nothing pending, nothing failed) also clears a stale failure.
+        record_outcome(&s, &FetchOutcome { failed: 2, first_error: Some("http status: 400".into()), ..FetchOutcome::default() });
+        assert!(fetch_error(&s).is_some());
+        record_outcome(&s, &FetchOutcome::default());
+        assert_eq!(fetch_error(&s), None);
 
         crate::cache::clear();
     }
