@@ -181,7 +181,7 @@ pub(super) fn draw(
         });
         if !cast && opacity >= 0.999 {
             markers(pm, (0.0, 0.0));
-        } else if !cast && !composited(pm, (cx - widest / 2.0, y, widest, height * ppp), opacity, markers) && opacity > 0.0 {
+        } else if !cast && opacity > 0.0 && !composited(pm, (cx - widest / 2.0, y, widest, height * ppp), opacity, markers) {
             crate::approximations::legend_swatch_left_out(&l.name);
         }
     }

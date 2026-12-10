@@ -487,7 +487,7 @@ fn a_nested_blocks_labels_take_the_halo_and_its_markers_none() {
 }
 
 /// A see-through block of nested sizes whose picture can't be allocated draws none of its markers
-/// and says so once for the layer with `DroppedSymbol` (#4127); when allocation succeeds, or the
+/// and says so once for the layer with `DroppedLegendSwatch` (#4127); when allocation succeeds, or the
 /// layer has no opacity, it says nothing.
 #[test]
 fn a_see_through_nested_block_without_memory_says_so_once() {
@@ -515,7 +515,8 @@ fn a_see_through_nested_block_without_memory_says_so_once() {
         let has_red = pm.pixels().iter().any(|p| p.red() > p.green().saturating_add(40));
         (has_red, said)
     };
-    let want = [(Some(LossCode::DroppedSymbol), "Towns: its legend swatch isn't drawn, as there isn't memory for its picture".to_string())];
+    let want =
+        [(Some(LossCode::DroppedLegendSwatch), "Towns: its legend swatch isn't drawn, as there isn't memory for its picture".to_string())];
     for record in [false, true] {
         let (has_red, said) = run(50.0, record, true);
         assert!(!has_red, "no markers when allocation fails, recorded {record}");
@@ -532,7 +533,7 @@ fn a_see_through_nested_block_without_memory_says_so_once() {
 }
 
 /// An opaque block of nested sizes with markers too large for their boxes (which `point_swatch`
-/// composites one by one) says so once for the layer with `DroppedSymbol` when allocation fails,
+/// composites one by one) says so once for the layer with `DroppedLegendSwatch` when allocation fails,
 /// not once per size, and says nothing when allocation succeeds (#4127).
 #[test]
 fn an_oversized_nested_block_without_memory_says_so_once() {
@@ -565,7 +566,8 @@ fn an_oversized_nested_block_without_memory_says_so_once() {
         let has_red = pm.pixels().iter().any(|p| p.red() > p.green().saturating_add(40));
         (has_red, said)
     };
-    let want = [(Some(LossCode::DroppedSymbol), "Towns: its legend swatch isn't drawn, as there isn't memory for its picture".to_string())];
+    let want =
+        [(Some(LossCode::DroppedLegendSwatch), "Towns: its legend swatch isn't drawn, as there isn't memory for its picture".to_string())];
     let (has_red, said) = run(true);
     assert!(!has_red, "no markers when allocation fails");
     assert_eq!(said, want);
@@ -576,7 +578,7 @@ fn an_oversized_nested_block_without_memory_says_so_once() {
 }
 
 /// A see-through nested block whose markers all have transparent fill and outline needs no marker
-/// picture, reports no `DroppedSymbol` when allocation fails, and still draws its leaders and
+/// picture, reports no `DroppedLegendSwatch` when allocation fails, and still draws its leaders and
 /// labels (#4127).
 #[test]
 fn a_nested_block_with_transparent_markers_says_nothing_and_draws_leaders_and_labels() {

@@ -229,9 +229,9 @@ shadow or an outer glow, when:
 it. In a tilted view, set the tilt to 0: a view with no tilt casts the effect under the extruded
 layer. In a legend, a taller legend patch or a smaller shadow offset may show it.
 
-### `dropped.symbol` { #dropped.symbol }
+### `dropped.legend-swatch` { #dropped.legend-swatch }
 
-A layer's symbol was left out of a legend or drawing because there wasn't memory for its picture.
+A layer's legend swatch was left out because there wasn't memory for its picture.
 
 **Where you see it:** exporting or drawing a layout, report or presentation whose legend draws a
 composited swatch for a layer (a see-through, stacked, reference-scaled or overhanging line or

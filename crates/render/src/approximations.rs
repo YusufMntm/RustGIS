@@ -681,7 +681,7 @@ pub(crate) fn legend_shadow_left_out(name: &str, what: &str) {
 pub(crate) fn legend_swatch_left_out(name: &str) {
     note_loss(
         format!("\0legend swatch\0{name}"),
-        LossCode::DroppedSymbol,
+        LossCode::DroppedLegendSwatch,
         format!("{name}: its legend swatch isn't drawn, as there isn't memory for its picture"),
     );
 }
