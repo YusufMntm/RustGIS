@@ -571,6 +571,11 @@ pub(crate) fn need_feature_layer(s: &Session) -> Option<&'static str> {
     }
 }
 
+/// The map has layers, or the project has a standalone table (Select By Attributes takes either).
+pub(crate) fn need_layers_or_tables(s: &Session) -> Option<&'static str> {
+    if s.map().layers.is_empty() && s.project.tables.is_empty() { Some("the map has no layers or tables") } else { None }
+}
+
 pub(crate) fn need_layers(s: &Session) -> Option<&'static str> {
     if s.map().layers.is_empty() { Some("the map has no layers") } else { None }
 }
@@ -593,6 +598,15 @@ pub(crate) fn map_is_empty(s: &Session) -> bool {
 
 pub(crate) fn need_selection(s: &Session) -> Option<&'static str> {
     if s.map().selection_count() == 0 { Some("nothing is selected") } else { None }
+}
+
+/// Something is selected: features of a layer, or rows of a standalone table.
+pub(crate) fn need_any_selection(s: &Session) -> Option<&'static str> {
+    if s.map().selection_count() == 0 && s.project.tables.iter().all(|t| t.selection.is_empty()) {
+        Some("nothing is selected")
+    } else {
+        None
+    }
 }
 
 /// Borrowed executor selectors for a known ordered map activation. Project data is never cloned.

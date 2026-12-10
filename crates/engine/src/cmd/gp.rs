@@ -2965,7 +2965,13 @@ impl Inputs for MapInputs<'_> {
         self.snap.project
     }
     fn selection(&self, layer: &str) -> &[usize] {
-        let Some(l) = self.snap.map.layer_by_name(layer) else { return &[] };
+        let Some(l) = self.snap.map.layer_by_name(layer) else {
+            // A standalone table, found by name where no layer has it (as [`project_input`] does):
+            // its rows selected by Select By Attributes.
+            return crate::project::find_table(&self.snap.tables, layer)
+                .and_then(|i| self.snap.tables.get(i))
+                .map_or(&[], |t| t.selection.as_slice());
+        };
         // Loaded selections and environment extents are already rows of the dataset returned
         // above. An extent containing none is refused before the run by `env_inputs`.
         self.rows.get(&l.name.to_ascii_lowercase()).map(Vec::as_slice).unwrap_or(&l.selection)
