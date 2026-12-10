@@ -87,6 +87,8 @@ pub(crate) struct TileSelection {
     pub(crate) retry: bool,
     /// See [`Drawn::absent`].
     pub(crate) absent: Option<String>,
+    /// Visible-tile fetch counts for non-blocking per-layer status (#4086).
+    pub(crate) outcome: crate::status::FetchOutcome,
 }
 
 /// What of a resolved style was left out, as a drawing's error (the style still draws): what
@@ -164,6 +166,7 @@ pub fn draw(pm: &mut Pixmap, spec: &Spec, opacity: f32, frame: &Frame, labels: b
             return out;
         }
         Resolve::Failed(e) => {
+            crate::status::record_source_failed(spec, &e);
             out.error = Some(e);
             return out;
         }
@@ -174,10 +177,16 @@ pub fn draw(pm: &mut Pixmap, spec: &Spec, opacity: f32, frame: &Frame, labels: b
         out.error = left_out(&r, frame, false);
         return out;
     }
+    if r.style.sources.is_empty() && !r.waiting {
+        crate::status::record_ready(spec);
+    }
     let (w, h) = (pm.width(), pm.height());
     // A style drawing vector shapes draws them from tile pictures drawn once (see `picture`):
     // a map moving across them only puts them in place.
-    if let Some(pictures) = crate::picture::cover(&r, frame, &frame.extent(w, h), None, &mut out.pending, &mut out.error, &mut out.absent) {
+    let mut outcome = crate::status::FetchOutcome::default();
+    if let Some(pictures) =
+        crate::picture::cover(&r, frame, &frame.extent(w, h), None, &mut out.pending, &mut out.error, &mut out.absent, &mut outcome)
+    {
         for it in &pictures {
             // A picture already holds its raster layers as their `raster-resampling` drew them
             // (crisp blocks for `nearest`): placed between its zoom levels it is blended as the
@@ -185,8 +194,10 @@ pub fn draw(pm: &mut Pixmap, spec: &Spec, opacity: f32, frame: &Frame, labels: b
             draw_raster(pm, it, frame, opacity, false);
         }
         if labels {
-            draw_layers(None, (w, h), &frame.extent(w, h), &r, frame, Pass::Labels, &mut out);
+            let (_, label_outcome) = draw_layers_outcome(None, (w, h), &frame.extent(w, h), &r, frame, Pass::Labels, &mut out);
+            outcome.merge_pass(label_outcome);
         }
+        crate::status::record_outcome(spec, &outcome);
         return out;
     }
     out.error = left_out(&r, frame, false);
@@ -195,7 +206,9 @@ pub fn draw(pm: &mut Pixmap, spec: &Spec, opacity: f32, frame: &Frame, labels: b
         Some(p) => p,
         None => pm,
     };
-    draw_layers(Some(target), (w, h), &frame.extent(w, h), &r, frame, if labels { Pass::All } else { Pass::Shapes }, &mut out);
+    let (_, drawn_outcome) =
+        draw_layers_outcome(Some(target), (w, h), &frame.extent(w, h), &r, frame, if labels { Pass::All } else { Pass::Shapes }, &mut out);
+    crate::status::record_outcome(spec, &drawn_outcome);
     if let Some(lp) = layer_pm {
         pm.draw_pixmap(0, 0, lp.as_ref(), &PixmapPaint { opacity, ..PixmapPaint::default() }, Transform::identity(), None);
     }
@@ -218,6 +231,19 @@ pub(crate) enum Pass {
 /// target includes neighbouring vector tiles whose paint can reach the viewport.
 /// Returns whether a failed or partial tile read could add pixels when the cache changes.
 pub(crate) fn draw_layers(
+    target: Option<&mut Pixmap>,
+    size: (u32, u32),
+    view: &Extent,
+    r: &Resolved,
+    frame: &Frame,
+    pass: Pass,
+    out: &mut Drawn,
+) -> bool {
+    draw_layers_outcome(target, size, view, r, frame, pass, out).0
+}
+
+/// [`draw_layers`], also returning visible-tile fetch counts across the sources evaluated.
+pub(crate) fn draw_layers_outcome(
     mut target: Option<&mut Pixmap>,
     (w, h): (u32, u32),
     view: &Extent,
@@ -225,8 +251,9 @@ pub(crate) fn draw_layers(
     frame: &Frame,
     pass: Pass,
     out: &mut Drawn,
-) -> bool {
+) -> (bool, crate::status::FetchOutcome) {
     let mut retry = false;
+    let mut outcome = crate::status::FetchOutcome::default();
     let zoom = template::style_zoom(frame.m_per_px * f64::from(frame.ppp));
     let mut items: HashMap<String, Vec<Item>> = HashMap::new();
     let mut boxes: Boxes = HashMap::new();
@@ -293,6 +320,7 @@ pub(crate) fn draw_layers(
             let reach = Extent::new(view.min_x - pad, view.min_y - pad, view.max_x + pad, view.max_y + pad);
             let selected = tiles_in(src, &reach, None, frame, zoom, &mut out.pending, &mut out.error);
             retry |= selected.retry;
+            outcome.merge(selected.outcome);
             if let Some(none) = selected.absent {
                 add_error(&mut out.absent, of_source(r, src_id, none));
             }
@@ -352,7 +380,7 @@ pub(crate) fn draw_layers(
     }
     // The cap keeps the labels placed first, whichever layers they came from.
     crate::symbols::keep_first(&mut out.labels, crate::symbols::MAX_LABELS);
-    retry
+    (retry, outcome)
 }
 
 /// One raster tile placed on the map, for a renderer that draws each tile itself (the GPU map
@@ -391,17 +419,24 @@ pub struct PlacedTiles {
 /// as pictures of their shapes (see `picture`); their labels are collected for a `labels`-sized
 /// pixmap at `frame` when that is given.
 pub fn place(spec: &Spec, opacity: f32, frame: &Frame, view: &Extent, reach: &Extent, labels: Option<(u32, u32)>) -> Option<PlacedTiles> {
-    place_as(spec, opacity, frame, view, reach, labels, true)
+    place_as(spec, opacity, frame, view, reach, labels, true, true)
 }
 
 /// `spec`'s raster tiles placed over `view` and out to `reach`, as [`place`] places them, or
 /// `None` when it draws anything but raster tiles. Cheap (cache lookups, nothing drawn): the GPU
 /// map's tile layer places them again for every frame it shows (#635).
 pub fn place_raster(spec: &Spec, opacity: f32, frame: &Frame, view: &Extent, reach: &Extent) -> Option<PlacedTiles> {
-    place_as(spec, opacity, frame, view, reach, None, false)
+    place_as(spec, opacity, frame, view, reach, None, false, true)
+}
+
+/// Like [`place_raster`], for discarded coarse prefetches that should not overwrite the layer's
+/// fetch status (#4086).
+pub fn prefetch_raster(spec: &Spec, opacity: f32, frame: &Frame, view: &Extent, reach: &Extent) -> Option<PlacedTiles> {
+    place_as(spec, opacity, frame, view, reach, None, false, false)
 }
 
 /// Places raster or prepared vector pictures and retains both shape and label refusals.
+#[expect(clippy::too_many_arguments, reason = "internal helper shared by place, place_raster and prefetch_raster")]
 fn place_as(
     spec: &Spec,
     opacity: f32,
@@ -410,6 +445,7 @@ fn place_as(
     reach: &Extent,
     labels: Option<(u32, u32)>,
     pictures: bool,
+    record_status: bool,
 ) -> Option<PlacedTiles> {
     let mut out = PlacedTiles::default();
     let r = match resolve(spec) {
@@ -421,6 +457,9 @@ fn place_as(
             return Some(out);
         }
         Resolve::Failed(e) => {
+            if record_status {
+                crate::status::record_source_failed(spec, &e);
+            }
             out.error = Some(e);
             return Some(out);
         }
@@ -432,20 +471,26 @@ fn place_as(
         return Some(out);
     }
     // Without pictures, a style drawing shapes is left to the check below (no raster layers only).
-    if let Some(pictures) =
-        pictures.then(|| crate::picture::cover(&r, frame, view, Some(reach), &mut out.pending, &mut out.error, &mut out.absent)).flatten()
+    let mut pic_outcome = crate::status::FetchOutcome::default();
+    if let Some(pictures) = pictures
+        .then(|| crate::picture::cover(&r, frame, view, Some(reach), &mut out.pending, &mut out.error, &mut out.absent, &mut pic_outcome))
+        .flatten()
     {
         let opacity = opacity.clamp(0.0, 1.0);
         out.tiles =
             pictures.into_iter().map(|it| Placement { picture: it.payload, at: it.at, clip: it.clip, opacity, nearest: false }).collect();
         if let Some(size) = labels {
             let mut d = Drawn::default();
-            draw_layers(None, size, &frame.extent(size.0, size.1), &r, frame, Pass::Labels, &mut d);
+            let (_, label_outcome) = draw_layers_outcome(None, size, &frame.extent(size.0, size.1), &r, frame, Pass::Labels, &mut d);
+            pic_outcome.merge_pass(label_outcome);
             if let Some(refused) = d.error {
                 add_error(&mut out.error, refused);
             }
             out.labels = d.labels;
             out.pending |= d.pending;
+        }
+        if record_status {
+            crate::status::record_outcome(spec, &pic_outcome);
         }
         return Some(out);
     }
@@ -457,11 +502,13 @@ fn place_as(
         return None;
     }
     let mut items: HashMap<&str, Vec<Item>> = HashMap::new();
+    let mut outcome = crate::status::FetchOutcome::default();
     for layer in shown {
         let Some(src_id) = layer.source.as_deref() else { continue };
         if !items.contains_key(src_id) {
             let Some(src) = r.style.sources.iter().find(|s| s.0 == src_id).map(|s| &s.1) else { continue };
             let list = tiles_in(src, view, Some(reach), frame, zoom, &mut out.pending, &mut out.error);
+            outcome.merge(list.outcome);
             if let Some(none) = list.absent {
                 add_error(&mut out.absent, of_source(&r, src_id, none));
             }
@@ -474,6 +521,9 @@ fn place_as(
                 out.tiles.push(Placement { picture: it.payload.clone(), at: it.at, clip: it.clip, opacity: o, nearest });
             }
         }
+    }
+    if record_status {
+        crate::status::record_outcome(spec, &outcome);
     }
     Some(out)
 }
@@ -667,10 +717,24 @@ pub(crate) fn tiles_in(
         Source::Vector { tiles, from, min_zoom, max_zoom, .. } => {
             (tiles, from, *min_zoom, *max_zoom, Want::Vector, (zoom.floor() as u8).min(*max_zoom))
         }
-        Source::Other => return TileSelection { items: Vec::new(), mesh_gaps: true, retry: false, absent: None },
+        Source::Other => {
+            return TileSelection {
+                items: Vec::new(),
+                mesh_gaps: true,
+                retry: false,
+                absent: None,
+                outcome: crate::status::FetchOutcome::default(),
+            };
+        }
     };
     if tiles.is_empty() || z < min_z || zoom + 0.5 < f32::from(min_z) {
-        return TileSelection { items: Vec::new(), mesh_gaps: true, retry: false, absent: None };
+        return TileSelection {
+            items: Vec::new(),
+            mesh_gaps: true,
+            retry: false,
+            absent: None,
+            outcome: crate::status::FetchOutcome::default(),
+        };
     }
     // A mosaic over half the world wide (the globe's, a world projection's) takes the zoom whose
     // tiles all fit, as its far edges are in view; a flat view keeps those nearest its centre.
@@ -707,6 +771,7 @@ pub(crate) fn tiles_in(
     let mut first_partial = None;
     // Tiles in view asked for, and those of them the server hasn't (404, 410).
     let (mut asked, mut not_there, mut first_status) = (0, 0, None);
+    let mut outcome = crate::status::FetchOutcome::default();
     // A missing tile is stood in for by its nearest ancestor in the cache and, for raster tiles,
     // by its children in the cache, the ancestor only in the quarters they leave: zooming in, the
     // tiles of the zoom being passed through are often missing while those of the zoom it ends
@@ -744,6 +809,8 @@ pub(crate) fn tiles_in(
                     cache::note_refusal(&url, &e);
                     mesh_gaps = true;
                     omitted += 1;
+                    outcome.failed += 1;
+                    outcome.first_error.get_or_insert_with(|| e.clone());
                     first_error.get_or_insert(e);
                 }
                 continue;
@@ -769,6 +836,9 @@ pub(crate) fn tiles_in(
         };
         match state {
             State::Ready(payload) => {
+                if visible {
+                    outcome.ready += 1;
+                }
                 mesh_gaps |= visible && !matches!(payload.as_ref(), Payload::Vector(_));
                 exact.push(Item { payload, at: area, z: p.id.z, clip: area });
             }
@@ -777,7 +847,13 @@ pub(crate) fn tiles_in(
                 mesh_gaps |= visible;
                 if !cache::routine_tile_failure(&e) {
                     omitted += 1;
+                    if visible {
+                        outcome.failed += 1;
+                        outcome.first_error.get_or_insert_with(|| e.clone());
+                    }
                     first_error.get_or_insert(e);
+                } else if e == cache::DROPPED && visible {
+                    outcome.pending += 1;
                 } else if let Some(status) = cache::http_status(&e).filter(|_| visible) {
                     not_there += 1;
                     first_status.get_or_insert(status);
@@ -785,6 +861,9 @@ pub(crate) fn tiles_in(
             }
             State::Pending => {
                 *pending = true;
+                if visible {
+                    outcome.pending += 1;
+                }
                 let first = stand_ins.len();
                 stand_in(&mut stand_ins, &p);
                 // Vector stand-ins are a single ancestor covering this tile's whole square.
@@ -801,7 +880,7 @@ pub(crate) fn tiles_in(
         add_error(error, format!("{partial} tiles are partial (first: {reason})"));
     }
     let absent = first_status.filter(|_| pictures && not_there == asked).map(none_on_the_server);
-    TileSelection { items: stand_ins, mesh_gaps, retry, absent }
+    TileSelection { items: stand_ins, mesh_gaps, retry, absent, outcome }
 }
 
 /// What says that source `id` has no tile in view: named in a style of several, as the others may

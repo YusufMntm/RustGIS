@@ -202,17 +202,20 @@ pub(crate) fn draw(pm: &mut Pixmap, n: &Native, t: &TileLayer, view: &View, flat
     let quality = sampling(t);
     let (mut pending, mut error) = (false, None);
     let (asked, mut not_there, mut first_status) = (pictures.len(), 0, None);
+    let mut outcome = rustgis_tiles::FetchOutcome::default();
     for p in pictures {
         // A WMTS tile past the service's coverage is routine; a WMS picture (any area asked) isn't.
         let state = if matches!(n.how, How::Tiles(_)) { cache::get_tile(&p.url, Want::Image) } else { cache::get(&p.url, Want::Image) };
         match state {
             State::Ready(payload) => {
+                outcome.ready += 1;
                 if let Payload::Image(img) = &*payload {
                     paint(pm, img, p.area, p.area, opacity, quality, &place);
                 }
             }
             State::Pending => {
                 pending = true;
+                outcome.pending += 1;
                 // The nearest coarser picture here already, over this one's area (the cache's,
                 // not a copy).
                 let stand_in = stand_ins(&n.base, &n.how, &p.at)
@@ -231,9 +234,18 @@ pub(crate) fn draw(pm: &mut Pixmap, n: &Native, t: &TileLayer, view: &View, flat
                 not_there += 1;
                 first_status = first_status.or_else(|| cache::http_status(&e));
             }
-            State::Failed(e) => error = Some(e),
+            State::Failed(e) if e == cache::DROPPED => {
+                outcome.pending += 1;
+                error = Some(e);
+            }
+            State::Failed(e) => {
+                outcome.failed += 1;
+                outcome.first_error.get_or_insert_with(|| e.clone());
+                error = Some(e);
+            }
         }
     }
+    rustgis_tiles::status::record_outcome(&crate::tiles::spec(t), &outcome);
     let absent = first_status.filter(|_| not_there == asked).map(rustgis_tiles::none_on_the_server);
     Found { pending, error, absent }
 }

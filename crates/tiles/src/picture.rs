@@ -231,11 +231,13 @@ pub(crate) fn cover(
     pending: &mut bool,
     error: &mut Option<String>,
     absent: &mut Option<String>,
+    outcome: &mut crate::status::FetchOutcome,
 ) -> Option<Vec<Item>> {
     let detail = template::detail(frame.ppp);
-    template::with_optional_detail(Some(detail), || cover_at_detail(r, frame, view, reach, pending, error, absent))
+    template::with_optional_detail(Some(detail), || cover_at_detail(r, frame, view, reach, pending, error, absent, outcome))
 }
 
+#[expect(clippy::too_many_arguments, reason = "viewport diagnostics and outcome ride with picture selection")]
 fn cover_at_detail(
     r: &Arc<Resolved>,
     frame: &Frame,
@@ -244,6 +246,7 @@ fn cover_at_detail(
     pending: &mut bool,
     error: &mut Option<String>,
     absent: &mut Option<String>,
+    outcome: &mut crate::status::FetchOutcome,
 ) -> Option<Vec<Item>> {
     let ppp = frame.ppp;
     if !(ppp.is_finite() && ppp > 0.0 && frame.m_per_px.is_finite() && frame.m_per_px > 0.0) || view.width() > template::HALF_WORLD {
@@ -280,7 +283,8 @@ fn cover_at_detail(
     // Pictures include padding and may stand in at another zoom. Their preparation errors
     // do not describe this viewport: gather current diagnostics without repainting shapes.
     let mut visible = Drawn::default();
-    draw_layers(None, (0, 0), view, r, &picture_frame, Pass::Shapes, &mut visible);
+    let (_, shape_outcome) = crate::draw::draw_layers_outcome(None, (0, 0), view, r, &picture_frame, Pass::Shapes, &mut visible);
+    outcome.merge(shape_outcome);
     *pending |= visible.pending;
     if let Some(none) = visible.absent {
         crate::draw::add_error(absent, none);
@@ -570,7 +574,7 @@ mod tests {
         pending: &mut bool,
         error: &mut Option<String>,
     ) -> Option<Vec<Item>> {
-        super::cover(r, frame, view, reach, pending, error, &mut None)
+        super::cover(r, frame, view, reach, pending, error, &mut None, &mut crate::status::FetchOutcome::default())
     }
 
     /// Pattern failures follow prepared pixels, while absent patterns leave no sprite warning.

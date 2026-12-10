@@ -59,7 +59,7 @@ pub struct Spec {
 }
 
 impl Spec {
-    fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         format!(
             "{:?}|{}:{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.kind,

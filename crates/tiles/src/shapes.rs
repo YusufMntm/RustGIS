@@ -15,7 +15,7 @@ use std::sync::Arc;
 use rustgis_geom::Extent;
 
 use crate::cache::Payload;
-use crate::draw::{Drawn, Frame, Label, Pass, draw_layers, tiles_in};
+use crate::draw::{Drawn, Frame, Label, Pass, draw_layers_outcome, tiles_in};
 use crate::mvt::{GeomKind, Tile};
 use crate::source::{Resolve, Resolved, Spec, resolve};
 use crate::sprite::{Load, Sprite};
@@ -90,10 +90,13 @@ pub fn vector_tiles(spec: &Spec, frame: &Frame, view: &Extent, reach: Option<&Ex
         crate::draw::add_error(&mut error, note);
     }
     let tiles = selection.items.into_iter().map(|it| DataTile { payload: it.payload, at: it.at, z: it.z, clip: it.clip }).collect();
+    let mut outcome = selection.outcome;
     let mut d = Drawn::default();
     if let Some(size) = labels {
-        draw_layers(None, size, &frame.extent(size.0, size.1), &r, frame, Pass::Labels, &mut d);
+        let (_, label_outcome) = draw_layers_outcome(None, size, &frame.extent(size.0, size.1), &r, frame, Pass::Labels, &mut d);
+        outcome.merge_pass(label_outcome);
     }
+    crate::status::record_outcome(spec, &outcome);
     if let Some(refused) = d.error {
         crate::draw::add_error(&mut error, refused);
     }

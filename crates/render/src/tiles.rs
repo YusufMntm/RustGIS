@@ -188,6 +188,11 @@ pub fn source_layers(t: &TileLayer) -> Option<Vec<String>> {
     rustgis_tiles::source::source_layers(kind, &t.url)
 }
 
+/// Non-blocking fetch error recorded when every recent visible fetch of `t` failed (#4086).
+pub fn fetch_error(t: &TileLayer) -> Option<String> {
+    rustgis_tiles::fetch_error(&spec(t))
+}
+
 /// Whether a tile layer draws pictures (`Some(true)`) rather than vector shapes (`Some(false)`):
 /// raster tiles and a cloud-optimised GeoTIFF do, vector tiles and a style don't, and an archive
 /// is known once its header is read (`None` until then; its error when it can't be).
@@ -351,7 +356,7 @@ fn live_inner(spec: &Spec, opacity: f32, view: &View) -> Option<Live> {
     // anywhere the camera goes next stands in until its own tiles arrive, so the map shows no
     // holes while they load (as the root tile is kept in forge3d's tile streaming).
     let coarse = Frame { m_per_px: frame.m_per_px * 8.0, ..frame };
-    let _ = rustgis_tiles::place_raster(spec, opacity, &coarse, &fetch, &fetch);
+    let _ = rustgis_tiles::prefetch_raster(spec, opacity, &coarse, &fetch, &fetch);
     let origin = [view.camera.center.x, view.camera.center.y];
     let said: Vec<String> = p.error.into_iter().chain(p.absent).collect();
     let error = (!said.is_empty()).then(|| said.join("; "));
