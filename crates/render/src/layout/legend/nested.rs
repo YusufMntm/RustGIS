@@ -153,7 +153,7 @@ pub(super) fn draw(
                 // Its point as far above the base as its ink reaches below it.
                 let cy = base - ink_box.down * ppp;
                 let cell = (cx - across / 2.0 - left, cy - across / 2.0 - top, across, across);
-                missed |= !point_swatch(c, cell, (&symbol, &strokes), 1.0, ppp * k);
+                missed |= !point_swatch(c, cell, (&symbol, &in_levels(l, &strokes)), 1.0, ppp * k);
             }
             if missed && opacity > 0.0 {
                 crate::approximations::legend_swatch_left_out(&l.name);

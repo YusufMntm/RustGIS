@@ -745,7 +745,7 @@ fn patch_sized(p: &egui::Painter, r: Rect, s: &Symbol, g: GeometryType, k: Optio
         GeometryType::Point if !stack.strokes.is_empty() => {
             // The marks as large as the map draws them (a size row's at its scale), smaller only to fit.
             let k = k.unwrap_or(1.0).min(half / marks_reach(stack.strokes, s));
-            marks_preview(&p.with_clip_rect(r), r.center(), stack.strokes, s, k);
+            marks_preview(&p.with_clip_rect(r), r.center(), stack.strokes, s, k, stack.levels);
         }
         GeometryType::Polyline if !stack.strokes.is_empty() => {
             // A width row's at the rows' one scale (#3684), smaller only to fit.
@@ -2349,7 +2349,8 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
     x += 24.0;
     let out_of_range = !app.session.map().in_scale_range(l, scale);
     let group_hidden = !app.session.map().shows(l) && l.visible;
-    let missing = l.raster.as_ref().is_some_and(|r| r.data.is_none()) || l.source.as_ref().is_some_and(|s| s.error.is_some());
+    let missing =
+        l.raster.as_ref().is_some_and(|r| r.data.is_none() && !r.is_reading()) || l.source.as_ref().is_some_and(|s| s.error.is_some());
     let color = if missing || disk.as_ref().is_some_and(|(_, _, tint)| *tint == Some(true)) {
         t.red
     } else if disk.as_ref().is_some_and(|(_, _, tint)| *tint == Some(false)) {
@@ -3802,32 +3803,7 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 None => {
                     #[cfg(not(target_arch = "wasm32"))]
                     if crate::widgets::primary_button(ui, tl!("Install Whitebox and GeoLibre tools"), true, vec2(0.0, 28.0)).clicked() {
-                        let st = std::sync::Arc::new(std::sync::Mutex::new(Install::default()));
-                        app.gp.install = Some(st.clone());
-                        app.gp.install_error = None;
-                        let ctx = ui.ctx().clone();
-                        let cancel = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cancel.clone();
-                        let spawned = std::thread::Builder::new().name("geolibre-install".into()).spawn(move || {
-                            let result = rustgis_engine::cmd::gp::install_geolibre_cancellable(
-                                &|done, total| {
-                                    if let Ok(mut s) = st.lock() {
-                                        s.done = done;
-                                        s.total = total;
-                                    }
-                                },
-                                &cancel,
-                            );
-                            if let Ok(mut s) = st.lock() {
-                                s.result = Some(result);
-                            }
-                            ctx.request_repaint();
-                        });
-                        if let Err(e) = spawned {
-                            app.gp.install = None;
-                            let error = Session::redacted(&e.to_string());
-                            app.gp.install_error = Some(error.as_str().to_string());
-                            app.session.notify_redacted(error, true);
-                        }
+                        start_geolibre_install(app, ui.ctx());
                     }
                     ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
@@ -3865,6 +3841,78 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             }
         },
     );
+}
+
+/// Starts installing the pinned GeoLibre runner on its own thread, which
+/// [`poll_geolibre_install`] collects: the card's Install button, and Update for a runner older
+/// than the pinned release ([`geolibre_outdated`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn start_geolibre_install(app: &mut RustGisApp, ctx: &egui::Context) {
+    let st = std::sync::Arc::new(std::sync::Mutex::new(Install::default()));
+    app.gp.install = Some(st.clone());
+    app.gp.install_error = None;
+    let ctx = ctx.clone();
+    let cancel = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cancel.clone();
+    let spawned = std::thread::Builder::new().name("geolibre-install".into()).spawn(move || {
+        let result = rustgis_engine::cmd::gp::install_geolibre_cancellable(
+            &|done, total| {
+                if let Ok(mut s) = st.lock() {
+                    s.done = done;
+                    s.total = total;
+                }
+            },
+            &cancel,
+        );
+        if let Ok(mut s) = st.lock() {
+            s.result = Some(result);
+        }
+        ctx.request_repaint();
+    });
+    if let Err(e) = spawned {
+        app.gp.install = None;
+        let error = Session::redacted(&e.to_string());
+        app.gp.install_error = Some(error.as_str().to_string());
+        app.session.notify_redacted(error, true);
+    }
+}
+
+/// That the GeoLibre runner in use is older than the release this RustGIS was built for (#4076),
+/// under the tools' heading, with Update, which installs the pinned release (the install's
+/// progress while it runs; a failure is said in a notice, by `poll_geolibre_install`). Update waits while a
+/// tool, a model, a script or the Assistant runs ([`geolibre_runs_under_way`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn geolibre_outdated(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    // None under the layout tests, as `geolibre_status` says: what a machine has installed differs.
+    #[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
+    if crate::i18n::pseudo::on() {
+        return;
+    }
+    let Some(note) = rustgis_engine::cmd::gp::geolibre_outdated() else { return };
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(note).size(11.0).color(t.red));
+    match &app.gp.install {
+        Some(install) => geolibre_install_progress(ui, install),
+        None => {
+            if ui.add_enabled(!geolibre_runs_under_way(app), egui::Button::new(tl!("Update")).small()).clicked() {
+                start_geolibre_install(app, ui.ctx());
+            }
+        }
+    }
+}
+
+/// Whether a tool, a model, a script or the Assistant is running (a model or a script runs in the
+/// read queue, with file reads, which Update also waits for): a GeoLibre runner switched under one
+/// stops its next GeoLibre step ("the GeoLibre runner changed…"), so Update waits for them.
+#[cfg(not(target_arch = "wasm32"))]
+fn geolibre_runs_under_way(app: &RustGisApp) -> bool {
+    app.gp.tool_run.is_some() || app.workflow.job.is_some() || crate::readjob::busy(app) || app.assistant.busy()
+}
+
+/// Whether Run of `spec` waits for the GeoLibre install under way: the install switches the
+/// runner when it ends, which would stop a GeoLibre tool's run started meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
+fn waits_for_geolibre_install(app: &RustGisApp, spec: &rustgis_engine::analysis::ToolSpec) -> bool {
+    app.gp.install.is_some() && rustgis_engine::cmd::gp::is_geolibre_tool(spec)
 }
 
 /// Why a GeoLibre runner that was found (or remembered from Locate…) isn't used, its version
@@ -4255,6 +4303,8 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     ui.label(egui::RichText::new(e).size(11.0).color(t.red));
                 }
                 geolibre_passed_over(app, ui, t, false);
+                #[cfg(not(target_arch = "wasm32"))]
+                geolibre_outdated(app, ui, t);
                 // As in GeoLibre's Processing menu: category › subcategory › tools
                 // (`GeoLibre › Terrain › Derivatives`; a tool without a subcategory sits
                 // directly in its category).
@@ -4652,7 +4702,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         // One browser run at a time, and one background run.
         let idle = app.gp.web_run.is_none() && app.gp.plugin_run.is_none();
         #[cfg(not(target_arch = "wasm32"))]
-        let idle = idle && app.gp.tool_run.is_none();
+        let idle = idle && app.gp.tool_run.is_none() && !waits_for_geolibre_install(app, spec);
         if crate::widgets::primary_button(ui, tl!("Run"), idle, vec2(96.0, 30.0)).clicked() {
             // A blank output opens Save As before any work starts. Cancelling writes nothing.
             #[cfg(not(target_arch = "wasm32"))]
@@ -6864,9 +6914,14 @@ fn marks_reach(marks: &[LineStroke], base: &Symbol) -> f32 {
 }
 
 /// A point layer's `marks` round `centre`, bottom first, scaled by `k`, shifted as they are on the
-/// map (their offsets turned with their angles).
-fn marks_preview(p: &egui::Painter, centre: egui::Pos2, marks: &[LineStroke], base: &Symbol, k: f32) {
-    for st in marks {
+/// map (their offsets turned with their angles). In `levels`, a mark shows over the lower levels'
+/// (ties keep their stack order), as the map has it.
+fn marks_preview(p: &egui::Painter, centre: egui::Pos2, marks: &[LineStroke], base: &Symbol, k: f32, levels: bool) {
+    let mut order: Vec<usize> = (0..marks.len()).collect();
+    if levels {
+        order.sort_by_key(|&i| marks[i].level_at(i));
+    }
+    for st in order.into_iter().map(|i| &marks[i]) {
         let Some(m) = st.markers else { continue };
         let (c, w) = st.resolve(base);
         // A mark of no colour of its own takes the symbol's fill.
@@ -7408,10 +7463,20 @@ fn line_strokes_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
                     .labelled_by(input_label.id);
             });
         }
-        if l.has_strokes() && !points {
+        if l.has_strokes() {
             let mut on = l.stroke_levels;
-            let tip = tl!("Draw every feature's strokes of one level before the next, so casings join under the cores where lines meet");
-            if ui.checkbox(&mut on, tl!("Draw strokes in levels")).on_hover_text(tip).changed() {
+            let (label, tip) = if points {
+                (
+                    tl!("Draw marks in levels"),
+                    tl!("Draw every point's marks of one level before the next, so one level's marks stay over another's where points overlap"),
+                )
+            } else {
+                (
+                    tl!("Draw strokes in levels"),
+                    tl!("Draw every feature's strokes of one level before the next, so casings join under the cores where lines meet"),
+                )
+            };
+            if ui.checkbox(&mut on, label).on_hover_text(tip).changed() {
                 let _ = app.run("layer.strokeLevels", json!({"on": on}));
             }
         }
@@ -7420,7 +7485,7 @@ fn line_strokes_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
         ui.painter().rect_filled(r, CornerRadius::same(4), t.ribbon);
         if points {
             let marks = if strokes.is_empty() { vec![symbol_mark(&base)] } else { strokes.clone() };
-            marks_preview(ui.painter(), r.center(), &marks, &base, (18.0 / marks_reach(&marks, &base)).min(1.0));
+            marks_preview(ui.painter(), r.center(), &marks, &base, (18.0 / marks_reach(&marks, &base)).min(1.0), l.stroke_levels);
         } else {
             let line = if strokes.is_empty() { vec![LineStroke::default()] } else { strokes.clone() };
             let k = (18.0 / strokes_reach(&line, &base)).min(1.0);
@@ -9295,8 +9360,9 @@ pub(crate) mod tests {
     }
 
     /// A right-click on the map's entry at the top of the layer list opens the map's menu, whose
-    /// Coordinate System… opens that dialog. The menu of a map not in view greys the row, as the
-    /// dialog changes only the map in view.
+    /// Coordinate System… asks for the Coordinate Systems window (`ui.dialog`, which the window takes
+    /// over when it is drawn). The menu of a map not in view greys the row, as the window changes only
+    /// the map in view.
     #[test]
     fn right_clicking_the_map_entry_offers_its_coordinate_system() {
         use egui::{Event, Modifiers, PointerButton, Role};
@@ -9579,7 +9645,7 @@ pub(crate) mod tests {
                 ..LineStroke::default()
             }];
             let mut preview = egui::Context::default()
-                .run_ui(egui::RawInput::default(), |ui| marks_preview(ui.painter(), pos2(50.0, 20.0), &mark, &base, 1.0));
+                .run_ui(egui::RawInput::default(), |ui| marks_preview(ui.painter(), pos2(50.0, 20.0), &mark, &base, 1.0, false));
             preview.textures_delta.clear();
             let shapes: Vec<egui::Shape> = preview.shapes.into_iter().map(|c| c.shape).collect();
             assert_eq!(circles(&shapes), shape == Marker::Circle, "{shape:?}");
@@ -12838,5 +12904,48 @@ mod install_completion_tests {
             h.step();
             assert_eq!(h.state().session.notices_since(mark).len(), 1);
         }
+    }
+
+    /// Update (a runner older than the pinned release, #4076) waits while a tool runs, a script
+    /// (or a model, in the same read queue) runs, or the Assistant has a request out: a runner
+    /// switched under any of them stops its next GeoLibre step. With none of them, it can be
+    /// pressed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn update_waits_for_a_tool_a_script_or_the_assistant() {
+        let mut app = RustGisApp::with_sample();
+        assert!(!geolibre_runs_under_way(&app), "nothing runs");
+        let run = rustgis_engine::cmd::gp::tool_start(&mut app.session, "buffer", &json!({"input": "Cities", "distance": 50})).unwrap();
+        let control = rustgis_engine::analysis::control::Control::new();
+        app.gp.tool_run = Some(ToolJob { id: run.id, tool: run.tool, slot: crate::Slot::default(), control });
+        assert!(geolibre_runs_under_way(&app), "a tool runs");
+        app.gp.tool_run = None;
+        // A script the Script pane runs off the frame (a table write), in the read queue.
+        let mut queued = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+        queued.run("layer.addDataText", json!({"fileName": "records.csv", "text": "n\n1\n2\n"})).unwrap();
+        queued.reads_off_frame = true;
+        let script = json!({"script": "edit.addField {\"table\":\"records\",\"name\":\"result\",\"type\":\"long\"}"});
+        assert_eq!(crate::readjob::run(&mut queued, "script.run", script).unwrap()["started"], "Run Script");
+        assert!(geolibre_runs_under_way(&queued), "a script runs");
+        let mut config = rustgis_assistant::Config::from_env("custom");
+        config.base_url = "https://example.test/v1".into();
+        config.model = "test".into();
+        let mut agent = rustgis_assistant::Agent::new(config, &app.session);
+        let _request = agent.ask("Run Slope on the DEM", &app.session);
+        assert!(agent.busy());
+        app.assistant.agent = Some(agent);
+        assert!(geolibre_runs_under_way(&app), "the Assistant has a request out");
+    }
+
+    /// While the GeoLibre install runs, Run of a built-in tool isn't held back (only a GeoLibre
+    /// tool's is, which needs GeoLibre tools registered: process-wide, so not here).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_install_under_way_doesnt_hold_back_built_in_runs() {
+        let mut app = RustGisApp::with_sample();
+        let buffer = rustgis_engine::analysis::tool("buffer").expect("the built-in Buffer tool");
+        assert!(!waits_for_geolibre_install(&app, buffer));
+        app.gp.install = Some(std::sync::Arc::new(std::sync::Mutex::new(Install::default())));
+        assert!(!waits_for_geolibre_install(&app, buffer), "a built-in tool runs while the install does");
     }
 }
