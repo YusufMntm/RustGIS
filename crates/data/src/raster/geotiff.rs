@@ -2754,6 +2754,13 @@ pub fn write_all(r: &Raster) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
+/// [`write_all`] within `limit`: refused as soon as the file would pass it.
+pub fn write_all_within(r: &Raster, limit: &Limit) -> Result<Vec<u8>> {
+    let mut out = limit.buffer();
+    let made = encode(r, 0, true, &mut out);
+    limit.whole(made.map(|()| out.into_inner()))
+}
+
 /// Writes `data` (samples interleaved as `img` lays them out, a row after another) as `img`'s
 /// strips, at the end of `out`.
 fn put<T: Copy + Sync, const N: usize>(

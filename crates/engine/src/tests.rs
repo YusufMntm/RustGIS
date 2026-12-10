@@ -36452,7 +36452,7 @@ fn raster_export_review_tool_notice_preserves_path_and_band_guidance() {
     let note = &notes.iter().find(|n| n.text.starts_with("Exported ")).unwrap().text;
     assert!(note.starts_with(&format!("Exported {}", path.display())), "{note}");
     assert!(note.contains("1 of its 2 bands written"), "{note}");
-    let instruction = "export the resulting layer with share.exportRaster and give \"band\" for another";
+    let instruction = "export the resulting layer with share.exportRaster and give \"band\" for another, or \"all\"";
     assert_eq!(note.matches(instruction).count(), 1, "{note}");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -59600,7 +59600,7 @@ fn a_cog_window_comes_in_as_a_raster() {
     let mark = s.notice_mark();
     s.run("share.exportRaster", &json!({"layer": "Paired", "path": out.display().to_string()})).unwrap();
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-    assert!(said.iter().any(|n| n.contains("; 1 of its 2 bands written (give \"band\" for another)")), "{said:?}");
+    assert!(said.iter().any(|n| n.contains("; 1 of its 2 bands written (give \"band\" for another, or \"all\")")), "{said:?}");
     // A colour raster of five bands writes its colour ones, whatever `band` is: not pointed to it.
     let mut five = rustgis_data::raster::Raster::new(
         "Five",
@@ -59654,6 +59654,73 @@ fn a_cog_window_comes_in_as_a_raster() {
     let cover = raster(&s, "Cover");
     assert!(matches!(cover.color, ColorHint::Palette(_)));
     assert_eq!(cover.bands[0].class_name(15.0), Some("Pasture"));
+}
+
+/// `share.exportRaster` with `"band": "all"` writes every band of a raster that isn't a colour one
+/// (#4064); without `band` it still writes the first, and a band it can't use is refused.
+#[test]
+fn export_raster_band_all_writes_every_band() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff, read_path};
+    let dir = std::env::temp_dir().join(format!("rustgis-export-band-all-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).display().to_string();
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.25 };
+    let make = |name: &str, color: ColorHint| {
+        let bands: Vec<Vec<f32>> =
+            (0..3).map(|b| (0..16).map(|i| if i == 5 { -9999.0 } else { i as f32 * 1.5 + b as f32 * 100.25 }).collect()).collect();
+        let mut r = Raster::new(name, 4, 4, bands, gt, Crs::LonLat, Some(-9999.0), color, "Float32").unwrap();
+        for (b, n) in r.bands.iter_mut().zip(["Red", "Green", "Blue"]) {
+            b.name = n.into();
+        }
+        r
+    };
+    let mut s = Session::new(Project::default());
+    let add = |s: &mut Session, r: Raster| {
+        let name = r.name.clone();
+        let bytes = geotiff::write_all(&r).unwrap();
+        crate::cmd::raster::add_raster(s, &name, rustgis_map::RasterLayer::from_bytes(r, format!("{name}.tif"), bytes)).unwrap();
+    };
+    add(&mut s, make("Reflectance", ColorHint::Gray));
+    let notes = |s: &Session, mark| s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<String>>();
+    // "all": three bands, the same values, type, no-data, names, CRS and transform.
+    let mark = s.notice_mark();
+    s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("all.tif"), "band": "all"})).unwrap();
+    assert!(notes(&s, mark).iter().any(|n| n.ends_with("; all 3 bands written")), "{:?}", notes(&s, mark));
+    let (want, got) = (make("Reflectance", ColorHint::Gray), read_path(&dir.join("all.tif")).unwrap());
+    assert_eq!(got.band_count(), 3);
+    assert!(got.bands.iter().zip(&want.bands).all(|(g, w)| g.data == w.data));
+    assert_eq!(got.bands.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Red", "Green", "Blue"]);
+    assert_eq!((got.data_type.as_str(), got.nodata, got.transform, got.crs.label()), ("Float32", Some(-9999.0), gt, want.crs.label()));
+    // Without `band`: band 1 only, with the hint now naming "all".
+    let mark = s.notice_mark();
+    s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("default.tif")})).unwrap();
+    assert!(
+        notes(&s, mark).iter().any(|n| n.contains("; 1 of its 3 bands written (give \"band\" for another, or \"all\")")),
+        "{:?}",
+        notes(&s, mark)
+    );
+    let one = read_path(&dir.join("default.tif")).unwrap();
+    assert_eq!((one.band_count(), one.bands[0].data == want.bands[0].data), (1, true));
+    // A number picks one band.
+    s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("two.tif"), "band": 2})).unwrap();
+    let two = read_path(&dir.join("two.tif")).unwrap();
+    assert_eq!((two.band_count(), two.bands[0].data == want.bands[1].data), (1, true));
+    // Anything else is refused, with no file written; so is "all" with a cloud-optimised file.
+    for bad in [json!("blue"), json!(true), json!([1, 2]), json!(0), json!(4)] {
+        let e = s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("bad.tif"), "band": bad})).unwrap_err();
+        assert!(e.contains("band"), "{bad}: {e}");
+    }
+    assert!(!dir.join("bad.tif").exists());
+    let e = s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("bad.tif"), "band": "all", "cog": true})).unwrap_err();
+    assert!(e.contains("cloud-optimised"), "{e}");
+    // A colour raster keeps writing its colour bands.
+    add(&mut s, make("Colour", ColorHint::Rgb { alpha: false }));
+    let mark = s.notice_mark();
+    s.run("share.exportRaster", &json!({"layer": "Colour", "path": at("colour.tif"), "band": "all"})).unwrap();
+    assert!(notes(&s, mark).iter().all(|n| !n.contains("bands written")), "{:?}", notes(&s, mark));
+    let colour = read_path(&dir.join("colour.tif")).unwrap();
+    assert_eq!((colour.band_count(), &colour.color), (3, &ColorHint::Rgb { alpha: false }));
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// Text and numeric dBase losses are counted only in rows the exported file holds.
