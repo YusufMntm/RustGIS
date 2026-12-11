@@ -71,6 +71,9 @@ fn level_list(v: &Json) -> Result<Vec<f64>, String> {
         Json::Null => {}
         Json::Array(items) => items.iter().try_for_each(|x| push(number(x)))?,
         Json::String(text) => {
+            // The form sends what was typed as text: "[100, 250]" is a list written as in JSON.
+            let text = text.trim();
+            let text = text.strip_prefix('[').and_then(|t| t.strip_suffix(']')).unwrap_or(text);
             for part in text.split([',', ';']).map(str::trim).filter(|t| !t.is_empty()) {
                 push(part.parse().ok().filter(|n: &f64| n.is_finite()))?;
             }
@@ -124,6 +127,12 @@ fn levels_within(spacing: &Spacing, lowest: f64, highest: f64) -> Result<(Vec<f6
     match spacing {
         Spacing::List(listed) => {
             let kept: Vec<f64> = listed.iter().copied().filter(|l| *l > lowest && *l <= highest).collect();
+            if kept.len() > MAX_LEVELS {
+                return Err(format!(
+                    "levels lists {} levels between {lowest} and {highest}, more than the {MAX_LEVELS} allowed: give fewer levels",
+                    kept.len()
+                ));
+            }
             let outside = listed.len() - kept.len();
             Ok((kept, outside))
         }
@@ -179,9 +188,15 @@ struct Surface<'a> {
 }
 
 impl Surface<'_> {
-    fn z(&self, i: usize) -> Option<f64> {
+    /// The value of cell `i` as stored, `None` where it has none.
+    fn raw(&self, i: usize) -> Option<f64> {
         let v = *self.data.get(i)?;
-        self.r.is_valid(v).then(|| f64::from(v) * self.z_factor).filter(|z| z.is_finite())
+        self.r.is_valid(v).then(|| f64::from(v))
+    }
+
+    /// The value times the z factor; [`range`] has refused a z factor that makes a value overflow.
+    fn z(&self, i: usize) -> Option<f64> {
+        self.raw(i).map(|v| v * self.z_factor).filter(|z| z.is_finite())
     }
 
     /// Row `row`'s values in `buf`, NaN where a cell has none.
@@ -199,7 +214,10 @@ impl Surface<'_> {
         let horizontal = edge & 1 == 0;
         let j = if horizontal { i + 1 } else { i + self.w };
         let (a, b) = (self.z(i)?, self.z(j)?);
-        let t = ((level - a) / (b - a)).clamp(0.0, 1.0);
+        // Halves, when a difference of two finite values is too big for a number.
+        let (up, span) = (level - a, b - a);
+        let t = if up.is_finite() && span.is_finite() { up / span } else { (level / 2.0 - a / 2.0) / (b / 2.0 - a / 2.0) };
+        let t = t.clamp(0.0, 1.0);
         if !t.is_finite() {
             return None;
         }
@@ -263,7 +281,8 @@ fn square_segments(z: [f64; 4], edges: [u64; 4], level: f64, out: &mut Vec<(u64,
         4 => {
             // A saddle: the average says whether the higher corners are joined through the centre,
             // each lower corner then being cut off alone, or the other way round.
-            let joined = (z[0] + z[1] + z[2] + z[3]) / 4.0 >= level;
+            // (Quarters, not the sum over four, which can be too big for a number.)
+            let joined = z.iter().map(|v| v / 4.0).sum::<f64>() >= level;
             for j in 0..4 {
                 let (edge, leaves) = cuts[j];
                 if leaves {
@@ -300,8 +319,19 @@ struct Marched {
 /// Cuts every square of the surface with each level that crosses it (looking at Cancel between rows).
 /// With `borders`, also lists the sides of the squares that have four values and no neighbour that has.
 fn march(s: &Surface<'_>, levels: &[f64], borders: bool, name: &str) -> Result<Marched, String> {
+    march_within(s, levels, borders, name, rustgis_data::memory::planned(8_000_000, 200_000_000, 32))
+}
+
+/// The error for a run whose work would hold more than `cap` records of `what`.
+fn too_much(name: &str, cap: usize, what: &str) -> String {
+    format!(
+        "the contours of '{name}' at these levels would hold more than {cap} {what}, more than fit in memory: use a larger interval or fewer levels, or clip the raster to the area you need first"
+    )
+}
+
+/// [`march`] with the most records (segments and border sides together) it may hold.
+fn march_within(s: &Surface<'_>, levels: &[f64], borders: bool, name: &str, cap: usize) -> Result<Marched, String> {
     let (w, h) = (s.w, s.h);
-    let cap = rustgis_data::memory::planned(8_000_000, 200_000_000, 32);
     let mut found = Marched { segs: vec![Vec::new(); levels.len()], borders: Vec::new(), unusable: 0, squares: 0 };
     let mut total = 0usize;
     let (mut top, mut bottom) = (Vec::with_capacity(w), Vec::with_capacity(w));
@@ -331,9 +361,7 @@ fn march(s: &Surface<'_>, levels: &[f64], borders: bool, name: &str) -> Result<M
                     total += list.len() - had;
                 }
                 if total > cap {
-                    return Err(format!(
-                        "the contours of '{name}' at these levels would hold more than {cap} segments, more than fit in memory: use a larger interval or fewer levels, or clip the raster to the area you need first"
-                    ));
+                    return Err(too_much(name, cap, "segments"));
                 }
             }
         }
@@ -356,6 +384,9 @@ fn march(s: &Surface<'_>, levels: &[f64], borders: bool, name: &str) -> Result<M
                     found.borders.push(Border { edge: h_edge(w, c, r), from: i + w, to: i + w + 1, way: 0 });
                 }
             }
+            if total + found.borders.len() > cap {
+                return Err(too_much(name, cap, "segments and border sides"));
+            }
         }
         std::mem::swap(&mut top, &mut bottom);
         std::mem::swap(&mut before, &mut here);
@@ -365,6 +396,9 @@ fn march(s: &Surface<'_>, levels: &[f64], borders: bool, name: &str) -> Result<M
         for (c, _) in before.iter().enumerate().take(w - 1).filter(|(_, on)| **on) {
             let i = r * w + c;
             found.borders.push(Border { edge: h_edge(w, c, r + 1), from: i + w, to: i + w + 1, way: 0 });
+        }
+        if total + found.borders.len() > cap {
+            return Err(too_much(name, cap, "segments and border sides"));
         }
     }
     crate::control::finish();
@@ -379,7 +413,11 @@ fn range(s: &Surface<'_>) -> Result<Option<(f64, f64, u64)>, String> {
         crate::control::check()?;
         crate::control::reached(row);
         for c in 0..s.w {
-            if let Some(z) = s.z(row * s.w + c) {
+            if let Some(v) = s.raw(row * s.w + c) {
+                let z = v * s.z_factor;
+                if !z.is_finite() {
+                    return Err(format!("zFactor is too large: {v} times {} is not a number", s.z_factor));
+                }
                 found = Some(found.map_or((z, z, 1), |(lo, hi, n)| (lo.min(z), hi.max(z), n + 1)));
             }
         }
@@ -468,9 +506,11 @@ fn crossing_key(edge: u64, level: usize) -> u64 {
 /// border side the value changes steadily, so the side is cut at each level between its two ends,
 /// and the part in band `b` is one piece: from the cell (when its value is in the band) or the
 /// crossing of the band's lower or upper level.
-fn border_pieces(s: &Surface<'_>, borders: &[Border], levels: &[f64]) -> Result<Vec<Vec<Piece>>, String> {
+///
+/// Holds at most `room` pieces in all: a side that spans many levels makes a piece for each band.
+fn border_pieces(s: &Surface<'_>, borders: &[Border], levels: &[f64], room: usize, name: &str) -> Result<Vec<Vec<Piece>>, String> {
     let mut by_band: Vec<Vec<Piece>> = vec![Vec::new(); levels.len() + 1];
-    let mut pace = crate::control::Pace::default();
+    let (mut pace, mut held) = (crate::control::Pace::default(), 0usize);
     for side in borders {
         if pace.stop(16) {
             return Err(crate::control::Cancelled.into());
@@ -478,6 +518,13 @@ fn border_pieces(s: &Surface<'_>, borders: &[Border], levels: &[f64]) -> Result<
         let (Some(a), Some(b)) = (s.z(side.from), s.z(side.to)) else { continue };
         let (band_a, band_b) = (levels.partition_point(|l| *l <= a), levels.partition_point(|l| *l <= b));
         for band in band_a.min(band_b)..=band_a.max(band_b) {
+            held += 1;
+            if held > room {
+                return Err(too_much(name, room, "pieces of band borders"));
+            }
+            if pace.stop(1) {
+                return Err(crate::control::Cancelled.into());
+            }
             // 0 below the band, 1 in it, 2 above it.
             let class = |of: usize| match of.cmp(&band) {
                 std::cmp::Ordering::Less => 0,
@@ -507,6 +554,8 @@ fn border_pieces(s: &Surface<'_>, borders: &[Border], levels: &[f64]) -> Result<
 
 /// Drops pieces that start where they end, and pairs of pieces that run opposite ways between the
 /// same two vertices (the band lies on both sides of them, so they are not part of its boundary).
+///
+/// It builds its hash maps over the whole band without looking at Cancel.
 fn cancel_pairs(pieces: &mut Vec<Piece>) {
     pieces.retain(|p| p.from != p.to);
     let mut count: HashMap<(u64, u64), usize> = HashMap::with_capacity(pieces.len());
@@ -545,6 +594,9 @@ fn turn_rank(from: u8, to: u8) -> u8 {
 /// Follows `pieces` into closed rings of vertices, each piece once, and how many pieces ended
 /// where nothing goes on (none in a consistent grid). Where several pieces leave a cell (squares
 /// that meet at a corner), the one that turns most to the left goes on.
+///
+/// Cancel is looked at only while following the pieces: sorting the band's pieces first is one
+/// step without a look.
 fn trace(pieces: &[Piece]) -> Result<(Vec<Vec<u64>>, usize), String> {
     let mut order: Vec<u32> = (0..pieces.len() as u32).collect();
     order.sort_unstable_by_key(|i| (pieces[*i as usize].from, *i));
@@ -770,9 +822,6 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let Some((lowest, highest, _)) = range(&surface)? else {
         return Err(format!("band {} of '{name}' has no values to contour", plan.band + 1));
     };
-    if !(lowest.is_finite() && highest.is_finite()) {
-        return Err("zFactor is too large: the values it gives are not numbers".into());
-    }
     let (levels, outside) = levels_within(&plan.spacing, lowest, highest)?;
     if levels.is_empty() && plan.kind == Kind::Lines {
         return Err(format!(
@@ -819,7 +868,10 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
                 plan.z_factor
             ));
             if left_out > 0 {
-                messages.push(format!("{left_out} line(s) that shrank to a point, at a cell exactly at a level, were not written"));
+                losses.push(LossMessage {
+                    code: LossCode::DroppedFeature,
+                    text: format!("Contour: {left_out} line(s) that shrank to a point, at a cell exactly at a level, were not written"),
+                });
             }
         }
         Kind::Polygons => {
@@ -828,7 +880,8 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
                 GeometryType::Polygon,
                 vec![Field::new("ELEV_MIN", FieldType::Double), Field::new("ELEV_MAX", FieldType::Double)],
             );
-            let by_band = border_pieces(&surface, &marched.borders, &levels)?;
+            let room = rustgis_data::memory::planned(8_000_000, 200_000_000, 32);
+            let by_band = border_pieces(&surface, &marched.borders, &levels, room, name)?;
             let (mut bands, mut parts, mut flat, mut broken) = (0usize, 0usize, 0usize, 0usize);
             crate::control::begin(by_band.len());
             for (b, border) in by_band.iter().enumerate() {
@@ -867,7 +920,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
                 return Err(format!("band {} of '{name}' has no square of four values to make a polygon of", plan.band + 1));
             }
             messages.push(format!(
-                "Contour: {bands} band(s) of {parts} polygon(s) at {} level(s) {how}{from_to}, from band {} of '{name}' (values times {}): each band holds the values from ELEV_MIN up to, not including, ELEV_MAX (the first from the lowest value, {lowest}, and the last to the highest, {highest})",
+                "Contour: {bands} band(s) of {parts} polygon(s) at {} level(s) {how}{from_to}, from band {} of '{name}' (values times {}): each band holds the values from ELEV_MIN up to, not including, ELEV_MAX, except the last, which includes its ELEV_MAX, the highest value, {highest} (the first band starts at the lowest value, {lowest})",
                 levels.len(),
                 plan.band + 1,
                 plan.z_factor
@@ -876,7 +929,12 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
                 "The bands cover the squares between the centres of the cells that have a value: the area from the first cell centre to the last, half a cell inside the raster's edge, and around the cells with no value".into(),
             );
             if flat > 0 {
-                messages.push(format!("{flat} ring(s) with no area, at cells exactly at a level, were not written"));
+                losses.push(LossMessage {
+                    code: LossCode::DroppedGeometry,
+                    text: format!(
+                        "Contour: {flat} ring(s) of the bands with no area (or too little to tell from rounding), as around a cell exactly at a level, were not written"
+                    ),
+                });
             }
             if broken > 0 {
                 losses.push(LossMessage {
@@ -1316,5 +1374,129 @@ mod tests {
             let err = crate::run_under("Contour", &cancel, || contour(&r, p.clone())).unwrap_err();
             assert!(err.contains("cancelled"), "{err}");
         }
+    }
+
+    fn surface(r: &Raster) -> Surface<'_> {
+        Surface { r, data: r.bands[0].data.as_slice(), w: r.width as usize, h: r.height as usize, z_factor: 1.0 }
+    }
+
+    #[test]
+    fn levels_may_be_typed_as_a_bracketed_list() {
+        let r = dem(6, 3, |c, _| c * 10.0);
+        let at = |p: Json| lines(&contour(&r, p).unwrap()).iter().map(|l| l.0).collect::<Vec<_>>();
+        assert_eq!(at(serde_json::json!({"levels": "[10, 25,40]"})), [10.0, 25.0, 40.0]);
+        assert_eq!(at(serde_json::json!({"levels": " [ 30 ] "})), [30.0]);
+        assert!(contour(&r, serde_json::json!({"levels": "[10, x]"})).is_err());
+    }
+
+    #[test]
+    fn more_listed_levels_than_allowed_are_refused() {
+        let r = dem(2, 2, |c, _| c * 20000.0);
+        let list = |n: u32| serde_json::json!({"levels": (1..=n).collect::<Vec<u32>>()});
+        let err = contour(&r, list(10_001)).unwrap_err();
+        assert!(err.starts_with("levels lists 10001 levels between 0 and 20000, more than the 10000 allowed"), "{err}");
+        assert_eq!(lines(&contour(&r, list(10_000)).unwrap()).len(), 10_000);
+        // Levels outside the values, and repeats, don't count.
+        let mut many: Vec<u32> = (1..=10_000).collect();
+        many.extend(30_000..40_000);
+        many.extend(1..=500);
+        assert_eq!(lines(&contour(&r, serde_json::json!({"levels": many})).unwrap()).len(), 10_000);
+    }
+
+    #[test]
+    fn a_z_factor_that_overflows_a_value_is_refused() {
+        let r = dem(3, 2, |c, _| if c == 2.0 { 2.0 } else { 1.0 });
+        for output in ["Lines", "Polygons"] {
+            let err = contour(&r, serde_json::json!({"levels": [1.5], "zFactor": 1e308, "outputType": output})).unwrap_err();
+            assert!(err.starts_with("zFactor is too large"), "{err}");
+        }
+        // A value that is no-data stays no-data and is not an overflow.
+        let r = dem(3, 2, |c, _| if c == 2.0 { f64::from(NODATA) } else { 1.0 });
+        assert!(contour(&r, serde_json::json!({"levels": [1e308], "zFactor": 1e308, "outputType": "Polygons"})).is_ok());
+    }
+
+    #[test]
+    fn huge_values_are_cut_where_the_same_small_ones_are() {
+        // Two columns of -1 and 1: the line at 0 is midway, also when the difference, 2e308, is no number.
+        let r = dem(2, 2, |c, _| if c == 0.0 { -1.0 } else { 1.0 });
+        let result = contour(&r, serde_json::json!({"levels": [0], "zFactor": 1e308})).unwrap();
+        for p in &lines(&result)[0].1 {
+            near(p.x, centre(0.5, 0.0).0);
+        }
+        // A saddle whose four corners add up to more than a number: pairs as it does at a factor of 1.
+        let r = dem(2, 2, |c, row| if (c + row) % 2.0 == 0.0 { 1.0 } else { 0.5 });
+        let small = lines(&contour(&r, serde_json::json!({"levels": [0.8]})).unwrap());
+        let big = lines(&contour(&r, serde_json::json!({"levels": [8e307], "zFactor": 1e308})).unwrap());
+        assert_eq!(small.len(), 2);
+        assert_eq!(big.len(), 2);
+        let key = |l: &(f64, Vec<Coord>)| l.1.iter().map(|p| ((p.x * 1e6).round() as i64, (p.y * 1e6).round() as i64)).collect::<Vec<_>>();
+        let (mut a, mut b): (Vec<_>, Vec<_>) = (small.iter().map(key).collect(), big.iter().map(key).collect());
+        a.iter_mut().chain(b.iter_mut()).for_each(|k| k.sort());
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn border_sides_count_in_the_memory_cap() {
+        // Two blocks of valid cells with no-data between: no contour crosses them, only borders.
+        let r = dem(5, 2, |c, _| if c == 2.0 { f64::from(NODATA) } else { 1.0 });
+        let s = surface(&r);
+        let found = march_within(&s, &[], true, "dem", 1000).unwrap();
+        assert_eq!(found.borders.len(), 8);
+        let err = march_within(&s, &[], true, "dem", 7).err().unwrap();
+        assert!(err.contains("more than 7 segments and border sides"), "{err}");
+        assert!(march_within(&s, &[], true, "dem", 8).is_ok());
+        // Without polygons there are no borders to count.
+        assert!(march_within(&s, &[], false, "dem", 0).is_ok());
+    }
+
+    #[test]
+    fn a_side_that_spans_many_levels_counts_its_pieces() {
+        let r = dem(2, 2, |c, _| c * 100.0);
+        let s = surface(&r);
+        let levels = [10.0, 20.0, 30.0];
+        let found = march_within(&s, &levels, true, "dem", 1000).unwrap();
+        // The two sides along the rows run from 0 to 100: a piece in each of 4 bands, twice.
+        let by_band = border_pieces(&s, &found.borders, &levels, 1000, "dem").unwrap();
+        assert!(by_band.iter().all(|b| b.len() >= 2), "{:?}", by_band.iter().map(Vec::len).collect::<Vec<_>>());
+        let total: usize = by_band.iter().map(Vec::len).sum();
+        let err = border_pieces(&s, &found.borders, &levels, total - 1, "dem").err().unwrap();
+        assert!(err.contains("pieces of band borders"), "{err}");
+        assert!(border_pieces(&s, &found.borders, &levels, total, "dem").is_ok());
+    }
+
+    #[test]
+    fn what_is_left_out_is_a_loss_and_what_is_whole_is_not() {
+        let lost = |r: &ToolResult| r.losses.iter().map(|l| l.code).collect::<Vec<_>>();
+        // A cell alone at a level: its loop shrinks to a point, in the lines (a ring of a band with no area has no case that is built here).
+        let r = dem(5, 5, |c, row| if c == 2.0 && row == 2.0 { 10.0 } else { 0.0 });
+        let result = contour(&r, serde_json::json!({"levels": [5, 10]})).unwrap();
+        assert_eq!(lines(&result).iter().map(|l| l.0).collect::<Vec<_>>(), [5.0]);
+        assert_eq!(lost(&result), [LossCode::DroppedFeature]);
+        assert!(result.losses[0].text.starts_with("Contour: 1 line(s) that shrank to a point"), "{:?}", result.losses);
+        // Whole results lose nothing.
+        let ramp = dem(6, 5, |c, _| c * 10.0);
+        for output in ["Lines", "Polygons"] {
+            let result = contour(&ramp, serde_json::json!({"interval": 20, "outputType": output})).unwrap();
+            assert!(result.losses.is_empty(), "{output}: {:?}", result.losses);
+        }
+        // An overview of a file is said to be one.
+        let mut coarse = dem(6, 5, |c, _| c * 10.0);
+        coarse.overview = Some((600, 500));
+        let result = contour(&coarse, serde_json::json!({"interval": 20})).unwrap();
+        assert_eq!(lost(&result), [LossCode::ApproximatedOverview]);
+        assert!(result.losses[0].text.contains("6 × 5 of its 600 × 500 cells"), "{:?}", result.losses);
+    }
+
+    #[test]
+    fn the_last_band_says_it_includes_its_top() {
+        let r = dem(6, 5, |c, _| c * 10.0);
+        let result = contour(&r, serde_json::json!({"interval": 20, "outputType": "Polygons"})).unwrap();
+        assert!(
+            result.messages[0].contains("except the last, which includes its ELEV_MAX, the highest value, 50"),
+            "{:?}",
+            result.messages
+        );
     }
 }
