@@ -607,6 +607,8 @@ fn installed(mut layer: rustgis_map::RasterLayer, dest: &std::path::Path) -> rus
 #[derive(Default)]
 struct Remaps {
     terrain: Vec<(String, rasterops::TerrainEdges)>,
+    /// Each terrain step on a Mercator raster, as its notice says ([`mercator_cell_notice`]), once.
+    cell_scale: Vec<String>,
     empty: Vec<(String, f64, f64)>,
     emptied: Option<String>,
     /// Each raster whose cells came out past the range of 32-bit floats, with how many, and
@@ -644,8 +646,43 @@ impl Remaps {
                 notes.push(format!("{name}, terrain step {}: {limit}{} output cells used clamped boundary neighbours; {limit}{} output cells used the centre height for invalid neighbours{margin}", stage + 1, edges.clamped, edges.filled));
             }
         }
-        notices(notes)
+        let cell_scale = self.cell_scale;
+        Box::new(move |s, _| {
+            for note in notes {
+                s.notify(note, false);
+            }
+            for note in cell_scale {
+                s.notify_loss(rustgis_data::loss::LossCode::ApproximatedCellScale, note.into());
+            }
+        })
     }
+}
+
+/// What slope, percent slope or hillshade of `r`, a Mercator raster, says of its cells: they are
+/// shorter on the ground than stored, by the scale at its centre's latitude (that of `ground`, the
+/// whole raster's extent in longitude/latitude, for a block of a larger one), so slopes come out too
+/// low. `None` for another system, or where the difference is under half a percent. A `zf` of 1 gets
+/// the Z factor that fits that latitude; another one is left alone. Aspect isn't affected (both
+/// axes stretch alike), so it says nothing.
+fn mercator_cell_notice(r: &Raster, function: &str, zf: f64, ground: Option<&rustgis_geom::Extent>) -> Option<String> {
+    let lat = match ground {
+        Some(g) => g.center().y,
+        None => r.extent().center().y,
+    };
+    let scale = r.crs.mercator_ground_scale(lat).filter(|k| *k < 0.995 && *k > 0.0)?;
+    let place = format!("{:.1}° {}", lat.abs(), if lat < 0.0 { "S" } else { "N" });
+    let (what, effect) =
+        if function == "hillshade" { ("hillshade", "the relief is shaded too flat") } else { ("slope", "slopes come out too low") };
+    let fix = if (zf - 1.0).abs() < 1e-9 {
+        format!("project the DEM to a local system first, or set zFactor {:.2} (right only near {place})", 1.0 / scale)
+    } else {
+        "project the DEM to a local system first".to_string()
+    };
+    Some(format!(
+        "{} ({what}): {} cells are about {scale:.2} times as long on the ground here ({place}), so {effect}; {fix}",
+        r.name,
+        r.crs.label()
+    ))
 }
 
 /// Says `notes` when the result is added.
@@ -1806,6 +1843,12 @@ fn apply_function(
         }
         edges.at_most = at_most;
         remaps.terrain.push((format!("{} ({function})", r.name), edges));
+        if function != "aspect"
+            && let Some(note) = mercator_cell_notice(r, function, zf, ground)
+            && !remaps.cell_scale.contains(&note)
+        {
+            remaps.cell_scale.push(note);
+        }
         return Ok(pixels);
     }
     match function {
@@ -2001,6 +2044,8 @@ pub(crate) fn also(mut m: Made, then: Then) -> Made {
 #[derive(Default)]
 struct BlockRemaps {
     terrain: Vec<(String, rasterops::TerrainEdges)>,
+    /// Their Mercator notices ([`Remaps::cell_scale`]), the same in every block, once.
+    cell_scale: Vec<String>,
     /// The ranges that match nothing, as every block so far found them; `None` before the first.
     empty: Option<Vec<(String, f64, f64)>>,
     /// Whether every block so far was left with no value, and the raster it was said of.
@@ -2013,6 +2058,11 @@ struct BlockRemaps {
 impl BlockRemaps {
     /// Adds what one block's remaps met.
     fn add(&mut self, r: Remaps) {
+        for note in r.cell_scale {
+            if !self.cell_scale.contains(&note) {
+                self.cell_scale.push(note);
+            }
+        }
         for (i, (name, edges)) in r.terrain.into_iter().enumerate() {
             if let Some((_, total)) = self.terrain.get_mut(i) {
                 total.clamped = total.clamped.saturating_add(edges.clamped);
@@ -2048,7 +2098,13 @@ impl BlockRemaps {
 
     /// What every block's remaps met together.
     fn met(self) -> Remaps {
-        Remaps { terrain: self.terrain, empty: self.empty.unwrap_or_default(), emptied: self.emptied.flatten(), past_f32: self.past_f32 }
+        Remaps {
+            terrain: self.terrain,
+            cell_scale: self.cell_scale,
+            empty: self.empty.unwrap_or_default(),
+            emptied: self.emptied.flatten(),
+            past_f32: self.past_f32,
+        }
     }
 }
 

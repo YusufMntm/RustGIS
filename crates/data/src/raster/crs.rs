@@ -728,6 +728,34 @@ impl Crs {
         })
     }
 
+    /// How long a map unit is on the ground at `lat` degrees, in a Mercator system (Web Mercator,
+    /// World Mercator, or any custom one whose PROJ method is `merc`), as the sphere gives it:
+    /// cos(lat) over the scale on the equator, or over cos(`+lat_ts`) when the definition has one
+    /// (about right on an ellipsoid, within half a percent). `None` for any other system, or a
+    /// latitude that is no place.
+    pub fn mercator_ground_scale(self, lat: f64) -> Option<f64> {
+        let cos = lat.to_radians().cos();
+        if !lat.is_finite() || lat.abs() >= 90.0 || cos <= 0.0 {
+            return None;
+        }
+        let proj4 = match self {
+            Crs::LonLat => return None,
+            Crs::WebMercator => return Some(cos),
+            Crs::Epsg(c) => epsg_proj4(c).map(str::to_string)?,
+            Crs::Custom(_) => self.custom_def()?.proj4.clone(),
+        };
+        let value = |key: &str| proj4.split_whitespace().find_map(|t| t.strip_prefix(key)).and_then(|v| v.parse::<f64>().ok());
+        let method = proj4.split_whitespace().find_map(|t| t.strip_prefix("+proj=")).map(|m| m.trim_matches('"'));
+        if !matches!(method, Some("merc" | "webmerc")) {
+            return None;
+        }
+        let at_origin = match value("+lat_ts=") {
+            Some(ts) if ts.abs() < 90.0 => ts.to_radians().cos(),
+            _ => value("+k_0=").or_else(|| value("+k=")).unwrap_or(1.0),
+        };
+        (at_origin.is_finite() && at_origin > 0.0).then_some(cos / at_origin)
+    }
+
     /// Whether its coordinates are geocentric (X, Y and Z from the Earth's centre), not a map's.
     pub fn is_geocentric(self) -> bool {
         match self {
