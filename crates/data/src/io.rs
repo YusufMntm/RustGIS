@@ -5346,7 +5346,7 @@ where
     });
     let coordinate_note_bytes = allocation_block(coordinate_note_len);
     let mut counts: [Vec<usize>; CSV_LOSS_COUNTS] = std::array::from_fn(|_| Vec::new());
-    let csv_fixed = if let Some(budget) = &csv_budget {
+    let mut csv_fixed = if let Some(budget) = &csv_budget {
         let first_row = rows.first().map(TextRow::heap_bytes);
         let names = columns().map(|(_, h)| h.trim());
         let fixed = preflight_csv_columns(budget, width, names, name, coordinate_note_bytes, first_row)?;
@@ -5366,6 +5366,8 @@ where
     // Columns of numbers written with thousands separators (by their place among the attribute columns) and what to say of them.
     let mut grouped: Vec<(usize, Grouping)> = Vec::new();
     let mut grouped_notes = Vec::new();
+    // What the notes about grouped numbers keep, charged to the allowance like the names.
+    let mut grouped_note_bytes = 0usize;
     for (k, (i, header)) in columns().enumerate() {
         let ty = match types.and_then(|t| t.get(i).copied().flatten()) {
             Some(ty) => ty,
@@ -5373,7 +5375,18 @@ where
             None => match text_type(rows.iter().filter_map(|r| r.cell(i)).filter(|s| !Value::is_null_marker(s))) {
                 FieldType::Text => {
                     let verdict = grouped_column(rows, i);
-                    grouped_notes.extend(grouped_note(header.trim(), &verdict));
+                    if let Some(note) = grouped_note(header.trim(), &verdict) {
+                        grouped_note_bytes = grouped_note_bytes
+                            .saturating_add(allocation_block(note.text.len()))
+                            .saturating_add(size_of::<crate::loss::Note>());
+                        if let Some(budget) = &csv_budget
+                            && csv_fixed.saturating_add(budget.scratch).saturating_add(grouped_note_bytes) > *budget.left
+                        {
+                            return Err(csv_budget_error(*budget.left));
+                        }
+                        grouped_notes.try_reserve(1).map_err(no_memory)?;
+                        grouped_notes.push(note);
+                    }
                     match verdict {
                         GroupedColumn::Numbers { grouping, ty, .. } => {
                             grouped.try_reserve(1).map_err(no_memory)?;
@@ -5388,6 +5401,7 @@ where
         };
         fields.push(Field::new(copy_read_text(header.trim()).map_err(no_memory)?, ty));
     }
+    csv_fixed = csv_fixed.saturating_add(grouped_note_bytes);
     let mut report = ReadReport { skipped: malformed, ..ReadReport::default() };
     report.messages.extend(grouped_notes);
     report.columns_lacking = lacking.map(Box::new);
@@ -5475,6 +5489,7 @@ where
         };
         if let (Some(budget), Some(builder)) = (&csv_budget, &builder) {
             let fixed = csv_fixed
+                .saturating_add(allocation_block(grouped_text.capacity()))
                 .saturating_add(budget.scratch)
                 .saturating_add(builder.held_bytes())
                 .saturating_add(geom.heap_bytes(&allocation_block))
@@ -5487,9 +5502,11 @@ where
         let no_memory = |_| DataError::Format("not enough memory for the decoded delimited row".into());
         let mut attrs = Vec::new();
         attrs.try_reserve_exact(width).map_err(no_memory)?;
+        // `grouped` is in column order, as the cells are read.
+        let mut grouped_left = grouped.iter().peekable();
         for (k, (text, ty)) in cells().enumerate() {
             // A column read as grouped numbers is parsed as the plain numbers they say.
-            let text = match grouped.iter().find(|(column, _)| *column == k) {
+            let text = match grouped_left.next_if(|(column, _)| *column == k) {
                 Some((_, grouping)) if !text.trim().is_empty() && !Value::is_null_marker(text) => {
                     grouped_plain(text, *grouping, &mut grouped_text);
                     grouped_text.as_str()
@@ -5525,7 +5542,8 @@ where
             // Conversion above checked both forms. Only unconverted records are still live.
             drop(row);
             budget.scratch = budget.scratch.saturating_sub(consumed);
-            let peak_left = allowance.saturating_sub(csv_fixed.saturating_add(budget.scratch));
+            let peak_left = allowance
+                .saturating_sub(csv_fixed.saturating_add(budget.scratch).saturating_add(allocation_block(grouped_text.capacity())));
             builder.push_next(geom, attrs, peak_left, || csv_budget_error(allowance))?;
         } else {
             ds.push_next(geom, attrs);
@@ -5533,7 +5551,10 @@ where
     }
     let csv_remaining = if let (Some(budget), Some(builder)) = (csv_budget, builder) {
         let allowance = *budget.left;
-        let retained = read_schema_bytes(&ds).saturating_add(coordinate_note_bytes).saturating_add(builder.held_bytes());
+        let retained = read_schema_bytes(&ds)
+            .saturating_add(coordinate_note_bytes)
+            .saturating_add(grouped_note_bytes)
+            .saturating_add(builder.held_bytes());
         let left = allowance.checked_sub(retained).ok_or_else(|| csv_budget_error(allowance))?;
         ds.features = builder.finish();
         Some((budget.left, left))
@@ -12762,6 +12783,43 @@ mod tests {
         expect(read_csv(csv, "t").unwrap(), "text");
         expect(read_delimited_bytes("t.csv", csv.as_bytes(), &CsvOptions::default()).unwrap(), "bytes");
         expect(read_bytes("t.csv", csv.as_bytes()).unwrap(), "read_bytes");
+    }
+
+    /// Grouped columns among other columns are each read by their own place, whichever columns come between.
+    #[test]
+    fn csv_reads_grouped_columns_by_position_among_other_columns() {
+        let csv = "a,t,b,u,c\n\"1,234,567\",x,\"2,500.5\",y,3\n\"8,000,000\",z,,w,\"4,000,000\"\n";
+        let (ds, report) = read_csv(csv, "t").unwrap();
+        let row = |r: usize| (0..5).map(|c| ds.value(r, c).clone()).collect::<Vec<_>>();
+        let text = |s: &str| Value::Text(s.into());
+        assert_eq!(row(0), [Value::Int(1234567), text("x"), Value::Float(2500.5), text("y"), Value::Int(3)]);
+        assert_eq!(row(1), [Value::Int(8000000), text("z"), Value::Null, text("w"), Value::Int(4000000)]);
+        assert_eq!(grouped_notes(&report).len(), 3, "{:?}", report.messages);
+    }
+
+    /// The notes about grouped numbers keep each column's name, so they count against the memory allowance like the names do.
+    #[test]
+    fn csv_charges_grouped_notes_to_the_memory_allowance() {
+        let width = 64;
+        let header = (0..width).map(|i| format!("{}{i}", "h".repeat(400))).collect::<Vec<_>>().join(",");
+        let row = |cell: &str| vec![cell; width].join(",");
+        let text = |cell: &str| format!("{header}\n{}\n{}\n", row(cell), row(cell));
+        let opts = CsvOptions { delimiter: Some(b','), ..CsvOptions::default() };
+        let reads = |text: &str, mut budget: usize| read_delimited_bytes_budget("t.csv", text.as_bytes(), &opts, &mut budget);
+        // The least that reads the same table with no note to keep.
+        let plain = text("\"x\"");
+        let (mut low, mut high) = (0usize, 64 << 20);
+        while low + 1 < high {
+            let mid = low + (high - low) / 2;
+            if reads(&plain, mid).is_ok() { high = mid } else { low = mid }
+        }
+        let ambiguous = text("\"1,234\"");
+        let (ds, report) = reads(&ambiguous, high + 4 * width * 400).unwrap();
+        assert_eq!(ds.fields.len(), width);
+        assert_eq!(grouped_notes(&report).len(), width);
+        assert!(matches!(reads(&ambiguous, high), Err(DataError::Format(e)) if e.contains("memory budget")));
+        let (_, clean) = reads(&plain, high).unwrap();
+        assert!(clean.messages.is_empty());
     }
 
     /// CSV and dBase read text `<Null>`, in any case and with spaces around it, as null.
