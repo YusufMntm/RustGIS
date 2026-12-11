@@ -190,12 +190,12 @@ fn named_table(s: &Session, p: &Value) -> Result<Option<usize>, String> {
         }
         return s.table_index(p).map(Some);
     }
+    if let Some(i) = super::table_given_as_layer(s, p) {
+        return Ok(Some(i));
+    }
     match super::given_layer(s.map(), p, "layer") {
         Some(Err(why)) => match p.get("layer") {
-            Some(Value::String(name)) => match crate::project::find_table(&s.project.tables, name) {
-                Some(i) => Ok(Some(i)),
-                None => Err(format!("no layer or table named '{name}'")),
-            },
+            Some(Value::String(name)) => Err(format!("no layer or table named '{name}'")),
             _ => Err(why),
         },
         _ => Ok(None),

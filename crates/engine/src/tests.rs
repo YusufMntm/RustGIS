@@ -73625,6 +73625,31 @@ fn deleting_table_rows_moves_the_selection_with_the_rows_that_stay() {
     }
 }
 
+/// A delete naming many runs renumbers a large selection the same way as a few: each selected row
+/// that stays moves up by the rows deleted before it, and each deleted row leaves the selection.
+#[test]
+fn deleting_many_table_row_runs_moves_a_large_selection() {
+    let mut s = world();
+    let n = 4000usize;
+    let mut text = String::from("id\n");
+    for i in 0..n {
+        text.push_str(&format!("{i}\n"));
+    }
+    s.run("layer.addDataText", &json!({"fileName": "many.csv", "text": text})).unwrap();
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+    s.active_layer = None;
+    s.project.tables[0].selection = (0..n).collect();
+    // Every even row goes, as a run of its own, and the first run of three rows too.
+    let mut rows: Vec<Value> = vec![json!([0, 2])];
+    rows.extend((4..n).step_by(2).map(|r| json!([r, r])));
+    s.run("edit.delete", &json!({"table": "many", "rows": rows})).unwrap();
+    let kept: Vec<usize> = (0..n).filter(|r| !(*r <= 2 || (*r >= 4 && r % 2 == 0))).collect();
+    let ids: Vec<usize> =
+        (0..s.project.tables[0].features.len()).map(|r| s.project.tables[0].value(r, 0).to_string().parse().unwrap()).collect();
+    assert_eq!(ids, kept);
+    assert_eq!(s.project.tables[0].selection, (0..kept.len()).collect::<Vec<_>>());
+}
+
 /// A script's table tool recorded on a worker is not taken when the table's selected rows changed
 /// since: it would install the sum of the rows that were selected then.
 #[cfg(not(target_arch = "wasm32"))]

@@ -1115,12 +1115,19 @@ fn delete_runs(rows: &[Json], len: usize) -> Result<Vec<(usize, usize)>, String>
 /// the selected rows that stay are renumbered to where they now are, and a selected row that was
 /// deleted leaves the selection, so it never points at another row.
 fn follow_deleted_rows(selection: &mut Vec<usize>, runs: &[(usize, usize)]) {
+    // The selection is ascending, so each run is passed once, with the count of rows gone so far.
+    let (mut next, mut gone) = (0usize, 0usize);
     selection.retain_mut(|row| {
-        let before = runs.partition_point(|&(_, last)| last < *row);
-        if runs.get(before).is_some_and(|&(first, _)| first <= *row) {
+        while let Some(&(first, last)) = runs.get(next) {
+            if last >= *row {
+                break;
+            }
+            gone += last - first + 1;
+            next += 1;
+        }
+        if runs.get(next).is_some_and(|&(first, _)| first <= *row) {
             return false;
         }
-        let gone: usize = runs.iter().take(before).map(|&(first, last)| last - first + 1).sum();
         *row -= gone;
         true
     });
