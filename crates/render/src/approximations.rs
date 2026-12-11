@@ -895,6 +895,18 @@ pub(crate) fn ground_without_height_text(share: f64) -> String {
     )
 }
 
+/// What to say of `n` elevation tiles in a 3D terrain's view that couldn't be read, with no
+/// coarser tile to stand in for them ([`crate::terrain::Ground::failed_tiles_notice`]).
+pub(crate) fn terrain_tiles_failed_text(n: usize) -> String {
+    let tiles = if n == 1 { "1 elevation tile".to_string() } else { format!("{n} elevation tiles") };
+    format!("3D terrain: {tiles} in view couldn't be read, so the ground they cover has no height and is drawn at 0 m")
+}
+
+/// Notes [`terrain_tiles_failed_text`]: one notice per view, whatever its count.
+pub(crate) fn terrain_tiles_failed(text: String) {
+    note("\0terrain tiles".to_string(), text);
+}
+
 /// Notes [`ground_without_height_text`].
 pub(crate) fn ground_without_height(text: String) {
     note("\0block ground".to_string(), text);

@@ -3460,6 +3460,10 @@ fn render_tilted(
                 return None;
             }
             tiles_pending |= g.pending();
+            // Elevation tiles that couldn't be read leave their ground at 0 m (see `approximations`).
+            if let Some(said) = g.failed_tiles_notice() {
+                approximations::terrain_tiles_failed(said);
+            }
         }
         None => warp.finish(pm.pixels()),
     }
@@ -17855,6 +17859,39 @@ mod tests {
         probe.0.store(0, std::sync::atomic::Ordering::Relaxed);
         let _probe = rustgis_data::progress::install(Some(probe));
         assert_eq!(render_png(&mut m, &view).err().as_deref(), Some(rustgis_data::DataError::Cancelled.to_string().as_str()));
+    }
+
+    /// A tilted view over elevation tiles says the ones it couldn't read, whose ground is drawn at
+    /// 0 m (#3282), once whatever their number; tiles that were read say nothing.
+    #[test]
+    fn a_tilted_view_says_the_elevation_tiles_it_couldnt_read() {
+        crate::tiles::tests::serve();
+        let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, -0.6)), res: 600.0, bearing: 0.0, pitch: 65.0 };
+        let view = View { width: 200.0, height: 150.0, pixels_per_point: 1.0, camera, sky: false };
+        let said = |url: &str| {
+            let mut m = Map::new("Map");
+            m.basemap = rustgis_map::Basemap::Blank;
+            m.view.terrain = Some(rustgis_map::view::Terrain {
+                source: rustgis_map::view::TerrainSource::Tiles {
+                    url: url.into(),
+                    encoding: rustgis_map::view::TerrainEncoding::Terrarium,
+                },
+                exaggeration: 1.0,
+                block: None,
+                water: None,
+            });
+            let (r, said) = shadows_said(|| render_complete(&mut m, &view));
+            assert!(r.is_some());
+            said.notices.iter().filter(|n| n.text.contains("elevation tile")).map(|n| n.text.clone()).collect::<Vec<_>>()
+        };
+        let lost = said("https://tiles.test/gone/terrain/{z}/{x}/{y}.png");
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        assert!(
+            lost[0].starts_with("3D terrain: ") && lost[0].contains("couldn't be read") && lost[0].contains("drawn at 0 m"),
+            "{lost:?}"
+        );
+        let read = said("https://tiles.test/red/terrain/{z}/{x}/{y}.png");
+        assert!(read.is_empty(), "{read:?}");
     }
 
     #[test]

@@ -452,6 +452,34 @@ impl Ground {
         Some(Block { x0, y0, x1, y1, base: lo - depth, settled, walls: b.walls, circle, outline, without_height })
     }
 
+    /// How many elevation tiles of the view's detail whose fetch failed have no coarser tile read
+    /// (or still on its way) to stand in for them, so their ground has no height and is drawn at 0
+    /// m (#3282). A tile still on its way is not one: that is the normal state while tiles load.
+    /// Counted from the tiles looked up so far, so ask after the view's heights were read; 0 over
+    /// a DEM, whose gaps are the block diagram's ([`Block::without_height`]).
+    pub fn failed_tiles(&self) -> usize {
+        let Heights::Tiles { zoom, read, waiting, .. } = &self.heights else { return 0 };
+        let read = read.borrow();
+        let waiting = waiting.borrow();
+        // A tile at the detail zoom is only ever fetched, never just looked up in the cache, so
+        // one read as nothing there is one that failed.
+        read.iter()
+            .filter(|(id, t)| id.z == *zoom && t.is_none())
+            .filter(|(id, _)| {
+                !(1..=STAND_IN_LEVELS.min(*zoom))
+                    .filter_map(|k| id.ancestor(k))
+                    .any(|a| waiting.contains(&a) || matches!(read.get(&a), Some(Some(p)) if matches!(**p, Payload::Image(_))))
+            })
+            .count()
+    }
+
+    /// What to say of the ground whose elevation tiles failed ([`Ground::failed_tiles`]); `None`
+    /// when every tile in view was read or is still on its way.
+    pub fn failed_tiles_notice(&self) -> Option<String> {
+        let n = self.failed_tiles();
+        (n > 0).then(|| crate::approximations::terrain_tiles_failed_text(n))
+    }
+
     /// Whether elevation tiles are still on their way (drawing again later shows more).
     pub fn pending(&self) -> bool {
         match &self.heights {
@@ -773,6 +801,57 @@ mod tests {
             *pending.borrow_mut() = true;
         }
         assert!(cached.settled && !cached.walls_stand(&flat));
+    }
+
+    /// Elevation tiles at zoom 2 as a frame has looked them up: `read` as given, `waiting` the
+    /// tiles on their way.
+    fn looked_up(read: &[(TileId, Option<Arc<Payload>>)], waiting: &[TileId]) -> Ground {
+        Ground {
+            heights: Heights::Tiles {
+                url: "https://example.invalid/{z}/{x}/{y}.png".into(),
+                encoding: TerrainEncoding::Terrarium,
+                zoom: 2,
+                read: RefCell::new(read.iter().cloned().collect()),
+                pending: RefCell::new(!waiting.is_empty()),
+                waiting: RefCell::new(waiting.iter().copied().collect()),
+            },
+            exaggeration: 1.0,
+            body: 1.0,
+            water: None,
+        }
+    }
+
+    #[test]
+    fn elevation_tiles_that_failed_with_nothing_to_stand_in_are_counted_and_said() {
+        // #3282: a tile whose fetch failed, and no coarser one read, leaves its ground at 0 m.
+        let tile = |z, x, y| TileId { z, x, y };
+        let image = || {
+            let mut pm = tiny_skia::Pixmap::new(1, 1).unwrap();
+            pm.fill(tiny_skia::Color::from_rgba8(128, 0, 0, 255));
+            Some(Arc::new(Payload::Image(pm)))
+        };
+        let failed = looked_up(&[(tile(2, 1, 1), None), (tile(2, 2, 1), None), (tile(2, 0, 0), image())], &[]);
+        assert_eq!(failed.failed_tiles(), 2);
+        let said = failed.failed_tiles_notice().unwrap_or_default();
+        assert!(said.starts_with("3D terrain: 2 elevation tiles in view couldn't be read") && said.ends_with("drawn at 0 m"), "{said}");
+        let one = looked_up(&[(tile(2, 1, 1), None)], &[]).failed_tiles_notice().unwrap_or_default();
+        assert!(one.starts_with("3D terrain: 1 elevation tile in view couldn't be read"), "{one}");
+        // Every tile read: nothing to say.
+        let read = looked_up(&[(tile(2, 1, 1), image()), (tile(2, 2, 1), image())], &[]);
+        assert_eq!((read.failed_tiles(), read.failed_tiles_notice()), (0, None));
+        // A tile still on its way is the normal state, not a failure.
+        let loading = looked_up(&[], &[tile(2, 1, 1)]);
+        assert_eq!((loading.failed_tiles(), loading.failed_tiles_notice()), (0, None));
+        // A failed tile whose coarser tile is read gets its heights from it; one whose coarser
+        // tile is still on its way may yet.
+        let stood_in = looked_up(&[(tile(2, 1, 1), None), (tile(1, 0, 0), image())], &[]);
+        assert_eq!((stood_in.failed_tiles(), stood_in.failed_tiles_notice()), (0, None));
+        let coming = looked_up(&[(tile(2, 1, 1), None)], &[tile(0, 0, 0)]);
+        assert_eq!(coming.failed_tiles(), 0);
+        // A coarser tile that failed too stands in for nothing.
+        assert_eq!(looked_up(&[(tile(2, 1, 1), None), (tile(1, 0, 0), None)], &[]).failed_tiles(), 1);
+        // A DEM's gaps are not tiles that failed.
+        assert_eq!(raster_ground(90.0, Crs::LonLat, Some(30.0)).failed_tiles(), 0);
     }
 
     #[test]

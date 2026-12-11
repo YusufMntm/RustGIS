@@ -116,7 +116,9 @@ no terrain is on, or `{"tiles": "https://…/{z}/{x}/{y}.png", "encoding": "terr
 (0 to 20, default 1) to stretch the heights; `{"exaggeration": 2}` alone changes only that, and
 `{"off": true}` flattens the map again. Terrain is saved with the project and shows in exported
 maps; a flat (untilted) view, the globe and other projections stay flat, extruded layers are
-not lifted onto the relief yet, and identify and selection still pick on the flat ground.
+not lifted onto the relief yet, and identify and selection still pick on the flat ground. Over elevation tiles, a
+view whose tiles could not be read (a server that fails or has none there, with no coarser tile to stand in) says
+so, and that ground is drawn at 0 m.
 
 A **block diagram** cuts the relief to a box, as geomorphology and soil science figures do:
 `map.terrain` with `"block": {}` draws only the ground inside the DEM layer's extent (for a DEM
