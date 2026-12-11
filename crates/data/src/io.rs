@@ -5366,6 +5366,7 @@ where
     // Columns of numbers written with thousands separators (by their place among the attribute columns) and what to say of them.
     let mut grouped: Vec<(usize, Grouping)> = Vec::new();
     let mut grouped_notes = Vec::new();
+    let mut grouped_kinds: [GroupedTally; GROUPED_KINDS.len()] = std::array::from_fn(|_| GroupedTally::default());
     // What the notes about grouped numbers keep, charged to the allowance like the names.
     let mut grouped_note_bytes = 0usize;
     for (k, (i, header)) in columns().enumerate() {
@@ -5375,17 +5376,31 @@ where
             None => match text_type(rows.iter().filter_map(|r| r.cell(i)).filter(|s| !Value::is_null_marker(s))) {
                 FieldType::Text => {
                     let verdict = grouped_column(rows, i);
-                    if let Some(note) = grouped_note(header.trim(), &verdict) {
-                        grouped_note_bytes = grouped_note_bytes
-                            .saturating_add(allocation_block(note.text.len()))
-                            .saturating_add(size_of::<crate::loss::Note>());
+                    if let (Some(slot), Some(note)) =
+                        (verdict.kind().and_then(|kind| grouped_kinds.get_mut(kind)), grouped_note(header.trim(), &verdict))
+                    {
+                        // One note a kind, however many columns: what each keeps is charged as it is taken.
+                        slot.columns += 1;
+                        let mut charge = 0usize;
+                        if slot.columns == 1 {
+                            charge = allocation_block(note.text.len())
+                                .saturating_add(allocation_block(GROUPED_NOTE_WORDING))
+                                .saturating_add(2 * size_of::<crate::loss::Note>());
+                            slot.first_text = note.text;
+                        }
+                        if slot.names.len() < GROUPED_NAMES_SHOWN {
+                            let name = quoted_value(header.trim());
+                            // Kept in the list, and again in the note's words.
+                            charge = charge.saturating_add(allocation_block(name.len()).saturating_mul(2));
+                            slot.names.try_reserve(1).map_err(no_memory)?;
+                            slot.names.push(name);
+                        }
+                        grouped_note_bytes = grouped_note_bytes.saturating_add(charge);
                         if let Some(budget) = &csv_budget
                             && csv_fixed.saturating_add(budget.scratch).saturating_add(grouped_note_bytes) > *budget.left
                         {
                             return Err(csv_budget_error(*budget.left));
                         }
-                        grouped_notes.try_reserve(1).map_err(no_memory)?;
-                        grouped_notes.push(note);
                     }
                     match verdict {
                         GroupedColumn::Numbers { grouping, ty, .. } => {
@@ -5400,6 +5415,12 @@ where
             },
         };
         fields.push(Field::new(copy_read_text(header.trim()).map_err(no_memory)?, ty));
+    }
+    for (what, slot) in GROUPED_KINDS.iter().zip(grouped_kinds) {
+        if let Some(note) = slot.into_note(what) {
+            grouped_notes.try_reserve(1).map_err(no_memory)?;
+            grouped_notes.push(note);
+        }
     }
     csv_fixed = csv_fixed.saturating_add(grouped_note_bytes);
     let mut report = ReadReport { skipped: malformed, ..ReadReport::default() };
@@ -5794,7 +5815,7 @@ impl GroupedShape {
     /// Only this grouping reads it: two or more separators (`1,234,567`), or a separator and a
     /// decimal part (`1,234.5`). `1,234` is 1234 or 1.234.
     fn is_unambiguous(self) -> bool {
-        self.groups >= 2 || self.groups >= 1 && self.decimal
+        self.groups >= 2 || (self.groups >= 1 && self.decimal)
     }
 }
 
@@ -5856,6 +5877,11 @@ fn quoted_value(v: &str) -> String {
 /// thousands separators. It reads them only when every value fits one grouping and one value only
 /// that grouping allows; otherwise the column stays text, and a column with grouped-looking values
 /// says why.
+///
+/// This is a second pass over every value of a Text column, in the header phase after
+/// [`text_type`]'s, with two parses a value. Like that pass it is a long step that looks at no
+/// Cancel and counts no progress, so a wide text-heavy file holds the window about twice as long as
+/// typing alone does.
 fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
     #[derive(Default)]
     struct Fit {
@@ -5866,7 +5892,7 @@ fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
     }
     let values = || rows.iter().filter_map(move |r| r.cell(i)).map(str::trim).filter(|v| !v.is_empty() && !Value::is_null_marker(v));
     let (mut comma, mut dot) = (Fit::default(), Fit::default());
-    let (mut looks_grouped, mut both, mut first_both, mut count) = (false, 0usize, None::<&str>, 0usize);
+    let (mut looks_grouped, mut both, mut first_both, mut count, mut grouped_values) = (false, 0usize, None::<&str>, 0usize, 0usize);
     for v in values() {
         count += 1;
         let (a, b) = (grouped_shape(v, COMMA_THOUSANDS), grouped_shape(v, DOT_THOUSANDS));
@@ -5886,7 +5912,9 @@ fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
         }
         // A dot alone (`1.234`) is a decimal point as often as a group: only commas, two dot groups,
         // or both marks say "grouped".
-        looks_grouped |= a.is_some_and(|s| s.groups > 0) || b.is_some_and(GroupedShape::is_unambiguous);
+        let looks = a.is_some_and(|s| s.groups > 0) || b.is_some_and(GroupedShape::is_unambiguous);
+        looks_grouped |= looks;
+        grouped_values += usize::from(looks);
         if a.is_some() && b.is_some() && v.contains([',', '.']) {
             both += 1;
             first_both = first_both.or(Some(v));
@@ -5904,6 +5932,10 @@ fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
         let (mut column, mut plain) = (TextColumn::default(), String::new());
         for v in values() {
             grouped_plain(v, grouping, &mut plain);
+            // A whole number written with a zero fraction is held only exactly, as without it.
+            if plain.split_once('.').is_some_and(|(whole, zeros)| zeros.bytes().all(|b| b == b'0') && !double_holds(whole)) {
+                return GroupedColumn::TooLong;
+            }
             column.add(&plain);
         }
         return match column.ty() {
@@ -5931,7 +5963,61 @@ fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
         };
     }
     let best = if dot.good > comma.good { dot } else { comma };
-    GroupedColumn::Mixed { numbers: best.good, others: best.bad, first: best.first_bad.unwrap_or_default() }
+    // Only the values that look grouped are numbers here: a plain `7` fits a grouping but isn't one.
+    GroupedColumn::Mixed { numbers: grouped_values, others: best.bad, first: best.first_bad.unwrap_or_default() }
+}
+
+/// The wordings of the notes about grouped numbers, one for each kind of [`GroupedColumn`] that has a note.
+const GROUPED_KINDS: [&str; 4] = [
+    "read as numbers, thousands separators taken out",
+    "kept as text, their grouped numbers could be read two ways",
+    "kept as text, some values look like grouped numbers and some don't",
+    "kept as text, their grouped numbers are too long to hold exactly",
+];
+/// How many columns' names a note about several lists.
+const GROUPED_NAMES_SHOWN: usize = 3;
+/// What the words around the names of a note about several columns come to, for the memory allowance.
+const GROUPED_NOTE_WORDING: usize = 160;
+
+/// The columns of one kind of [`GroupedColumn`], to say once.
+#[derive(Default)]
+struct GroupedTally {
+    columns: usize,
+    /// What a note about the first column says, which is the note when it is the only one.
+    first_text: String,
+    /// The first columns' names, as a note quotes them.
+    names: Vec<String>,
+}
+
+impl GroupedTally {
+    /// The note for these columns: the column's own for one, otherwise a count with the first names.
+    fn into_note(self, what: &str) -> Option<crate::loss::Note> {
+        use crate::loss::{Counted, Finder, Note, Tally};
+        match self.columns {
+            0 => None,
+            1 => Some(Note::plain(self.first_text)),
+            n => {
+                let names = self.names.iter().map(|name| format!("'{name}'")).collect::<Vec<_>>().join(", ");
+                let more = n - self.names.len();
+                let more = if more == 0 { String::new() } else { format!(" and {more} more") };
+                let line = format!("columns {names}{more} {what}");
+                Some(Note::tallied(None, Tally::new(Finder::Rustgis, Counted::Warning(line), u64::try_from(n).ok())))
+            }
+        }
+    }
+}
+
+impl GroupedColumn {
+    /// Which of [`GROUPED_KINDS`] its note is, if it has one.
+    fn kind(&self) -> Option<usize> {
+        match self {
+            Self::NotGrouped => None,
+            Self::Numbers { .. } => Some(0),
+            Self::Ambiguous { .. } => Some(1),
+            Self::Mixed { .. } => Some(2),
+            Self::TooLong => Some(3),
+        }
+    }
 }
 
 /// What a read says of a column [`grouped_column`] looked at, if anything.
@@ -12752,6 +12838,10 @@ mod tests {
         assert_eq!(grouped_notes(&report), ["'affected' kept as text: 2 values look like grouped numbers and 1 doesn't ('n/a')"]);
         let (_, report) = read_csv("id,affected\na,\"1,234,567\"\nb,n/a\n", "t").unwrap();
         assert_eq!(grouped_notes(&report), ["'affected' kept as text: 1 value looks like a grouped number and 1 doesn't ('n/a')"]);
+        // A plain number fits the grouping but isn't a grouped one, so it isn't counted as one.
+        let (ds, report) = read_csv("id,affected\na,\"1,234,567\"\nb,7\nc,n/a\n", "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Text);
+        assert_eq!(grouped_notes(&report), ["'affected' kept as text: 1 value looks like a grouped number and 1 doesn't ('n/a')"]);
         // The two groupings in one column don't agree with each other.
         let (ds, report) = read_csv("id,n\na,\"1,234,567\"\nb,\"1.234.567\"\n", "t").unwrap();
         assert_eq!(ds.fields[1].ty, FieldType::Text);
@@ -12794,7 +12884,29 @@ mod tests {
         let text = |s: &str| Value::Text(s.into());
         assert_eq!(row(0), [Value::Int(1234567), text("x"), Value::Float(2500.5), text("y"), Value::Int(3)]);
         assert_eq!(row(1), [Value::Int(8000000), text("z"), Value::Null, text("w"), Value::Int(4000000)]);
-        assert_eq!(grouped_notes(&report).len(), 3, "{:?}", report.messages);
+        // Three columns of one kind are said once, with their count and names.
+        assert_eq!(
+            grouped_notes(&report),
+            ["columns 'a', 'b', 'c' read as numbers, thousands separators taken out (3 occurrence(s))"],
+            "{:?}",
+            report.messages
+        );
+        assert_eq!(report.messages[0].tally.as_ref().and_then(|t| t.count), Some(3));
+    }
+
+    /// A grouped number written with a zero fraction is held only exactly, as one without it is.
+    #[test]
+    fn csv_keeps_inexact_grouped_whole_numbers_as_text_with_a_zero_fraction() {
+        for cell in ["12,345,678,901,234,567,000.0", "12,345,678,901,234,567,000"] {
+            let (ds, report) = read_csv(&format!("id,n\na,\"{cell}\"\nb,\"1,234,567\"\n"), "t").unwrap();
+            assert_eq!(ds.fields[1].ty, FieldType::Text, "{cell}");
+            assert_eq!(ds.value(0, 1), &Value::Text(cell.into()), "{cell}");
+            assert_eq!(grouped_notes(&report), ["'n' kept as text: its grouped numbers are too long to hold exactly"], "{cell}");
+        }
+        // A whole number a Double holds exactly is read, with or without its zeros.
+        let (ds, _) = read_csv("id,n\na,\"1,234,567.0\"\nb,\"2,000,000\"\n", "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Double);
+        assert_eq!(ds.value(0, 1), &Value::Float(1234567.0));
     }
 
     /// The notes about grouped numbers keep each column's name, so they count against the memory allowance like the names do.
@@ -12816,7 +12928,12 @@ mod tests {
         let ambiguous = text("\"1,234\"");
         let (ds, report) = reads(&ambiguous, high + 4 * width * 400).unwrap();
         assert_eq!(ds.fields.len(), width);
-        assert_eq!(grouped_notes(&report).len(), width);
+        // One note for all the columns, naming the first few.
+        let notes = grouped_notes(&report);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let name = format!("'{}…'", "h".repeat(20));
+        assert!(notes[0].starts_with(&format!("columns {name}, {name}, {name} and 61 more kept as text")), "{notes:?}");
+        assert!(notes[0].ends_with("(64 occurrence(s))"), "{notes:?}");
         assert!(matches!(reads(&ambiguous, high), Err(DataError::Format(e)) if e.contains("memory budget")));
         let (_, clean) = reads(&plain, high).unwrap();
         assert!(clean.messages.is_empty());
