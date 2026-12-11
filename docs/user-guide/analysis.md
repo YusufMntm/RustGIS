@@ -2806,8 +2806,8 @@ vertex.
 - `outputType` is `Lines` (default) or `Polygons`. Lines are one feature per line, with the level in
   `ELEV` (a Double); a closed line ends where it starts. Polygons are one multipolygon per band, with
   `ELEV_MIN` and `ELEV_MAX` (Doubles, the names GDAL uses): a band holds what is at or above
-  `ELEV_MIN` and below `ELEV_MAX`. The first band starts at the lowest value, and the last ends at
-  the highest, which it holds. Bands with no area are not written; the bands that are written add up
+  `ELEV_MIN` and below `ELEV_MAX`, except the last band, which also holds its `ELEV_MAX`, the
+  highest value. The first band starts at the lowest value, and the last ends at the highest. Bands with no area are not written; the bands that are written add up
   to the whole area covered, with no gap or overlap, and have holes where a higher band lies inside
   and where cells have no value.
 - A cell exactly at a level is above it, so on a model of whole metres a level at a whole number runs

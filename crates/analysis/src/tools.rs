@@ -1265,7 +1265,7 @@ pub static TOOLS: &[ToolSpec] = &[
                 kind: K::Choice(&["Lines", "Polygons"]),
                 required: false,
                 default: "\"Lines\"",
-                help: "Lines: one line per contour, with its level in ELEV. Polygons: one multipolygon per band between two levels, with the lower value in ELEV_MIN and the upper (not part of the band) in ELEV_MAX; the first band starts at the lowest value and the last ends at the highest.",
+                help: "Lines: one line per contour, with its level in ELEV. Polygons: one multipolygon per band between two levels, with the lower value in ELEV_MIN and the upper in ELEV_MAX (not part of the band, except the last band, which includes the highest value); the first band starts at the lowest value and the last ends at the highest.",
             },
             P {
                 name: "zFactor",
