@@ -447,7 +447,9 @@ fn export_band(p: &Value, r: &Raster, cog: bool) -> Result<(usize, bool), String
     match p.get("band") {
         None | Some(Value::Null) => Ok((0, false)),
         Some(Value::String(t)) if t.trim().eq_ignore_ascii_case("all") => {
-            let every = raster::geotiff::written_bands(r, 0).len() < r.bands.len();
+            // A colour raster (three bands or more) keeps writing its colour bands, whatever it holds beyond them.
+            let colour = matches!(r.color, raster::ColorHint::Rgb { .. }) && r.bands.len() >= 3;
+            let every = !colour && r.bands.len() > 1;
             if every && cog {
                 return Err(
                     "band \"all\": a cloud-optimised GeoTIFF holds one band (or a colour raster's); leave out cog to write every band"
@@ -3145,6 +3147,9 @@ pub(super) const RESULT_BAND: &str = "export the resulting layer with share.expo
 /// What a note says to give for the bands a file leaves out.
 const BAND_HINT: &str = "give \"band\" for another, or \"all\"";
 
+/// [`BAND_HINT`] for a cloud-optimised file, which holds one band, so "all" is refused with `cog`.
+const BAND_HINT_COG: &str = "give \"band\" for another";
+
 /// [`write_geotiff_with_guidance`]'s Cloud Optimized GeoTIFF, written beside `path` and put in
 /// its place when the returned file is committed (as a background run's raster is added).
 pub(super) fn write_cog_staged(
@@ -3260,7 +3265,14 @@ fn geotiff_note(r: &Raster, bi: usize, every: bool, cog: bool, band_hint: &str) 
     if every {
         note.push_str(&format!("; all {} bands written", r.bands.len()));
     } else if bands.len() < r.bands.len() {
-        let which = if bands == [bi] { band_hint } else { "its colour bands" };
+        // A cloud-optimised file refuses "all", so it is not offered there.
+        let which = if bands != [bi] {
+            "its colour bands"
+        } else if cog && band_hint == BAND_HINT {
+            BAND_HINT_COG
+        } else {
+            band_hint
+        };
         note.push_str(&format!("; {} of its {} bands written ({which})", bands.len(), r.bands.len()));
     }
     // The file keeps the first written band's class names only (as dataset `CLASS_` items).

@@ -59662,6 +59662,7 @@ fn a_cog_window_comes_in_as_a_raster() {
 fn export_raster_band_all_writes_every_band() {
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff, read_path};
     let dir = std::env::temp_dir().join(format!("rustgis-export-band-all-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
     let at = |name: &str| dir.join(name).display().to_string();
     let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.25 };
@@ -59720,6 +59721,24 @@ fn export_raster_band_all_writes_every_band() {
     assert!(notes(&s, mark).iter().all(|n| !n.contains("bands written")), "{:?}", notes(&s, mark));
     let colour = read_path(&dir.join("colour.tif")).unwrap();
     assert_eq!((colour.band_count(), &colour.color), (3, &ColorHint::Rgb { alpha: false }));
+    // So does one with five bands: "all" is not read as every band, and with "cog" it is accepted.
+    let five_bands: Vec<Vec<f32>> = (0..5).map(|b| (0..16).map(|i| (i + b) as f32).collect()).collect();
+    let five = Raster::new("Five", 4, 4, five_bands, gt, Crs::LonLat, None, ColorHint::Rgb { alpha: false }, "Byte").unwrap();
+    add(&mut s, five);
+    for (name, cog) in [("five.tif", false), ("five-cog.tif", true)] {
+        let mark = s.notice_mark();
+        s.run("share.exportRaster", &json!({"layer": "Five", "path": at(name), "band": "all", "cog": cog})).unwrap();
+        assert!(notes(&s, mark).iter().any(|n| n.contains("; 3 of its 5 bands written (its colour bands)")), "{:?}", notes(&s, mark));
+        assert!(notes(&s, mark).iter().all(|n| !n.contains("bands written") || !n.contains("all 5")), "{:?}", notes(&s, mark));
+        assert_eq!(read_path(&dir.join(name)).unwrap().band_count(), 3, "{name}");
+    }
+    // A cloud-optimised file of a multiband raster writes one band and does not offer "all", which
+    // it would refuse.
+    let mark = s.notice_mark();
+    s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("cog.tif"), "cog": true})).unwrap();
+    let said = notes(&s, mark);
+    assert!(said.iter().any(|n| n.contains("; 1 of its 3 bands written (give \"band\" for another)")), "{said:?}");
+    assert!(said.iter().all(|n| !n.contains("or \"all\"")), "{said:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
