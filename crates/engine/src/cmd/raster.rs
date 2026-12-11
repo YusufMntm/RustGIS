@@ -458,7 +458,10 @@ fn export_band(p: &Value, r: &Raster, cog: bool) -> Result<(usize, bool), String
             }
             Ok((0, every))
         }
-        Some(_) if f(p, "band").is_none() => Err(format!("band must be a number from 1 to {} or \"all\"", r.band_count())),
+        // A fractional number would be cut to the whole one below it, a band nobody asked for.
+        Some(_) if f(p, "band").filter(|v| v.fract() == 0.0).is_none() => {
+            Err(format!("band must be a whole number from 1 to {} or \"all\"", r.band_count()))
+        }
         Some(_) => Ok((band(p, "band", r)?.unwrap_or(0), false)),
     }
 }
@@ -3013,10 +3016,16 @@ pub fn geotiff_bytes(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>), St
     let (bi, every) = export_band(p, &r, cog)?;
     let bytes = match written_export(s, id, &r, bi, cog).filter(|_| !every) {
         Some(bytes) => bytes.to_vec(),
-        None if every => raster::geotiff::write_all(&r).map_err(|e| e.to_string())?,
+        // Every band is held to the room a download has, as `export_pixels`' is (no limit where files are written).
+        None if every => {
+            let name = format!("{}.tif", r.name);
+            super::exports::held_to(s.download_room()?.map(|room| (room, name.as_str())), |limit| {
+                raster::geotiff::write_all_within(&r, limit)
+            })?
+        }
         None => if cog { raster::cogwrite::write(&r, bi) } else { raster::geotiff::write(&r, bi) }.map_err(|e| e.to_string())?,
     };
-    let note = geotiff_note(&r, bi, every, cog, BAND_HINT)?;
+    let note = geotiff_note(&r, bi, every, cog, hint_for(cog))?;
     if !note.is_empty() {
         s.notify(format!("Exported {}.tif{note}", r.name), false);
     }
@@ -3072,7 +3081,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
             // One write of bytes the layer holds, with no look at Cancel inside it: looked at before.
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let held = super::exports::place(download.is_some(), &path, bytes)?;
-            let wrote = wrote_geotiff(&r, bi, false, &path, None, BAND_HINT)?;
+            let wrote = wrote_geotiff(&r, bi, false, &path, None, hint_for(false))?;
             Ok(super::exports::Wrote { download: held, ..wrote })
         }));
     }
@@ -3087,6 +3096,7 @@ fn export_pixels(
     path: &str,
     room: Option<super::exports::Room>,
 ) -> Result<super::exports::Wrote, String> {
+    let hint = hint_for(cog);
     if let Some(room) = room {
         let (bytes, cog) = if every {
             (room.encode(path, |limit| raster::geotiff::write_all_within(r, limit))?, None)
@@ -3096,12 +3106,12 @@ fn export_pixels(
         } else {
             (room.encode(path, |limit| raster::geotiff::write_within(r, bi, limit))?, None)
         };
-        let wrote = wrote_geotiff(r, bi, every, path, cog, BAND_HINT)?;
+        let wrote = wrote_geotiff(r, bi, every, path, cog, hint)?;
         Ok(super::exports::Wrote { download: Some(Arc::new(bytes)), ..wrote })
     } else if every {
         let bytes = raster::geotiff::write_all(r).map_err(|e| e.to_string())?;
         rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| format!("{path}: {e}"))?;
-        wrote_geotiff(r, bi, true, path, None, BAND_HINT)
+        wrote_geotiff(r, bi, true, path, None, hint)
     } else {
         write_geotiff(r, bi, cog, path)
     }
@@ -3119,7 +3129,7 @@ fn written_export(s: &Session, id: u32, r: &Raster, bi: usize, cog: bool) -> Opt
 
 /// Writes raster `r` (band `bi`, or its colour bands) to `path`, and says what the file holds.
 pub(super) fn write_geotiff(r: &Raster, bi: usize, cog: bool, path: &str) -> Result<super::exports::Wrote, String> {
-    write_geotiff_with_guidance(r, bi, cog, path, BAND_HINT)
+    write_geotiff_with_guidance(r, bi, cog, path, hint_for(cog))
 }
 
 /// Builds the band instruction before combining the note with any caller-supplied path or name.
@@ -3149,6 +3159,12 @@ const BAND_HINT: &str = "give \"band\" for another, or \"all\"";
 
 /// [`BAND_HINT`] for a cloud-optimised file, which holds one band, so "all" is refused with `cog`.
 const BAND_HINT_COG: &str = "give \"band\" for another";
+
+/// What a plain export's note says to give for the bands it leaves out: [`BAND_HINT_COG`] when the
+/// file is a cloud-optimised one (`cog`), [`BAND_HINT`] otherwise.
+fn hint_for(cog: bool) -> &'static str {
+    if cog { BAND_HINT_COG } else { BAND_HINT }
+}
 
 /// [`write_geotiff_with_guidance`]'s Cloud Optimized GeoTIFF, written beside `path` and put in
 /// its place when the returned file is committed (as a background run's raster is added).
@@ -3265,14 +3281,7 @@ fn geotiff_note(r: &Raster, bi: usize, every: bool, cog: bool, band_hint: &str) 
     if every {
         note.push_str(&format!("; all {} bands written", r.bands.len()));
     } else if bands.len() < r.bands.len() {
-        // A cloud-optimised file refuses "all", so it is not offered there.
-        let which = if bands != [bi] {
-            "its colour bands"
-        } else if cog && band_hint == BAND_HINT {
-            BAND_HINT_COG
-        } else {
-            band_hint
-        };
+        let which = if bands != [bi] { "its colour bands" } else { band_hint };
         note.push_str(&format!("; {} of its {} bands written ({which})", bands.len(), r.bands.len()));
     }
     // The file keeps the first written band's class names only (as dataset `CLASS_` items).

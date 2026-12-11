@@ -59707,9 +59707,18 @@ fn export_raster_band_all_writes_every_band() {
     let two = read_path(&dir.join("two.tif")).unwrap();
     assert_eq!((two.band_count(), two.bands[0].data == want.bands[1].data), (1, true));
     // Anything else is refused, with no file written; so is "all" with a cloud-optimised file.
-    for bad in [json!("blue"), json!(true), json!([1, 2]), json!(0), json!(4)] {
+    let whole = "band must be a whole number from 1 to 3 or \"all\"";
+    for (bad, want) in [
+        (json!("blue"), whole),
+        (json!(true), whole),
+        (json!([1, 2]), whole),
+        (json!(1.5), whole),
+        (json!(2.9), whole),
+        (json!(0), "band 0: the raster has bands 1–3"),
+        (json!(4), "band 4: the raster has bands 1–3"),
+    ] {
         let e = s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("bad.tif"), "band": bad})).unwrap_err();
-        assert!(e.contains("band"), "{bad}: {e}");
+        assert_eq!(e, want, "{bad}");
     }
     assert!(!dir.join("bad.tif").exists());
     let e = s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("bad.tif"), "band": "all", "cog": true})).unwrap_err();
@@ -59740,6 +59749,54 @@ fn export_raster_band_all_writes_every_band() {
     assert!(said.iter().any(|n| n.contains("; 1 of its 3 bands written (give \"band\" for another)")), "{said:?}");
     assert!(said.iter().all(|n| !n.contains("or \"all\"")), "{said:?}");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `"band": "all"` where files are downloaded (the browser): `share.exportRaster` and
+/// `geotiff_bytes` both write every band within the room a download has (#4064), and the note says
+/// so; with too little room both are refused as such, lossy or clean.
+#[test]
+fn export_raster_band_all_downloads_every_band_within_the_room() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.25 };
+    let bands: Vec<Vec<f32>> = (0..3).map(|b| (0..16).map(|i| i as f32 * 1.5 + b as f32 * 100.25).collect()).collect();
+    let want = Raster::new("Reflectance", 4, 4, bands, gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let expected = geotiff::write_all(&want).unwrap();
+    let session = || {
+        let mut s = Session::new(Project::default());
+        s.queue_gp_files = true;
+        let bytes = geotiff::write_all(&want).unwrap();
+        crate::cmd::raster::add_raster(&mut s, "Reflectance", rustgis_map::RasterLayer::from_bytes(want.clone(), "Reflectance.tif", bytes))
+            .unwrap();
+        s
+    };
+    // Room enough: the browser download holds every band, and says so.
+    let mut s = session();
+    // The note is in the pending answer's messages, and said again once the download is taken.
+    let answer = s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": "all.tif", "band": "all"})).unwrap();
+    let said: Vec<&str> = answer["messages"].as_array().unwrap().iter().filter_map(|m| m.as_str()).collect();
+    assert!(said.iter().any(|n| n.ends_with("; all 3 bands written")), "{answer}");
+    let files = s.take_gp_files();
+    assert_eq!(files.len(), 1, "{:?}", files.iter().map(|f| &f.1).collect::<Vec<_>>());
+    assert_eq!(files[0].2.as_slice(), expected.as_slice());
+    // Without `band`: band 1 only, as the file path does.
+    let answer = s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": "one.tif"})).unwrap();
+    let said: Vec<&str> = answer["messages"].as_array().unwrap().iter().filter_map(|m| m.as_str()).collect();
+    assert!(said.iter().any(|n| n.contains("; 1 of its 3 bands written (give \"band\" for another, or \"all\")")), "{answer}");
+    // `geotiff_bytes` writes the same bytes, with the same note.
+    let mut s = session();
+    let mark = s.notice_mark();
+    let (name, bytes) = crate::cmd::raster::geotiff_bytes(&mut s, &json!({"layer": "Reflectance", "band": "all"})).unwrap();
+    assert_eq!((name.as_str(), bytes.as_slice()), ("Reflectance", expected.as_slice()));
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|n| n.ends_with("; all 3 bands written")), "{said:?}");
+    // Too little room: stopped as the file passes it, by both.
+    let mut small = session();
+    small.download_cap = Some(10);
+    let e = small.run("share.exportRaster", &json!({"layer": "Reflectance", "path": "all.tif", "band": "all"})).unwrap_err();
+    assert!(e.contains("all.tif: stopped once the file passed the"), "{e}");
+    assert!(small.take_gp_files().is_empty());
+    let e = crate::cmd::raster::geotiff_bytes(&mut small, &json!({"layer": "Reflectance", "band": "all"})).unwrap_err();
+    assert!(e.contains("Reflectance.tif: stopped once the file passed the"), "{e}");
 }
 
 /// Text and numeric dBase losses are counted only in rows the exported file holds.
