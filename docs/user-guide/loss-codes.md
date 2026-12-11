@@ -443,11 +443,11 @@ A map frame's graticule was drawn at a wider step than asked, because its step w
 
 ### `changed.overlay-grid` { #changed.overlay-grid }
 
-Polygons were written as the boolean overlay gave them: coordinates rounded to its fine grid and vertices in the middle of straight edges left out, so a border shared with a feature the tool left whole may no longer match.
+Polygons or lines were written as the boolean overlay gave them: coordinates rounded to its fine grid and vertices in the middle of straight edges left out, so a border or an end shared with a feature the tool left whole may no longer match.
 
-**Where you see it:** Clip, Erase, Intersect, Identity, Union, Symmetrical Difference, Update and Split, for an output polygon feature (the part of one the tool cut, or the union of one of several polygons) whose own vertices it could not put back: doing so would have left it invalid, or the feature's coordinates could not be indexed.
+**Where you see it:** Clip, Erase, Intersect, Identity, Union, Symmetrical Difference, Update and Split, for an output polygon or line feature (the part of one the tool cut, or the union of one of several polygons) whose own vertices it could not put back: doing so would have left a polygon invalid or a stretch of line with one vertex, or the feature's coordinates could not be indexed.
 
-**What to do:** Where shared borders must match, snap the output to the input layer's vertices, or check its borders with a topology tool.
+**What to do:** Where shared borders or ends must match, snap the output to the input layer's vertices, or check it with a topology tool.
 
 ### `changed.position` { #changed.position }
 
@@ -526,6 +526,14 @@ Symbol levels were drawn less strictly than set: part of a layer was drawn a fea
 **Where you see it:** drawing a map or exporting it with **Draw strokes in levels** or **Draw marks in levels** on (`layer.strokeLevels`), for a layer read in place from its file, displaced points with marks, or more features than memory lets wait; and importing a QGIS project or style with symbol levels (`.qgs`, `.qgz`, `.qml`).
 
 **What to do:** Where the overlap matters, filter or clip the layer to fewer features, or draw those features without displacement, or as a layer of their own above the rest.
+
+### `approximated.nodata-gap` { #approximated.nodata-gap }
+
+A height or other value was interpolated across cells with no value: a place on a line whose cell is no-data, or that lies between vertices with no-data between them, got a value from the nearest vertices with one on either side.
+
+**Where you see it:** Flowpath Characteristics (`flowpathCharacteristics`), when an end of a longest, 10-85 or centroidal row falls in or across no-data cells of the elevation model.
+
+**What to do:** Fill the no-data cells of the elevation model (Fill Depressions, or Fill No Data) before measuring, or check the rows the notice counts.
 
 ### `approximated.resolution` { #approximated.resolution }
 

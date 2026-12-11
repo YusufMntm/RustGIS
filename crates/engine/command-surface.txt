@@ -153,7 +153,7 @@ gp.package path
 gp.readBudget mib?
 gp.run tool params
 gp.setGeolibre path?
-gp.spatialJoin target join match? distance? units? distanceField? operation? keepAll? merge? prefix? output?
+gp.spatialJoin target join match? distance? units? distanceField? operation? keepAll? fields? merge? prefix? output?
 gp.threads threads?
 gp.tools
 gp.uninstallGeolibre
@@ -581,7 +581,7 @@ stac.addAsset item url asset? name? connection? anonymous?
 stac.addBands item combination? red? green? blue? bbox? cellSize? name? ran?
 stac.addCube url? collection asset bbox? start end maxCloud? range? name? attribution? connection? anonymous?
 stac.addFootprints footprints name?
-stac.addIndex item index bbox? cellSize? name? ran?
+stac.addIndex item index? formula? bbox? cellSize? name? ran?
 stac.area path? layer? buffer? unit?
 stac.collections url? connection? anonymous?
 stac.search url? collections? bbox? intersects? layer? buffer? unit? datetime? limit? maxCloud? sortby? phase? properties? footprints? connection? anonymous?

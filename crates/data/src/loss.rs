@@ -344,8 +344,8 @@ loss_codes! {
     ChangedOverlayGrid => (
         "changed.overlay-grid",
         Changed,
-        "Polygons were written as the boolean overlay gave them: coordinates rounded to its fine grid and vertices in the middle of straight edges left out, so a border shared with a feature the tool left whole may no longer match.",
-        "Where shared borders must match, snap the output to the input layer's vertices, or check its borders with a topology tool."
+        "Polygons or lines were written as the boolean overlay gave them: coordinates rounded to its fine grid and vertices in the middle of straight edges left out, so a border or an end shared with a feature the tool left whole may no longer match.",
+        "Where shared borders or ends must match, snap the output to the input layer's vertices, or check it with a topology tool."
     ),
     ChangedPosition => (
         "changed.position",
@@ -406,6 +406,12 @@ loss_codes! {
         Approximated,
         "A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).",
         "Export a smaller page to keep the resolution asked. When the notice gives 36 dpi or more, you can also ask for that dpi; a lower request is raised to 36 dpi, so the notice comes back."
+    ),
+    ApproximatedNoDataGap => (
+        "approximated.nodata-gap",
+        Approximated,
+        "A height or other value was interpolated across cells with no value: a place on a line whose cell is no-data, or that lies between vertices with no-data between them, got a value from the nearest vertices with one on either side.",
+        "Fill the no-data cells of the elevation model (Fill Depressions, or Fill No Data) before measuring, or check the rows the notice counts."
     ),
     DroppedPdfAppearance => (
         "dropped.pdf-appearance",
