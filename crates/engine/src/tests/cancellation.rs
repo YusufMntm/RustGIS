@@ -528,6 +528,8 @@ pub(super) fn long_commands(boundaries: bool) {
         ("tabulateArea", json!({"raster": dem, "zones": "Countries"})),
         ("checkDem", json!({"input": dem})),
         ("textureShading", json!({"input": dem})),
+        ("contour", json!({"input": dem, "interval": 20})),
+        ("contour", json!({"input": dem, "interval": 20, "outputType": "Polygons"})),
         ("tabulateIntersection", json!({"zones": "Countries", "classes": "Squares", "includeEmptyZones": true})),
         ("serviceArea", json!({"network": "Rivers", "facilities": "Cities", "breaks": "50", "snapDistance": 100000})),
         ("odCostMatrix", json!({"network": "Rivers", "origins": "Cities", "destinations": "Cities", "count": 1, "snapDistance": 100000})),
