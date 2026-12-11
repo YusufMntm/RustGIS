@@ -227,7 +227,8 @@ fn table_by_attributes(s: &mut Session, i: usize, p: &Value) -> CmdResult {
     table.selection.dedup();
     let selected = table.selection.len();
     let name = table.dataset.name.clone();
-    s.notify(format!("{selected} rows selected in {name}"), false);
+    // A template, so a translated interface says it in its language; the table's name stays literal.
+    s.notify_text(NoticeText::format("{n} rows selected in {name}", [("n", selected.to_string().into()), ("name", name.into())]), false);
     Ok(json!({"selected": selected, "matched": applied}))
 }
 

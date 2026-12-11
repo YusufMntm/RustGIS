@@ -1177,7 +1177,11 @@ fn same_read(was: &Snapshot, now: &Snapshot) -> bool {
         && m.layers.iter().zip(&n.layers).all(|(a, b)| layer(a, b))
         && m.projection == n.projection
         && was.tables.len() == now.tables.len()
-        && was.tables.iter().zip(now.tables.iter()).all(|(a, b)| a.id == b.id && Read::unchanged(&a.dataset, &b.dataset))
+        && was
+            .tables
+            .iter()
+            .zip(now.tables.iter())
+            .all(|(a, b)| a.id == b.id && a.selection == b.selection && Read::unchanged(&a.dataset, &b.dataset))
         && was.env == now.env
 }
 
@@ -2963,6 +2967,9 @@ impl Inputs for MapInputs<'_> {
     }
     fn project_crs(&self) -> Option<Crs> {
         self.snap.project
+    }
+    fn table_selection(&self, id: u32) -> &[usize] {
+        self.snap.tables.iter().find(|t| t.id == id).map_or(&[], |t| t.selection.as_slice())
     }
     fn selection(&self, layer: &str) -> &[usize] {
         let Some(l) = self.snap.map.layer_by_name(layer) else {

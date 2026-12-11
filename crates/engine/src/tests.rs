@@ -73593,3 +73593,68 @@ fn stroke_levels_reach_point_layers() {
     assert!(err.to_string().contains("line and point layers"), "{err}");
     assert!(!s.map().layer_by_name("Countries").unwrap().stroke_levels);
 }
+
+/// Deleting rows of a standalone table moves its selection with the rows that stay, and drops a
+/// selected row that went, whether the call runs here or lands from the table worker.
+#[test]
+fn deleting_table_rows_moves_the_selection_with_the_rows_that_stay() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    for ahead in [false, true] {
+        let mut s = world();
+        s.run("layer.addDataText", &json!({"fileName": "sites.csv", "text": "id,street\n1,a\n2,b\n3,c\n4,d\n5,e\n"})).unwrap();
+        s.run("edit.enable", &json!({"on": true})).unwrap();
+        s.active_layer = None;
+        // Rows 2, 3 and 4 (ids 3, 4 and 5).
+        s.run("select.byAttributes", &json!({"table": "sites", "where": "id > 2"})).unwrap();
+        assert_eq!(s.project.tables[0].selection, [2, 3, 4]);
+        // Row 0 (before the selection) and row 3 (selected) go.
+        let delete = json!({"table": "sites", "rows": [0, [3, 3]]});
+        if ahead {
+            let read = read_ahead(&mut s, "edit.delete", &delete).unwrap().run(&Control::new()).unwrap();
+            read_land(&mut s, read).unwrap();
+        } else {
+            s.run("edit.delete", &delete).unwrap();
+        }
+        let ids: Vec<String> = (0..s.project.tables[0].features.len()).map(|r| s.project.tables[0].value(r, 0).to_string()).collect();
+        assert_eq!(ids, ["2", "3", "5"], "ahead: {ahead}");
+        // Ids 3 and 5 are still the selected ones, at their new places.
+        assert_eq!(s.project.tables[0].selection, [1, 2], "ahead: {ahead}");
+        s.run("edit.undo", &Value::Null).unwrap();
+        assert_eq!(s.project.tables[0].selection, [2, 3, 4], "ahead: {ahead}: undone");
+    }
+}
+
+/// A script's table tool recorded on a worker is not taken when the table's selected rows changed
+/// since: it would install the sum of the rows that were selected then.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_tool_run_ahead_on_a_table_is_not_taken_after_its_selection_changed() {
+    if isolate_process_test("tests::a_tool_run_ahead_on_a_table_is_not_taken_after_its_selection_changed") {
+        return;
+    }
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    let p = json!({"name": "Total"});
+    for changed in [false, true] {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addDataText", &json!({"fileName": "vals.csv", "text": "v\n1\n10\n"})).unwrap();
+        s.run(
+            "model.new",
+            &json!({"name": "Total", "steps": [
+                {"tool": "summaryStatistics", "params": {"input": "vals", "statistics": [{"field": "v", "statistic": "SUM"}]}}
+            ]}),
+        )
+        .unwrap();
+        s.run("select.byAttributes", &json!({"table": "vals", "where": "v < 5"})).unwrap();
+        let read = read_ahead(&mut s, "model.run", &p).unwrap().run(&Control::new()).unwrap();
+        if changed {
+            s.run("select.byAttributes", &json!({"table": "vals", "where": "v > 5"})).unwrap();
+        }
+        read_land(&mut s, read).unwrap_or_else(|e| panic!("changed: {changed}: {e}"));
+        assert_eq!(s.tools_taken, usize::from(!changed), "changed: {changed}");
+        let t = s.project.tables.last().unwrap();
+        let want = rustgis_data::Value::Float(if changed { 10.0 } else { 1.0 });
+        assert_eq!(t.value(0, t.field_index("SUM_v").unwrap()), &want, "changed: {changed}");
+    }
+}

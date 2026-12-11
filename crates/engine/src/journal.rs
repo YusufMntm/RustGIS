@@ -121,6 +121,11 @@ impl Context {
         {
             return None;
         }
+        // The rows selected in a standalone table are in memory only, and no context records them: a
+        // replayed run could read every row of the table. Such a run is not recoverable.
+        if s.project.tables.iter().any(|table| !table.selection.is_empty()) {
+            return None;
+        }
         let mut remaining = ENTRY_BYTES / 8;
         let mut selected = Vec::new();
         for layer in &s.map().layers {
@@ -726,6 +731,32 @@ mod tests {
         replay.step(&mut restored, &bytes).unwrap_or_else(|e| panic!("{}", e.reason));
         assert!(restored.map().layer_by_name("Sites").is_some());
     }
+    #[test]
+    fn a_run_while_a_table_has_selected_rows_is_not_recorded_for_replay() {
+        let mut s = Session::new(Project::default());
+        let text = "name,v\nA,2\nB,8\n";
+        s.run("layer.addDataText", &json!({"fileName": "pts.csv", "text": text})).unwrap();
+        s.run(
+            "gp.run",
+            &json!({"tool": "summaryStatistics", "params": {"input": "pts", "statistics": [{"field": "v", "statistic": "MEAN"}], "case": ["name"]}}),
+        )
+        .unwrap();
+        let captured = Arc::new(Mutex::new(None));
+        let out = captured.clone();
+        s.on_journal = Some(Box::new(move |_, event| *out.lock().unwrap() = Some(event)));
+        let stop = |s: &mut Session| {
+            s.run("layer.template", &json!({"template":"points","name":"Sites"})).unwrap();
+            let Recorded::Entry { bytes, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
+            let record: Value = serde_json::from_slice(&bytes).unwrap();
+            record["stop"].clone()
+        };
+        assert_eq!(stop(&mut s), Value::Null, "nothing selected: recorded in full");
+        s.run("select.byAttributes", &json!({"table": "pts_Statistics", "where": "MEAN_v > 5"})).unwrap();
+        assert_eq!(stop(&mut s), json!("Context"), "a table's selection is not in the context");
+        s.run("select.clear", &Value::Null).unwrap();
+        assert_eq!(stop(&mut s), Value::Null, "cleared: recorded in full again");
+    }
+
     #[test]
     fn map_new_reuses_its_theme_and_transient_edits_require_a_copy() {
         use rustgis_map::Basemap;

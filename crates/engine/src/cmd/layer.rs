@@ -11,7 +11,7 @@ use rustgis_map::{
 };
 use serde_json::{Value, json};
 
-use super::{b, f, need_feature_layer, need_layer, ps, uint};
+use super::{b, f, need_feature_layer, need_feature_layer_or_table, need_layer, ps, uint};
 use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 
 /// The most characters a layer's name has (`layer.rename`, once trimmed): a longer one is refused,
@@ -707,15 +707,7 @@ pub fn commands() -> Vec<C> {
         C::new("layer.definitionQuery", "Definition Query", "Data › Definition Query", |s, p| {
             // A standalone table has nowhere in the project file to keep a query yet: said
             // instead of "no such layer", with what does the same for its rows.
-            let names_table = match p.get("layer") {
-                Some(Value::String(name)) => {
-                    s.map().layer_by_name(name).is_none()
-                        && name.parse::<u32>().ok().is_none_or(|id| s.map().layer(id).is_none())
-                        && crate::project::find_table(&s.project.tables, name).is_some()
-                }
-                _ => false,
-            };
-            if names_table {
+            if super::table_given_as_layer(s, p).is_some() {
                 return Err("a standalone table can't take a definition query: the project file has nowhere to keep one for it. Select its rows with select.byAttributes (\"table\": name or id) instead: Summary Statistics, XY Table To Point and the other tools that take the table read only the selected rows".into());
             }
             let q = ps(p, "where").map(str::trim).unwrap_or("").to_string();
@@ -747,7 +739,7 @@ pub fn commands() -> Vec<C> {
             with(s, p, |l| l.definition_query = if q.is_empty() { None } else { Some(q.clone()) })
         }).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
-        .when(need_feature_layer)
+        .when(need_feature_layer_or_table)
         .params(r#"{"layer"?, "where": sql (empty to clear)}"#),
         C::new("table.open", "Attribute Table", "Data › Table", |s, p| {
             s.table_layer = Some(s.layer_id(p)?);

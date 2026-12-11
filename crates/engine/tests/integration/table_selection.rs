@@ -134,3 +134,31 @@ fn a_table_selection_is_not_saved_with_the_project() -> Result<(), String> {
     assert!(back.tables.iter().all(|t| t.selection.is_empty()));
     Ok(())
 }
+
+#[test]
+fn a_tool_given_a_table_by_id_reads_its_selected_rows() -> Result<(), String> {
+    let mut s = stations()?;
+    let id = s.project.tables.iter().find(|t| t.name == "pts_Statistics").map(|t| t.id).ok_or("no table")?;
+    s.run("select.byAttributes", &json!({"table": id, "where": "MEAN_v > 5"}))?;
+    // A number is the table's id: its selection applies as it does for the name.
+    s.run(
+        "gp.run",
+        &json!({"tool": "summaryStatistics", "params": {"input": id, "statistics": [{"field": "MEAN_v", "statistic": "SUM"}]}}),
+    )?;
+    assert_eq!(latest_sum(&s)?, V::Float(28.0));
+    Ok(())
+}
+
+#[test]
+fn a_projects_only_table_refuses_a_definition_query_in_its_own_words() -> Result<(), String> {
+    let mut s = Session::new(Project::default());
+    s.run("layer.addDataText", &json!({"fileName": "vals.csv", "text": "v\n1\n10\n"}))?;
+    assert!(s.map().layers.is_empty());
+    // No layer to be active: still the table's refusal, not "select a layer first".
+    let e = s.run("layer.definitionQuery", &json!({"layer": "vals", "where": "v > 1"})).err().ok_or("accepted")?;
+    assert!(e.contains("standalone table can't take a definition query") && e.contains("select.byAttributes"), "{e}");
+    // A name that is no table keeps the old answer.
+    let e = s.run("layer.definitionQuery", &json!({"layer": "nope", "where": "v > 1"})).err().ok_or("accepted")?;
+    assert!(e.contains("select a layer"), "{e}");
+    Ok(())
+}
