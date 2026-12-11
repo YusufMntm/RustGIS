@@ -177,10 +177,17 @@ pub struct JoinFieldReport {
     pub near_misses: usize,
     /// The first [`KEY_LIST_CAP`] of them.
     pub near_miss_pairs: Vec<NearMiss>,
+    /// Unmatched target text keys not compared for near misses, because more than
+    /// [`LOOSE_KEYS_CAP`] distinct ones were unmatched.
+    pub near_miss_unexamined: usize,
 }
 
 /// How many keys (or pairs) a note names before it says how many more there are.
 pub const KEY_LIST_CAP: usize = 10;
+
+/// How many distinct unmatched target keys are held, in loose form, to look for near misses. This
+/// bounds the memory of that lookup whatever the size of the target.
+pub const LOOSE_KEYS_CAP: usize = 10_000;
 
 /// A join-table key and a target key that differ only in edge spaces, case or Unicode composition.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -191,9 +198,24 @@ pub struct NearMiss {
     pub reason: String,
 }
 
-/// A key as a note shows it: quoted, or `(empty)` for a null or empty key.
+/// A key as a note shows it: quoted, or `(empty)` for a null or empty key. Quotes, backslashes and
+/// control characters are escaped, so a note stays one line and the closing quote is unambiguous.
 fn quoted(key: &str) -> String {
-    if key.is_empty() { "(empty)".to_string() } else { format!("'{key}'") }
+    if key.is_empty() {
+        return "(empty)".to_string();
+    }
+    let mut out = String::with_capacity(key.len() + 2);
+    out.push('\'');
+    for c in key.chars() {
+        match c {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.extend(c.escape_default()),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// The quoted `keys`, then `… and N more` when `total` is more than they are.
@@ -232,8 +254,13 @@ impl JoinFieldReport {
 
     /// The unmatched keys that differ only in edge spaces, case or composition, or `None`.
     pub fn near_miss_notice(&self) -> Option<String> {
+        let unexamined = if self.near_miss_unexamined > 0 {
+            format!(" ({} unmatched target keys beyond the first {LOOSE_KEYS_CAP} were not checked)", self.near_miss_unexamined)
+        } else {
+            String::new()
+        };
         if self.near_misses == 0 {
-            return None;
+            return (self.near_miss_unexamined > 0).then(|| format!("No near misses found{unexamined}"));
         }
         let mut pairs = self
             .near_miss_pairs
@@ -245,7 +272,7 @@ impl JoinFieldReport {
             let _ = write!(pairs, ", … and {} more", self.near_misses - self.near_miss_pairs.len());
         }
         let keys = if self.near_misses == 1 { "key would" } else { "keys would" };
-        Some(format!("{} {keys} match if compared loosely: {pairs}", self.near_misses))
+        Some(format!("{} {keys} match if compared loosely: {pairs}{unexamined}", self.near_misses))
     }
 
     pub fn message(&self, target_name: &str) -> String {
@@ -316,13 +343,17 @@ fn loose_reason(join: &str, target: &str) -> String {
         (false, false) => {}
     }
     let composed = |s: &str| s.nfc().collect::<String>();
-    if composed(join) != composed(target) {
+    let case = composed(join) != composed(target);
+    let composition = join.to_lowercase() != target.to_lowercase();
+    if case {
         reasons.push("case");
     }
-    if join.to_lowercase() != target.to_lowercase() {
+    if composition {
         reasons.push("accent written as two characters");
     }
-    if reasons.is_empty() {
+    // The same letters in another character form (`Å` as the angstrom sign or as `Å`), whatever
+    // else differs: the keys stay unequal once the spaces are taken away.
+    if (!case && !composition && join != target) || reasons.is_empty() {
         reasons.push("a different character form of the same letters");
     }
     reasons.join(" and ")
@@ -502,6 +533,7 @@ pub(crate) fn join_field_prepared(
     let mut source_matched = vec![false; source.features.len()];
     let mut unmatched_target_keys: Vec<String> = Vec::new();
     let mut unmatched_target_loose: HashMap<String, usize> = HashMap::new();
+    let mut near_miss_unexamined = 0usize;
 
     // 6. Join records into target
     let target_len = target.features.len();
@@ -552,7 +584,12 @@ pub(crate) fn join_field_prepared(
                 unmatched_target_keys.push(key_label(t_val));
             }
             if let (Value::Text(text), Some(JoinKey::Text(_))) = (t_val, &t_key) {
-                unmatched_target_loose.entry(loose(text)).or_insert(t_idx);
+                let key = loose(text);
+                if unmatched_target_loose.len() < LOOSE_KEYS_CAP || unmatched_target_loose.contains_key(&key) {
+                    unmatched_target_loose.entry(key).or_insert(t_idx);
+                } else {
+                    near_miss_unexamined += 1;
+                }
             }
         }
         for (column, &src_field_idx) in joined.iter_mut().zip(&transfer_indices) {
@@ -623,6 +660,7 @@ pub(crate) fn join_field_prepared(
         unmatched_join_keys,
         near_misses,
         near_miss_pairs,
+        near_miss_unexamined,
     };
 
     Ok((out, report))
@@ -1625,5 +1663,73 @@ mod tests {
         assert!(err.contains("cancelled"), "{err}");
         assert_eq!(cancel_scan.looked(), 7);
         assert_eq!(cancel_scan.progress(), Some((5, 16)));
+    }
+
+    #[test]
+    fn quoted_keeps_a_note_on_one_line() {
+        assert_eq!(quoted("plain"), "'plain'");
+        assert_eq!(quoted(""), "(empty)");
+        let odd = quoted("it's\nB\\C\t\u{7}");
+        assert_eq!(odd, "'it\\'s\\nB\\\\C\\t\\u{7}'");
+        assert!(!odd.contains('\n'));
+        // Combining marks are text, not control characters: they stay as written.
+        assert_eq!(quoted("Co\u{302}te"), "'Co\u{302}te'");
+
+        let mut report = JoinFieldReport {
+            matched_records: 0,
+            unmatched_records: 1,
+            total_records: 1,
+            transferred_fields: 0,
+            duplicate_keys: 0,
+            leading_zero_mismatches: 0,
+            leading_zero_example: None,
+            source_records: 0,
+            unmatched_target_keys: vec!["it's\nhere".into()],
+            unmatched_join: 0,
+            unmatched_join_keys: Vec::new(),
+            near_misses: 0,
+            near_miss_pairs: Vec::new(),
+            near_miss_unexamined: 0,
+        };
+        let note = report.unmatched_target_notice().unwrap();
+        assert_eq!(note, "1 of 1 target records have no match: 'it\\'s\\nhere'");
+        assert_eq!(note.lines().count(), 1);
+        assert_eq!(report.near_miss_notice(), None);
+        report.near_miss_unexamined = 3;
+        assert!(report.near_miss_notice().unwrap().starts_with("No near misses found (3 unmatched target keys beyond the first"));
+    }
+
+    #[test]
+    fn character_form_is_reported_next_to_a_space_difference() {
+        // The angstrom sign U+212B against A-ring U+00C5 plus a trailing space.
+        let reason = loose_reason("\u{212b}", "\u{c5} ");
+        assert_eq!(reason, "trailing space and a different character form of the same letters");
+        // Each alone still reads as before.
+        assert_eq!(loose_reason("Delta ", "Delta"), "trailing space");
+        assert_eq!(loose_reason("\u{212b}", "\u{c5}"), "a different character form of the same letters");
+        assert_eq!(loose_reason("gamma", "Gamma"), "case");
+    }
+
+    #[test]
+    fn near_miss_lookup_is_bounded_and_says_what_it_skipped() {
+        let target_rows = (0..LOOSE_KEYS_CAP + 5).map(|i| vec![Value::Text(format!("k{i}"))]).collect();
+        let target = make_table("target", vec![("key", FieldType::Text)], target_rows);
+        // The last target key is past the cap, so its near miss cannot be found, and the report counts it.
+        let last = format!("K{}", LOOSE_KEYS_CAP + 4);
+        let source = make_table("source", vec![("key", FieldType::Text)], vec![vec![Value::Text("K0".into())], vec![Value::Text(last)]]);
+        let opts = JoinFieldOptions {
+            target_field: "key",
+            join_field: "key",
+            fields_to_transfer: None,
+            prefix: "",
+            duplicate_strategy: DuplicateStrategy::First,
+            output_name: "joined".into(),
+        };
+        let (_, rep) = join_field(&target, &source, &opts).unwrap();
+        assert_eq!(rep.near_miss_unexamined, 5);
+        assert_eq!(rep.near_misses, 1);
+        let note = rep.near_miss_notice().unwrap();
+        assert!(note.contains("'K0' ~ 'k0' (case)"), "{note}");
+        assert!(note.ends_with("beyond the first 10000 were not checked)"), "{note}");
     }
 }
