@@ -858,7 +858,7 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
       tools' outputs are refused.
 - **Thumbnails** for the project and for each map, from the view or an image.
 - **Animation**: add keyframes (views), play them, and export the moves as a zip of PNG frames
-  on desktop.
+  on desktop (the path must end in `.zip`).
 - **Time Slider** (View › Time) shows data through time, in a timeline docked under the map.
 
     <figure markdown="span">
