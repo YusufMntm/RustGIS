@@ -204,6 +204,22 @@ fn unmatched_keys_and_near_misses_are_named_on_both_sides() {
 }
 
 #[test]
+fn near_misses_cover_character_forms_whitespace_only_keys_and_case_with_composition() {
+    // Angstrom sign against the letter with ring, case plus a decomposed caron, and blanks that differ.
+    let regions = keyed("regions", "name", &["\u{c5}", "\u{1f0}", " ", "Plain"]);
+    let other = keyed("other", "name", &["\u{212b}", "J\u{30c}", "  ", "Other"]);
+    let layers = Layers::default().with(regions).with(other);
+    let res = join_names(&layers, "name", "name", "other");
+    let near = res.messages.iter().find(|l| l.contains("compared loosely")).unwrap_or_else(|| panic!("{:?}", res.messages));
+    assert!(near.starts_with("3 keys would match if compared loosely: "), "{near}");
+    assert!(near.contains("'\u{212b}' ~ '\u{c5}' (a different character form of the same letters)"), "{near}");
+    assert!(!near.contains("()"), "{near}");
+    assert!(near.contains("'J\u{30c}' ~ '\u{1f0}' ("), "{near}");
+    assert!(near.contains("'  ' ~ ' ' ("), "{near}");
+    assert!(!near.contains("Other"), "{near}");
+}
+
+#[test]
 fn a_join_where_every_key_matches_says_nothing_about_misses() {
     let layers = Layers::default().with(keyed("regions", "name", &["Alpha", "Beta"])).with(keyed("other", "name", &["Beta", "Alpha"]));
     let res = join_names(&layers, "name", "name", "other");

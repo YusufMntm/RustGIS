@@ -294,10 +294,11 @@ fn key_label(v: &Value) -> String {
     }
 }
 
-/// A text key with edge spaces, case and Unicode composition ignored.
+/// A text key with edge spaces, case and Unicode composition ignored (composed again after
+/// lowercasing, which can produce a decomposed form).
 fn loose(key: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    key.trim().nfc().collect::<String>().to_lowercase()
+    key.trim().nfc().collect::<String>().to_lowercase().nfc().collect()
 }
 
 /// Why two keys that [`loose`] makes equal differ, in words.
@@ -320,6 +321,9 @@ fn loose_reason(join: &str, target: &str) -> String {
     }
     if join.to_lowercase() != target.to_lowercase() {
         reasons.push("accent written as two characters");
+    }
+    if reasons.is_empty() {
+        reasons.push("a different character form of the same letters");
     }
     reasons.join(" and ")
 }
@@ -351,11 +355,11 @@ impl ResolvedKeys {
         Ok(Self { target_key_idx, source_key_idx, comparison })
     }
 
-    /// Progress work units (`source_len` + optional `NumberAsText` scan + `target_len`) that
+    /// Progress work units (`source_len` + optional `NumberAsText` scan + `target_len` + the unmatched-keys pass over `source_len`) that
     /// [`join_field_prepared`] advances for datasets of these row counts.
     pub(crate) fn work(self, target_len: usize, source_len: usize) -> usize {
         let extra_scan = if self.comparison == KeyComparison::NumberAsText { source_len } else { 0 };
-        source_len.saturating_add(extra_scan).saturating_add(target_len)
+        source_len.saturating_add(extra_scan).saturating_add(target_len).saturating_add(source_len)
     }
 }
 
@@ -497,7 +501,7 @@ pub(crate) fn join_field_prepared(
     // first few keys to name, and every unmatched text key by its loose form for the near misses.
     let mut source_matched = vec![false; source.features.len()];
     let mut unmatched_target_keys: Vec<String> = Vec::new();
-    let mut unmatched_target_loose: HashMap<String, String> = HashMap::new();
+    let mut unmatched_target_loose: HashMap<String, usize> = HashMap::new();
 
     // 6. Join records into target
     let target_len = target.features.len();
@@ -507,7 +511,7 @@ pub(crate) fn join_field_prepared(
     let mut joined: Vec<Vec<Value>> = transfer_indices.iter().map(|_| Vec::with_capacity(target_len)).collect();
 
     let excess_columns = target.features.width() > target.fields.len();
-    for t_feat in target.features.rows() {
+    for (t_idx, t_feat) in target.features.rows().enumerate() {
         crate::control::check()?;
         if excess_columns && t_feat.values().skip(target.fields.len()).any(|v| !v.is_null()) {
             return Err(format!(
@@ -547,10 +551,8 @@ pub(crate) fn join_field_prepared(
             if unmatched_target_keys.len() < KEY_LIST_CAP {
                 unmatched_target_keys.push(key_label(t_val));
             }
-            if let (Value::Text(text), Some(JoinKey::Text(_))) = (t_val, &t_key)
-                && !text.trim().is_empty()
-            {
-                unmatched_target_loose.entry(loose(text)).or_insert_with(|| text.clone());
+            if let (Value::Text(text), Some(JoinKey::Text(_))) = (t_val, &t_key) {
+                unmatched_target_loose.entry(loose(text)).or_insert(t_idx);
             }
         }
         for (column, &src_field_idx) in joined.iter_mut().zip(&transfer_indices) {
@@ -571,6 +573,7 @@ pub(crate) fn join_field_prepared(
         if s_idx % 4096 == 4095 {
             crate::control::check()?;
         }
+        crate::control::advance(1);
         let val = s_feat.value(source_key_idx);
         let first = JoinKey::from_value_compared(val, comparison).and_then(|k| source_index.get(&k).copied());
         if first.is_some_and(|first| source_matched.get(first).copied().unwrap_or(false)) {
@@ -582,7 +585,8 @@ pub(crate) fn join_field_prepared(
         }
         if let Value::Text(text) = val
             && !unmatched_target_loose.is_empty()
-            && let Some(target_key) = unmatched_target_loose.get(&loose(text))
+            && let Some(Value::Text(target_key)) =
+                unmatched_target_loose.get(&loose(text)).map(|&t_idx| target.features.value(t_idx, target_key_idx))
             && target_key != text
             && near_miss_seen.insert(text.as_str())
         {
@@ -1552,7 +1556,7 @@ mod tests {
     fn test_join_field_checks_cancel_and_reports_progress() {
         use crate::control::Control;
 
-        // Case 1: Exact comparison (Integer vs Integer), 5 source rows (one Null key) + 5 target rows => total 10.
+        // Case 1: Exact comparison (Integer vs Integer), 5 source rows (one Null key) + 5 target rows + 5 for the unmatched-keys pass => total 15.
         let target = make_table("target", vec![("id", FieldType::Integer)], (1..=5).map(|i| vec![Value::Int(i)]).collect());
         let source = make_table(
             "source",
@@ -1578,22 +1582,22 @@ mod tests {
         let (out, rep) = crate::run_under("Join Field", &counting, || join_field(&target, &source, &opts)).unwrap();
         assert_eq!(rep.matched_records, 4);
         assert_eq!(out.features.len(), 5);
-        assert_eq!(counting.progress(), Some((10, 10)));
+        assert_eq!(counting.progress(), Some((15, 15)));
         assert_eq!(counting.looked(), 11);
 
         let cancel_source = Control::cancelled_at_look(3);
         let err = crate::run_under("Join Field", &cancel_source, || join_field(&target, &source, &opts)).unwrap_err();
         assert!(err.contains("cancelled"), "{err}");
         assert_eq!(cancel_source.looked(), 3);
-        assert_eq!(cancel_source.progress(), Some((1, 10)));
+        assert_eq!(cancel_source.progress(), Some((1, 15)));
 
         let cancel_target = Control::cancelled_at_look(8);
         let err = crate::run_under("Join Field", &cancel_target, || join_field(&target, &source, &opts)).unwrap_err();
         assert!(err.contains("cancelled"), "{err}");
         assert_eq!(cancel_target.looked(), 8);
-        assert_eq!(cancel_target.progress(), Some((6, 10)));
+        assert_eq!(cancel_target.progress(), Some((6, 15)));
 
-        // Case 2: NumberAsText comparison (Text target vs Integer source), 4 rows each => total 12.
+        // Case 2: NumberAsText comparison (Text target vs Integer source), 4 rows each => total 16.
         let target_text =
             make_table("target", vec![("GEOID", FieldType::Text)], (1..=4).map(|i| vec![Value::Text(i.to_string())]).collect());
         let source_int = make_table(
@@ -1613,13 +1617,13 @@ mod tests {
         let counting_num = Control::cancelled_at_look(u64::MAX);
         let (_, rep_num) = crate::run_under("Join Field", &counting_num, || join_field(&target_text, &source_int, &opts_num)).unwrap();
         assert_eq!(rep_num.matched_records, 4);
-        assert_eq!(counting_num.progress(), Some((12, 12)));
+        assert_eq!(counting_num.progress(), Some((16, 16)));
         assert_eq!(counting_num.looked(), 13);
 
         let cancel_scan = Control::cancelled_at_look(7);
         let err = crate::run_under("Join Field", &cancel_scan, || join_field(&target_text, &source_int, &opts_num)).unwrap_err();
         assert!(err.contains("cancelled"), "{err}");
         assert_eq!(cancel_scan.looked(), 7);
-        assert_eq!(cancel_scan.progress(), Some((5, 12)));
+        assert_eq!(cancel_scan.progress(), Some((5, 16)));
     }
 }
