@@ -2487,6 +2487,8 @@ fn menu_name(name: &str) -> &str {
         "NBR (burn ratio)" => tl!("NBR (burn ratio)"),
         "NDBI (built-up)" => tl!("NDBI (built-up)"),
         "EVI (enhanced vegetation)" => tl!("EVI (enhanced vegetation)"),
+        "CIgreen (chlorophyll)" => tl!("CIgreen (chlorophyll)"),
+        "GEMI (global environment monitoring)" => tl!("GEMI (global environment monitoring)"),
         other => tl!(other),
     }
 }

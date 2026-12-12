@@ -228,6 +228,9 @@ mod layout_chart_notices;
 #[path = "tests/info_chart.rs"]
 mod info_chart;
 
+#[path = "tests/chlorophyll_and_gemi_indices.rs"]
+mod chlorophyll_and_gemi_indices;
+
 #[path = "tests/layer_credit.rs"]
 mod layer_credit;
 #[path = "tests/layout_credits.rs"]

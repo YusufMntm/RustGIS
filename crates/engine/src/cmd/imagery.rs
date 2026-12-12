@@ -80,7 +80,7 @@ pub fn commands() -> Vec<C> {
         C::new("raster.index", "Indices", "Imagery › Imagery Tools", index).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Indices", index_work)
             .params(
-            r#"{"layer": raster name|id, "index": "ndvi"|"ndwi"|"savi"|"nbr"|"ndbi"|"evi", "red"?, "green"?, "blue"?, "nir"?, "swir"?: band numbers, "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
+            r#"{"layer": raster name|id, "index": "ndvi"|"ndwi"|"savi"|"nbr"|"ndbi"|"evi"|"ci" (CIgreen: nir / green - 1; cells with green 0 or below have no value)|"gemi" (needs reflectance from 0 to 1; cells with red 1 or above have no value), "red"?, "green"?, "blue"?, "nir"?, "swir"?: band numbers, "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
         C::new("raster.process", "Process", "Analyze › Raster", process).inputs(process_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Process", process_work)
@@ -1811,7 +1811,67 @@ pub(crate) fn index_expression(idx: &str, blue: u64, green: u64, red: u64, nir: 
         "nbr" => format!("(b{nir} - b{swir}) / (b{nir} + b{swir})"),
         "ndbi" => format!("(b{swir} - b{nir}) / (b{swir} + b{nir})"),
         "evi" => format!("2.5 * (b{nir} - b{red}) / (b{nir} + 6 * b{red} - 7.5 * b{blue} + 1)"),
+        // CIgreen: Gitelson et al., "Remote estimation of chlorophyll content in higher plant leaves", Int. J. Remote Sens. 1997 (and
+        // Gitelson, Gritz and Merzlyak 2003): near infrared over green, less one. Not bounded to -1..1.
+        "ci" => format!("b{nir} / b{green} - 1"),
+        // GEMI: Pinty and Verstraete, "GEMI: a non-linear index to monitor global vegetation from satellites", Vegetatio 1992:
+        // eta (1 - 0.25 eta) - (red - 0.125) / (1 - red), with eta = (2 (nir^2 - red^2) + 1.5 nir + 0.5 red) / (nir + red + 0.5).
+        // It reads reflectance from 0 to 1 (scale and offset applied first).
+        "gemi" => {
+            let eta = format!("((2 * (b{nir} * b{nir} - b{red} * b{red}) + 1.5 * b{nir} + 0.5 * b{red}) / (b{nir} + b{red} + 0.5))");
+            format!("{eta} * (1 - 0.25 * {eta}) - (b{red} - 0.125) / (1 - b{red})")
+        }
         o => return Err(format!("unknown index '{o}'")),
+    })
+}
+
+/// Where an index can't be worked out, which `raster.index` and `stac.addIndex` leave without a
+/// value and say so: CIgreen divides by green (so green at or below 0), GEMI by one less red
+/// (so red at or above 1). `green` and `red` are the bands' numbers in the expression.
+pub(crate) fn index_undefined(idx: &str, green: u64, red: u64) -> Option<rasterops::Undefined> {
+    match idx {
+        "ci" => usize::try_from(green).ok().map(|g| rasterops::Undefined::AtMost(g, 0.0)),
+        "gemi" => usize::try_from(red).ok().map(|r| rasterops::Undefined::AtLeast(r, 1.0)),
+        _ => None,
+    }
+}
+
+/// What to say of the `n` cells of index `idx` left without a value where it is undefined
+/// ([`index_undefined`]); none when there are none.
+pub(crate) fn index_undefined_note(idx: &str, n: usize) -> Option<rustgis_data::loss::Note> {
+    let (name, cells, why) = match idx {
+        "ci" => ("CIgreen", "where green is 0 or below", "it divides by green"),
+        "gemi" => ("GEMI", "where red is 1 or above", "it divides by 1 minus red, and needs reflectance from 0 to 1"),
+        _ => return None,
+    };
+    let text = match n {
+        0 => return None,
+        1 => format!("1 cell {cells} has no {name} value ({why})"),
+        n => format!("{n} cells {cells} have no {name} value ({why})"),
+    };
+    Some(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedValue, text))
+}
+
+/// An index's cells, with how many came out past the range of 32-bit floats and how many were
+/// left without a value where the index is undefined ([`index_undefined`]).
+fn index_cells(r: &Raster, idx: &str, expr: &str, green: u64, red: u64) -> Result<(Vec<f32>, usize, usize), String> {
+    match index_undefined(idx, green, red) {
+        Some(undefined) => rasterops::band_math_guarded(r, expr, undefined),
+        None => rasterops::band_math_reported(r, expr).map(|(cells, past)| (cells, past, 0)),
+    }
+}
+
+/// What to say once an index is made: the cells past the range of 32-bit floats and those left
+/// without a value where it is undefined, each by the output's name.
+fn index_notes(idx: &str, out: &str, past: usize, undefined: usize) -> super::workflows::Then {
+    let past: Vec<String> = rasterops::past_f32_note(past).map(|n| format!("{out}: {n}")).into_iter().collect();
+    let said = index_undefined_note(idx, undefined).map(|n| n.prefixed(out));
+    let plain = super::workflows::notices(past);
+    Box::new(move |s: &mut Session, v: &mut Value| {
+        plain(s, v);
+        if let Some(note) = said {
+            s.say(note);
+        }
     })
 }
 
@@ -1820,32 +1880,31 @@ pub(crate) fn index_work(s: &Session, p: &Value) -> Result<super::workflows::Wor
     let r = input(s, p)?;
     let bn = |k: &str, d: u64| uint(p, k).unwrap_or(d);
     let (blue, green, red, nir, swir) = (bn("blue", 1), bn("green", 2), bn("red", 3), bn("nir", 4), bn("swir", 5));
-    let idx = ps(p, "index").ok_or("index is required")?;
-    let expr = index_expression(idx, blue, green, red, nir, swir)?;
+    let idx = ps(p, "index").ok_or("index is required")?.to_string();
+    let expr = index_expression(&idx, blue, green, red, nir, swir)?;
     let out = name(p, format!("{}_{idx}", r.held().name))?;
     // A file too large to read whole at its full size: a block at a time (#2865).
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(blocks) = super::in_blocks::plan(s, &r, &out)? {
         return Ok(Box::new(move || {
-            // Cells past the range of 32-bit floats, added up over the blocks and said once.
-            let past = std::cell::Cell::new(0usize);
+            // Cells past the range of 32-bit floats, and cells where the index is undefined, added up over the blocks and said once.
+            let (past, undefined) = (std::cell::Cell::new(0usize), std::cell::Cell::new(0usize));
             let made = blocks.run(
                 |block, _| {
-                    let (cells, n) = rasterops::band_math_reported(block, &expr)?;
+                    let (cells, n, u) = index_cells(block, &idx, &expr, green, red)?;
                     past.set(past.get().saturating_add(n));
+                    undefined.set(undefined.get().saturating_add(u));
                     Ok(cells)
                 },
                 super::in_blocks::Shape::default(),
             )?;
-            let notes: Vec<String> = rasterops::past_f32_note(past.get()).map(|n| format!("{out}: {n}")).into_iter().collect();
-            Ok(super::workflows::also(made, super::workflows::notices(notes)))
+            Ok(super::workflows::also(made, index_notes(&idx, &out, past.get(), undefined.get())))
         }));
     }
     Ok(Box::new(move || {
         let r = r.read()?;
-        let (cells, past) = rasterops::band_math_reported(&r, &expr)?;
-        let notes: Vec<String> = rasterops::past_f32_note(past).map(|n| format!("{out}: {n}")).into_iter().collect();
-        super::workflows::made_then(rasterops::derive(&r, &out, vec![cells])?, None, Some(super::workflows::notices(notes)))
+        let (cells, past, undefined) = index_cells(&r, &idx, &expr, green, red)?;
+        super::workflows::made_then(rasterops::derive(&r, &out, vec![cells])?, None, Some(index_notes(&idx, &out, past, undefined)))
     }))
 }
 
