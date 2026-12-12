@@ -5862,6 +5862,9 @@ enum GroupedColumn {
     Ambiguous { value: String, as_comma: String, as_dot: String, values: usize },
     /// Some values are grouped numbers and some aren't.
     Mixed { numbers: usize, others: usize, first: String },
+    /// Grouped numbers that need both groupings: one value reads only with `,` as the thousands
+    /// separator, another only with `.`.
+    Conflicting { comma_only: String, dot_only: String },
     /// Grouped numbers a Double doesn't hold exactly.
     TooLong,
 }
@@ -5874,9 +5877,11 @@ fn quoted_value(v: &str) -> String {
 }
 
 /// Sniffs column `i` of `rows`, a column that isn't plain numbers, for numbers written with
-/// thousands separators. It reads them only when every value fits one grouping and one value only
-/// that grouping allows; otherwise the column stays text, and a column with grouped-looking values
-/// says why.
+/// thousands separators. It reads them only when every value fits one grouping and the other
+/// grouping rejects the column (a value it cannot read, as `1.5` is for comma thousands); otherwise
+/// the column stays text, and a column with grouped-looking values says why. Dots count as thousands
+/// separators only when the column also has a decimal comma (`1.234,5`, `12,5`): a column of dotted
+/// codes like `100.200.300` stays text.
 ///
 /// This is a second pass over every value of a Text column, in the header phase after
 /// [`text_type`]'s, with two parses a value. Like that pass it is a long step that looks at no
@@ -5885,23 +5890,21 @@ fn quoted_value(v: &str) -> String {
 fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
     #[derive(Default)]
     struct Fit {
-        good: usize,
         bad: usize,
-        unambiguous: bool,
+        decimal: bool,
         first_bad: Option<String>,
     }
     let values = || rows.iter().filter_map(move |r| r.cell(i)).map(str::trim).filter(|v| !v.is_empty() && !Value::is_null_marker(v));
     let (mut comma, mut dot) = (Fit::default(), Fit::default());
     let (mut looks_grouped, mut both, mut first_both, mut count, mut grouped_values) = (false, 0usize, None::<&str>, 0usize, 0usize);
+    // Values that neither grouping reads (`n/a`), and the first of them.
+    let (mut neither, mut first_neither) = (0usize, None::<String>);
     for v in values() {
         count += 1;
         let (a, b) = (grouped_shape(v, COMMA_THOUSANDS), grouped_shape(v, DOT_THOUSANDS));
         for (fit, shape) in [(&mut comma, a), (&mut dot, b)] {
             match shape {
-                Some(s) => {
-                    fit.good += 1;
-                    fit.unambiguous |= s.is_unambiguous();
-                }
+                Some(s) => fit.decimal |= s.decimal,
                 None => {
                     fit.bad += 1;
                     if fit.first_bad.is_none() {
@@ -5909,6 +5912,10 @@ fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
                     }
                 }
             }
+        }
+        if a.is_none() && b.is_none() {
+            neither += 1;
+            first_neither.get_or_insert_with(|| quoted_value(v));
         }
         // A dot alone (`1.234`) is a decimal point as often as a group: only commas, two dot groups,
         // or both marks say "grouped".
@@ -5923,11 +5930,16 @@ fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
     if !looks_grouped {
         return GroupedColumn::NotGrouped;
     }
-    let grouping = match (comma.bad == 0 && comma.unambiguous, dot.bad == 0 && dot.unambiguous) {
+    // The grouping the whole column fits and the other one rejects. Dots as thousands separators
+    // also need a decimal comma somewhere in the column, or `100.200.300` codes would turn to numbers.
+    let grouping = match (comma.bad == 0, dot.bad == 0) {
         (true, false) => Some(COMMA_THOUSANDS),
         (false, true) => Some(DOT_THOUSANDS),
         _ => None,
     };
+    if grouping == Some(DOT_THOUSANDS) && !dot.decimal {
+        return GroupedColumn::NotGrouped;
+    }
     if let Some(grouping) = grouping {
         let (mut column, mut plain) = (TextColumn::default(), String::new());
         for v in values() {
@@ -5962,17 +5974,21 @@ fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
             None => GroupedColumn::NotGrouped,
         };
     }
-    let best = if dot.good > comma.good { dot } else { comma };
     // Only the values that look grouped are numbers here: a plain `7` fits a grouping but isn't one.
-    GroupedColumn::Mixed { numbers: grouped_values, others: best.bad, first: best.first_bad.unwrap_or_default() }
+    match first_neither {
+        Some(first) => GroupedColumn::Mixed { numbers: grouped_values, others: neither, first },
+        // Every value reads in one grouping or the other, but no one grouping reads them all.
+        None => GroupedColumn::Conflicting { comma_only: dot.first_bad.unwrap_or_default(), dot_only: comma.first_bad.unwrap_or_default() },
+    }
 }
 
 /// The wordings of the notes about grouped numbers, one for each kind of [`GroupedColumn`] that has a note.
-const GROUPED_KINDS: [&str; 4] = [
+const GROUPED_KINDS: [&str; 5] = [
     "read as numbers, thousands separators taken out",
     "kept as text, their grouped numbers could be read two ways",
     "kept as text, some values look like grouped numbers and some don't",
     "kept as text, their grouped numbers are too long to hold exactly",
+    "kept as text, their grouped numbers use both ',' and '.' as the thousands separator",
 ];
 /// How many columns' names a note about several lists.
 const GROUPED_NAMES_SHOWN: usize = 3;
@@ -6016,6 +6032,7 @@ impl GroupedColumn {
             Self::Ambiguous { .. } => Some(1),
             Self::Mixed { .. } => Some(2),
             Self::TooLong => Some(3),
+            Self::Conflicting { .. } => Some(4),
         }
     }
 }
@@ -6040,6 +6057,9 @@ fn grouped_note(column: &str, verdict: &GroupedColumn) -> Option<crate::loss::No
             };
             let other = if *others == 1 { "1 doesn't".to_string() } else { format!("{others} don't") };
             format!("'{column}' kept as text: {look} and {other} ('{first}')")
+        }
+        GroupedColumn::Conflicting { comma_only, dot_only } => {
+            format!("'{column}' kept as text: '{comma_only}' reads only with ',' and '{dot_only}' only with '.' as the thousands separator")
         }
         GroupedColumn::TooLong => format!("'{column}' kept as text: its grouped numbers are too long to hold exactly"),
     };
@@ -12845,7 +12865,38 @@ mod tests {
         // The two groupings in one column don't agree with each other.
         let (ds, report) = read_csv("id,n\na,\"1,234,567\"\nb,\"1.234.567\"\n", "t").unwrap();
         assert_eq!(ds.fields[1].ty, FieldType::Text);
-        assert_eq!(grouped_notes(&report).len(), 1, "{:?}", report.messages);
+        assert_eq!(
+            grouped_notes(&report),
+            ["'n' kept as text: '1,234,567' reads only with ',' and '1.234.567' only with '.' as the thousands separator"]
+        );
+        // A value neither reading holds is the one that doesn't count.
+        let (_, report) = read_csv("id,n\na,\"1,234,567\"\nb,\"1.234.567\"\nc,n/a\n", "t").unwrap();
+        assert_eq!(grouped_notes(&report), ["'n' kept as text: 2 values look like grouped numbers and 1 doesn't ('n/a')"]);
+    }
+
+    /// A value only one grouping reads tells the column's grouping, as `1.5` does for `1,234`.
+    #[test]
+    fn csv_reads_a_column_by_the_grouping_its_other_values_rule_out() {
+        let (ds, report) = read_csv("id,n\na,\"1,234\"\nb,\"1.5\"\n", "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Double);
+        assert_eq!((ds.value(0, 1), ds.value(1, 1)), (&Value::Float(1234.0), &Value::Float(1.5)));
+        assert_eq!(grouped_notes(&report), ["'n': read as numbers, ',' taken as thousands separator (2 values)"]);
+        // The mirror: `12,5` can only be a decimal comma, so `1,234` is 1.234.
+        let (ds, _) = read_csv("id,n\na,\"1,234\"\nb,\"12,5\"\n", "t").unwrap();
+        assert_eq!((ds.value(0, 1), ds.value(1, 1)), (&Value::Float(1.234), &Value::Float(12.5)));
+    }
+
+    /// Dotted codes are not thousands separators unless the column also has a decimal comma.
+    #[test]
+    fn csv_keeps_dotted_codes_as_text_without_a_decimal_comma() {
+        let (ds, report) = read_csv("id,part\na,100.200.300\nb,\"200.300.400\"\n", "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Text);
+        assert_eq!(ds.value(0, 1), &Value::Text("100.200.300".into()));
+        assert!(report.messages.is_empty(), "{:?}", report.messages);
+        let (ds, _) = read_csv("id,n\na,\"1.234,5\"\nb,\"100.200.300\"\n", "t").unwrap();
+        assert_eq!(ds.fields[1].ty, FieldType::Double);
+        assert_eq!(ds.value(0, 1), &Value::Float(1234.5));
+        assert_eq!(ds.value(1, 1), &Value::Float(100200300.0));
     }
 
     #[test]
