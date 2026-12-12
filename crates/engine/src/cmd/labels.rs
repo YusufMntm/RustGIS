@@ -115,7 +115,8 @@ fn place_limit() -> usize {
 }
 
 /// Whether the frame placing layer `l`'s labels in `map` would hold more than `limit`. It looks at
-/// Cancel as it counts, and counts the features for the progress.
+/// Cancel as it counts, and counts the features for the progress: between features, so one
+/// feature's vertex count is a step without a check.
 fn too_many_to_place(map: &rustgis_map::Map, l: &Layer, limit: usize) -> Result<bool, String> {
     let others = map.layers.iter().filter(|o| o.id != l.id && o.visible && o.raster.is_none());
     let total: usize = others.clone().chain([l]).map(|o| o.dataset.features.len()).sum();
@@ -165,6 +166,8 @@ struct Stamp {
     /// The project's system, which the annotation is held in when the labelled layer's is not one
     /// tools work in.
     project_crs: Option<rustgis_data::raster::Crs>,
+    /// The time slider, whose window filters the rows of the layers bound to it.
+    time: Option<rustgis_map::time::TimeSlider>,
     layers: Vec<Drawn>,
 }
 
@@ -178,6 +181,10 @@ struct Drawn {
     name: String,
     /// The scale its symbols and labels are drawn at their size, which their offsets follow.
     reference_scale: Option<f64>,
+    /// Its transparency: a wholly transparent layer's features are no obstacles to labels.
+    transparency: f32,
+    /// Its binding to the time slider, as text (the binding has no comparison of its own).
+    time: Option<String>,
     visible: bool,
     scales: (Option<f64>, Option<f64>),
     labels: Labeling,
@@ -218,6 +225,8 @@ impl Stamp {
                     instance: l.instance_id(),
                     name: l.name.clone(),
                     reference_scale: l.reference_scale,
+                    transparency: l.transparency,
+                    time: l.time.as_ref().and_then(|t| serde_json::to_string(t).ok()),
                     visible: l.visible,
                     scales: (l.min_scale, l.max_scale),
                     labels: l.labels.clone(),
@@ -235,6 +244,7 @@ impl Stamp {
             display: map.label_display,
             lock: lock_fingerprint(map.label_lock.as_deref()),
             project_crs: s.project.coordinate_system,
+            time: map.time.clone(),
             layers,
         }
     }
@@ -260,10 +270,12 @@ impl Stamp {
             && self.display == now.display
             && self.lock == now.lock
             && self.project_crs == now.project_crs
+            && self.time == now.time
             && self.layers.len() == now.layers.len()
             && self.layers.iter().zip(&now.layers).all(|(a, b)| {
                 (a.id, a.instance, a.visible, a.scales) == (b.id, b.instance, b.visible, b.scales)
-                    && (&a.name, a.reference_scale) == (&b.name, b.reference_scale)
+                    && (&a.name, a.reference_scale, &a.time) == (&b.name, b.reference_scale, &b.time)
+                    && a.transparency.to_bits() == b.transparency.to_bits()
                     && a.labels == b.labels
                     && a.definition_query == b.definition_query
                     && rows(&a.rows, &b.rows)
@@ -332,6 +344,9 @@ struct ConvertAhead {
     /// The name asked for, as the annotation is named by it.
     asked: Option<String>,
     built: Result<Built, String>,
+    /// The systems its thread converted through by an approximate transformation, said where it
+    /// lands as for a conversion made there.
+    approximated: Vec<(String, String)>,
 }
 
 /// The key the preparation of the conversion of `l` is taken by.
@@ -352,7 +367,19 @@ fn whole_copy(live: &Layer, mut ds: Dataset) -> Layer {
 /// The conversion's preparation, made on a thread of its own with progress and Cancel: a layer
 /// read in place read whole, its labels placed by drawing a frame of the map's vector layers
 /// (`map`, a copy made when the command started), and the annotation built from them.
-fn prepare_placing(map: rustgis_map::Map, (id, given): (u32, Given), pending: Option<super::whole::Pending>, stamp: Stamp) -> ConvertAhead {
+fn prepare_placing(
+    map: Option<rustgis_map::Map>,
+    (id, given): (u32, Given),
+    pending: Option<super::whole::Pending>,
+    stamp: Stamp,
+) -> ConvertAhead {
+    // No map for a tilted view, refused where the command lands (or the view changed by then):
+    // nothing to read or place for it.
+    let Some(map) = map else {
+        return ConvertAhead { stamp, asked: given.name, built: Err("the view is tilted".into()), approximated: Vec::new() };
+    };
+    // What this thread converted before isn't this preparation's.
+    let _ = rustgis_data::raster::crs::take_converted();
     let whole = pending.map(super::whole::Pending::read);
     let drawn = match (map.layer(id), whole) {
         (None, _) => Err("no such layer".to_string()),
@@ -367,16 +394,21 @@ fn prepare_placing(map: rustgis_map::Map, (id, given): (u32, Given), pending: Op
         let placed = place(map, given.view_size, &l, given.limit)?;
         build(&l, &given, placed, unread)
     });
-    ConvertAhead { stamp, asked: given.name, built }
+    let approximated = rustgis_data::raster::crs::take_approximated();
+    ConvertAhead { stamp, asked: given.name, built, approximated }
 }
 
 fn prepare_convert(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     let id = s.layer_id(p)?;
     let layer = s.map().layer(id).ok_or("no such layer")?;
-    // With no labels, or a view it refuses, the command can report that immediately.
-    let reads = has_label_text(layer, s.map().scale()) && !refused_tilted(s);
+    // With no labels, the command can report that immediately. A tilted view prepares nothing
+    // either, but still goes through the thread: a queued command whose view is no longer tilted
+    // when it lands is refused as changed, rather than placing its labels on the app's thread.
+    let reads = has_label_text(layer, s.map().scale());
     let work = reads.then(|| {
-        let (stamp, map, pending) = (Stamp::of(s, id), s.map().detached(), super::whole::Pending::of(layer));
+        let tilted = refused_tilted(s);
+        let pending = if tilted { None } else { super::whole::Pending::of(layer) };
+        let (stamp, map) = (Stamp::of(s, id), (!tilted).then(|| s.map().detached()));
         let given = Given::of(s, p);
         super::reads::ahead(ctx.name, convert_key(layer), move || prepare_placing(map, (id, given), pending, stamp))
     });
@@ -1532,6 +1564,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
                 let name = &s.map().layer(id).ok_or("no such layer")?.name;
                 return Err(format!("{name}: the map or its view changed while the labels were placed: convert again"));
             }
+            s.crs_converted_elsewhere.extend(made.approximated);
             made.built?
         }
         None => {
@@ -1548,6 +1581,27 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         }
     };
     land(s, id, built)
+}
+
+/// [`Layer::visible_rows`] of `l` (a layer in memory, or a copy holding its whole source), its
+/// definition query evaluated looking at Cancel, with the rows counted for the progress.
+fn checked_visible_rows(l: &Layer) -> Result<Vec<bool>, String> {
+    let n = l.dataset.features.len();
+    let query = match rustgis_data::rows::Query::compile(l.definition_query.as_deref(), &l.dataset) {
+        Ok(query) if query.is_filtered() => query,
+        // No query, or one that doesn't read: every feature, as the map draws them then.
+        _ => return Ok(vec![true; n]),
+    };
+    let env = rustgis_data::query::Env::default();
+    rustgis_data::progress::begin(n);
+    let mut rows = Vec::with_capacity(n);
+    for row in 0..n {
+        if row % 1024 == 0 {
+            rustgis_data::progress::step((n - row).min(1024)).map_err(|e| e.to_string())?;
+        }
+        rows.push(query.matches(&l.dataset, row, &env));
+    }
+    Ok(rows)
 }
 
 /// The annotation for layer `l` (its features all of its source's when it is read in place), its
@@ -1573,7 +1627,7 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
     let placing = !paused && !too_many;
     // Labels the view didn't place, left at their feature's label point.
     let mut not_placed = 0usize;
-    let rows = l.visible_rows();
+    let rows = checked_visible_rows(l)?;
     let matcher = LabelMatcher::new(&l.labels, &l.dataset, Some(scale));
     let mut out_fields = vec![Field::new("TEXT", FieldType::Text)];
     if classes {

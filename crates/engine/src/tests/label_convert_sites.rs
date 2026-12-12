@@ -342,8 +342,13 @@ fn a_tilted_view_is_refused_before_a_layer_read_in_place_is_read() {
     s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "places"})).unwrap();
     s.run("labels.enable", &json!({"layer": "places", "on": true})).unwrap();
     s.map_mut().camera.pitch = 30.0;
+    // Its thread reads nothing for a refusal (it still runs, so a view no longer tilted when it
+    // lands is refused as changed): the file can go before it does.
     let read = crate::cmd::reads::read_ahead(&mut s, "labels.convert", &json!({"layer": "places"})).unwrap();
-    assert!(!read.reads(), "nothing to read for a refusal");
+    std::fs::remove_file(&path).unwrap();
+    let read = read.run(&rustgis_analysis::control::Control::new()).unwrap();
+    let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err().to_string();
+    assert!(error.contains("tilted"), "{error}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -448,7 +453,7 @@ fn a_cancelled_preparation_changes_nothing() {
 
 #[test]
 fn a_map_or_view_changed_while_the_labels_were_placed_is_refused() {
-    let changes: [(&str, fn(&mut Session)); 7] = [
+    let changes: [(&str, fn(&mut Session)); 9] = [
         ("panned", |s| s.map_mut().camera.bearing = 25.0),
         ("resized", |s| s.view_size = (s.view_size.0 + 40.0, s.view_size.1)),
         ("edited", |s| {
@@ -458,6 +463,8 @@ fn a_map_or_view_changed_while_the_labels_were_placed_is_refused() {
         ("rescaled", |s| s.map_mut().layers.iter_mut().filter(|l| l.name == "Cities").for_each(|l| l.reference_scale = Some(1e6))),
         // Another layer, which labels may follow along its lines by its name, even hidden.
         ("renamed", |s| s.map_mut().layers.iter_mut().filter(|l| l.name != "Cities").take(1).for_each(|l| l.name.push('2'))),
+        ("timed", |s| s.map_mut().time = Some(rustgis_map::time::TimeSlider::default())),
+        ("transparent", |s| s.map_mut().layers.iter_mut().filter(|l| l.name == "Cities").for_each(|l| l.transparency = 1.0)),
         ("hidden", |s| {
             let other = s.map_mut().layers.iter_mut().find(|l| l.name != "Cities" && l.raster.is_none()).unwrap();
             other.visible = false;
@@ -564,4 +571,16 @@ fn a_layer_read_in_place_reloaded_while_the_labels_were_placed_is_refused() {
     crate::cmd::reads::read_land(&mut s, read).unwrap();
     assert!(s.map().layer_by_name("places Annotation").is_some());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_conversion_prepared_tilted_and_landing_straight_down_is_refused() {
+    let mut s = world();
+    s.map_mut().camera.pitch = 30.0;
+    let read = prepared_convert(&mut s, &json!({"layer": "Cities"}), &rustgis_analysis::control::Control::new()).unwrap();
+    // Straight down again before it lands: placed then, it would be placed on the app's thread.
+    s.map_mut().camera.pitch = 0.0;
+    let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err().to_string();
+    assert!(error.contains("changed while the labels were placed"), "{error}");
+    assert!(s.map().layer_by_name("Cities Annotation").is_none());
 }
