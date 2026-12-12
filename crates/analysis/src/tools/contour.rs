@@ -14,7 +14,8 @@
 //! Lines: each segment goes from the edge where the square's border leaves the values above the
 //! level to the edge where it comes back, so the higher side is on its left; each edge of the grid
 //! is an end of at most one segment going out and one coming in, and segments are joined through
-//! them into polylines (open ones first, from where they begin, then closed ones).
+//! them into polylines (open ones first, from where they begin, then closed ones). A ridge one cell
+//! wide, which the squares on its two sides cut one each way along the same cells, is written once.
 //!
 //! Polygons: the band `[lo, hi)` is what lies above `lo` and not above `hi`: its boundary is the
 //! segments at `lo`, those at `hi` the other way round, and the pieces of the border of the squares
@@ -33,22 +34,79 @@ use rustgis_data::raster::Raster;
 const MAX_LEVELS: usize = 10_000;
 /// The bits of a crossing's key that hold its level's number (below [`MAX_LEVELS`]).
 const LEVEL_BITS: u32 = 14;
-/// What a record (a segment, a border side, a piece of a band's boundary) of a Lines run holds, in
-/// bytes, for the memory plan.
+/// What a record (a segment) of a Lines run holds, in bytes, for the memory plan: the segment (two
+/// edges, 16) and the point it makes in the line written (16).
 const LINE_RECORD_BYTES: u64 = 32;
-/// What a record of a Polygons run holds at most, in bytes: a segment (16) or border side (24) held
-/// from the march on, and, in the band being traced, its piece (16) in the band's list, in the
-/// two maps that pair pieces (about 2 × 29), in the order and flags of the trace (5), in the rings
-/// of keys (8), of coordinates (16) and of the loops made from them (16 and 16): about 5 times a
-/// Lines record. The floor and the ceiling of the limit follow, so they hold the same bytes.
-const POLYGON_RECORD_BYTES: u64 = 160;
+
+/// The bytes of a hash table of entries of `entry` bytes, at most: a control byte each, and a number
+/// of slots that is a power of two, which is up to twice what the entries need.
+const fn table_bytes(entry: usize) -> usize {
+    2 * (entry + 1)
+}
+
+/// What joining one segment into a line holds in [`polylines`] at most, in bytes, beyond the segment
+/// itself: its place in the table of where segments start (an edge and an index, 34) and in the set
+/// of where they end (an edge, 18), its flag that it is used (1), its edge in the line being
+/// followed (8), and its entry in the list of the ridges that may be there twice (two edges and an
+/// index, 24, up to twice that in a list that grows): 109. Only the biggest level's segments are joined
+/// at a time. About 3.4 times a Lines record, so a run is charged for them before they are built.
+const LINE_ASSEMBLY_BYTES: u64 = (table_bytes(size_of::<(u64, usize)>())
+    + table_bytes(size_of::<u64>())
+    + size_of::<bool>()
+    + size_of::<u64>()
+    + 2 * size_of::<(u64, u64, usize)>()) as u64;
+
+/// What a record of a Polygons run holds at most, in bytes, worked out from the types.
+///
+/// A record is a segment (16), a border side ([`Border`], 24) or a piece of a band's border
+/// ([`Piece`], 16): it is held from the march on (at most 24), and its piece is in the list of the
+/// band being traced. A band is traced one at a time, and the most any step of it holds for each
+/// piece of the band, besides the 24 held, is the largest of:
+/// - pairing ([`cancel_pairs`]): the piece (16) and two hash tables over the pieces (50 each, the
+///   table of how many go each way and the one of how many pair off): 116;
+/// - following ([`trace`]): the piece (16), the order of the pieces (4), the flag that it is used
+///   (1) and its key in a ring, a list that grows by pushing (8, up to twice that): 37;
+/// - making a ring of coordinates ([`band_polygons`]): the piece (16) and its key in a ring (16, as
+///   above), and in [`simple_rings`] a ring and a stack of coordinates (16 each), the table that
+///   finds a point seen before (50) and the rings it makes (16): 130;
+/// - writing the band: the piece (16), the ring of the band (16) and the ring written (16): 48.
+///
+/// So 24 + 130 = 154, about 5 times a Lines record. The floor and the ceiling of the limit hold the
+/// same bytes as those of a Lines run.
+const POLYGON_RECORD_BYTES: u64 = {
+    let (segment, border, piece, coord, key) =
+        (size_of::<(u64, u64)>(), size_of::<Border>(), size_of::<Piece>(), size_of::<Coord>(), size_of::<u64>());
+    let held = if border > segment { border } else { segment };
+    let table = table_bytes(size_of::<((u64, u64), usize)>());
+    let pairing = piece + 2 * table;
+    let following = piece + size_of::<u32>() + size_of::<bool>() + 2 * key;
+    let rings = piece + 2 * key + 3 * coord + table;
+    let writing = piece + 2 * coord;
+    let mut peak = pairing;
+    if following > peak {
+        peak = following;
+    }
+    if rings > peak {
+        peak = rings;
+    }
+    if writing > peak {
+        peak = writing;
+    }
+    (held + peak) as u64
+};
+/// The bytes a run may hold when the memory is not known (`floor`) and at most (`ceiling`), the
+/// same for Lines and Polygons (8 million and 200 million records of 32 bytes).
+const RECORD_FLOOR_BYTES: u64 = 256_000_000;
+const RECORD_CEILING_BYTES: u64 = 6_400_000_000;
 
 /// The most records a run of `kind` may hold, for the memory there is.
 fn record_limit(kind: Kind) -> usize {
-    match kind {
-        Kind::Lines => rustgis_data::memory::planned(8_000_000, 200_000_000, LINE_RECORD_BYTES),
-        Kind::Polygons => rustgis_data::memory::planned(1_600_000, 40_000_000, POLYGON_RECORD_BYTES),
-    }
+    let record = match kind {
+        Kind::Lines => LINE_RECORD_BYTES,
+        Kind::Polygons => POLYGON_RECORD_BYTES,
+    };
+    let records = |bytes: u64| usize::try_from(bytes / record).unwrap_or(usize::MAX);
+    rustgis_data::memory::planned(records(RECORD_FLOOR_BYTES), records(RECORD_CEILING_BYTES), record)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,7 +191,13 @@ fn plan(p: &Json, bands: usize) -> Result<Plan, String> {
             }
             Spacing::Every { interval, base: optional(p, "base")?.unwrap_or(0.0) }
         }
-        (None, false) => Spacing::List(levels),
+        (None, false) => {
+            // The form always sends the default base, 0: only another base is one that was asked for.
+            if optional(p, "base")?.is_some_and(|base| base != 0.0) {
+                return Err("base counts the levels of an interval from a starting level, and a list of levels has none: give an interval, or leave the base out".into());
+            }
+            Spacing::List(levels)
+        }
     };
     Ok(Plan { band: *band, z_factor, kind, spacing })
 }
@@ -170,9 +234,10 @@ fn levels_within(spacing: &Spacing, lowest: f64, highest: f64) -> Result<(Vec<f6
             // The first level above the lowest value, and the last at most the highest (a step or
             // two off the division, where it rounds).
             let at = |k: f64| {
-                let level = base + k * interval;
+                // Fused, so the product is not rounded before the base is added to it.
+                let level = k.mul_add(interval, base);
                 // By halves where the sum passes through a number too big for one.
-                if level.is_finite() { level } else { (base / 2.0 + k * (interval / 2.0)) * 2.0 }
+                if level.is_finite() { level } else { k.mul_add(interval / 2.0, base / 2.0) * 2.0 }
             };
             let (mut k0, mut k1) = (first, last);
             for _ in 0..3 {
@@ -370,11 +435,22 @@ fn too_much(name: &str, cap: usize, what: &str) -> String {
     )
 }
 
+/// Adds a border side to those held, unless the records held (the `segments` made so far and the
+/// border sides) would then be more than `cap`: so the cap holds at every record, not once a row.
+fn add_border(sides: &mut Vec<Border>, side: Border, segments: usize, cap: usize, name: &str) -> Result<(), String> {
+    if segments + sides.len() >= cap {
+        return Err(too_much(name, cap, "segments and border sides"));
+    }
+    sides.push(side);
+    Ok(())
+}
+
 /// [`march`] with the most records (segments and border sides together) it may hold.
 fn march_within(s: &Surface<'_>, levels: &[f64], borders: bool, name: &str, cap: usize) -> Result<Marched, String> {
     let (w, h) = (s.w, s.h);
     let mut found = Marched { segs: vec![Vec::new(); levels.len()], borders: Vec::new(), unusable: 0, squares: 0 };
     let mut total = 0usize;
+    let what = if borders { "segments and border sides" } else { "segments" };
     let (mut top, mut bottom) = (Vec::with_capacity(w), Vec::with_capacity(w));
     s.fill_row(0, &mut top);
     let (mut before, mut here) = (vec![false; w - 1], vec![false; w - 1]);
@@ -402,9 +478,9 @@ fn march_within(s: &Surface<'_>, levels: &[f64], borders: bool, name: &str, cap:
                     let had = list.len();
                     square_segments(z, edges, *level, list);
                     total += list.len() - had;
-                }
-                if total > cap {
-                    return Err(too_much(name, cap, "segments"));
+                    if total + found.borders.len() > cap {
+                        return Err(too_much(name, cap, what));
+                    }
                 }
             }
             if pace.stop(4 + SEGMENT_WORK * (total - before_square)) {
@@ -414,24 +490,21 @@ fn march_within(s: &Surface<'_>, levels: &[f64], borders: bool, name: &str, cap:
         if borders {
             for c in 0..w - 1 {
                 let i = r * w + c;
+                let side = |edge: u64, from: usize, to: usize| Border { edge, from, to };
                 if here[c] {
-                    let side = |edge: u64, from: usize, to: usize| Border { edge, from, to };
                     if c == 0 || !here[c - 1] {
-                        found.borders.push(side(v_edge(w, c, r), i, i + w));
+                        add_border(&mut found.borders, side(v_edge(w, c, r), i, i + w), total, cap, name)?;
                     }
                     if c == w - 2 || !here[c + 1] {
-                        found.borders.push(side(v_edge(w, c + 1, r), i + w + 1, i + 1));
+                        add_border(&mut found.borders, side(v_edge(w, c + 1, r), i + w + 1, i + 1), total, cap, name)?;
                     }
                     if !before[c] {
-                        found.borders.push(side(h_edge(w, c, r), i + 1, i));
+                        add_border(&mut found.borders, side(h_edge(w, c, r), i + 1, i), total, cap, name)?;
                     }
                 } else if before[c] {
                     let i = (r - 1) * w + c;
-                    found.borders.push(Border { edge: h_edge(w, c, r), from: i + w, to: i + w + 1 });
+                    add_border(&mut found.borders, side(h_edge(w, c, r), i + w, i + w + 1), total, cap, name)?;
                 }
-            }
-            if total + found.borders.len() > cap {
-                return Err(too_much(name, cap, "segments and border sides"));
             }
         }
         std::mem::swap(&mut top, &mut bottom);
@@ -441,10 +514,7 @@ fn march_within(s: &Surface<'_>, levels: &[f64], borders: bool, name: &str, cap:
         let r = h - 2;
         for (c, _) in before.iter().enumerate().take(w - 1).filter(|(_, on)| **on) {
             let i = r * w + c;
-            found.borders.push(Border { edge: h_edge(w, c, r + 1), from: i + w, to: i + w + 1 });
-        }
-        if total + found.borders.len() > cap {
-            return Err(too_much(name, cap, "segments and border sides"));
+            add_border(&mut found.borders, Border { edge: h_edge(w, c, r + 1), from: i + w, to: i + w + 1 }, total, cap, name)?;
         }
     }
     crate::control::finish();
@@ -487,17 +557,65 @@ fn line_points(s: &Surface<'_>, keys: &[u64], level: f64) -> Option<Vec<Coord>> 
     (distinct >= if closed { 3 } else { 2 }).then_some(pts)
 }
 
-/// The polylines of one level's segments: open ones from where they begin, then closed ones. How
-/// many were left out for having no length (a loop that shrank to a point at a cell exactly at the
-/// level), and how many ends couldn't be placed.
-fn polylines(s: &Surface<'_>, segs: &[(u64, u64)], level: f64) -> Result<(Vec<Vec<Coord>>, usize), String> {
+/// Refuses a Lines run whose segments, and the index that joins those of its biggest level into
+/// lines ([`LINE_ASSEMBLY_BYTES`] for each), would hold more than `cap` records: before the index
+/// is built, with the same way out as the march gives. A run of many levels that each fit is fine.
+fn lines_within(segs: &[Vec<(u64, u64)>], cap: usize, name: &str) -> Result<(), String> {
+    let held: usize = segs.iter().map(Vec::len).sum();
+    let biggest = segs.iter().map(Vec::len).max().unwrap_or(0);
+    let index = (biggest as u64).saturating_mul(LINE_ASSEMBLY_BYTES).div_ceil(LINE_RECORD_BYTES);
+    if (held as u64).saturating_add(index) > cap as u64 {
+        return Err(too_much(
+            name,
+            cap,
+            "segments and the index that joins them into lines (about 3.4 records for each segment of the level with most)",
+        ));
+    }
+    Ok(())
+}
+
+/// Where a level's segments lie twice: the segments that run between two cells exactly at the level
+/// the other way round from one that comes before them in the list, as the two sides of a ridge one
+/// cell wide do, each from the square on its side. They are one line on the ground, so only the
+/// first is kept. Distinct contours on the two sides of a ridge have other ends, and stay.
+fn repeated_ridges(s: &Surface<'_>, segs: &[(u64, u64)], at: usize, levels: &[f64]) -> Vec<usize> {
+    // (from, to, index) with the ends as vertices: a cell's key has no low bit, a crossing's has it.
+    let mut ridge: Vec<(u64, u64, usize)> = Vec::new();
+    for (i, (a, b)) in segs.iter().enumerate() {
+        let (from, to) = (s.vertex(*a, at, levels), s.vertex(*b, at, levels));
+        if from & 1 == 0 && to & 1 == 0 && from != to {
+            ridge.push((from, to, i));
+        }
+    }
+    ridge.sort_unstable();
+    ridge
+        .iter()
+        .filter(|(from, to, i)| {
+            let back = ridge.partition_point(|e| (e.0, e.1) < (*to, *from));
+            ridge.get(back).is_some_and(|e| (e.0, e.1) == (*to, *from) && e.2 < *i)
+        })
+        .map(|e| e.2)
+        .collect()
+}
+
+/// The polylines of one level's segments (number `at` of `levels`): open ones from where they
+/// begin, then closed ones. How many were left out for having no length (a loop that shrank to a
+/// point at a cell exactly at the level) or for an end that couldn't be placed.
+///
+/// It holds an index of where the segments start and end ([`LINE_ASSEMBLY_BYTES`] each): [`run`]
+/// checks the memory for it before it joins a level.
+fn polylines(s: &Surface<'_>, segs: &[(u64, u64)], at: usize, levels: &[f64]) -> Result<(Vec<Vec<Coord>>, usize), String> {
+    let level = levels.get(at).copied().unwrap_or(f64::NAN);
+    let mut seen = vec![false; segs.len()];
+    for twice in repeated_ridges(s, segs, at, levels) {
+        seen[twice] = true;
+    }
     let mut starts: HashMap<u64, usize> = HashMap::with_capacity(segs.len());
     let mut ends: HashSet<u64> = HashSet::with_capacity(segs.len());
-    for (i, (a, b)) in segs.iter().enumerate() {
+    for (i, (a, b)) in segs.iter().enumerate().filter(|(i, _)| !seen[*i]) {
         starts.entry(*a).or_insert(i);
         ends.insert(*b);
     }
-    let mut seen = vec![false; segs.len()];
     let (mut lines, mut left_out) = (Vec::new(), 0usize);
     let mut pace = crate::control::Pace::default();
     for open in [true, false] {
@@ -600,30 +718,49 @@ fn border_pieces(s: &Surface<'_>, borders: &[Border], levels: &[f64], room: usiz
 /// Drops pieces that start where they end, and pairs of pieces that run opposite ways between the
 /// same two vertices (the band lies on both sides of them, so they are not part of its boundary).
 ///
-/// It builds its hash maps over the whole band without looking at Cancel.
-fn cancel_pairs(pieces: &mut Vec<Piece>) {
+/// Cancel is looked at every few thousand pieces while the tables are filled and the pieces
+/// dropped (a stop leaves the list as it is, and is an error).
+fn cancel_pairs(pieces: &mut Vec<Piece>) -> Result<(), String> {
+    let mut pace = crate::control::Pace::default();
+    let stopped = || String::from(crate::control::Cancelled);
+    crate::control::check()?;
     pieces.retain(|p| p.from != p.to);
     let mut count: HashMap<(u64, u64), usize> = HashMap::with_capacity(pieces.len());
     for p in pieces.iter() {
+        if pace.stop(8) {
+            return Err(stopped());
+        }
         *count.entry((p.from, p.to)).or_default() += 1;
     }
     let mut budget: HashMap<(u64, u64), usize> = HashMap::new();
     for (&(a, b), &n) in &count {
+        if pace.stop(8) {
+            return Err(stopped());
+        }
         let back = count.get(&(b, a)).copied().unwrap_or(0);
         if back > 0 {
             budget.insert((a, b), n.min(back));
         }
     }
     if budget.is_empty() {
-        return;
+        return Ok(());
     }
-    pieces.retain(|p| match budget.get_mut(&(p.from, p.to)) {
-        Some(n) if *n > 0 => {
-            *n -= 1;
-            false
+    drop(count);
+    let mut looked = false;
+    pieces.retain(|p| {
+        if looked || pace.stop(8) {
+            looked = true;
+            return true;
         }
-        _ => true,
+        match budget.get_mut(&(p.from, p.to)) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                false
+            }
+            _ => true,
+        }
     });
+    if looked { Err(stopped()) } else { Ok(()) }
 }
 
 /// The way a piece goes, north up (the grid's rows go down): `None` where an end can't be placed.
@@ -646,11 +783,13 @@ fn right_of(came: Option<(f64, f64)>, goes: Option<(f64, f64)>) -> f64 {
 /// pieces really go (`spot` places a vertex), goes on: it follows the band's own wedge there, so
 /// two interiors that meet at the vertex are two rings.
 ///
-/// Cancel is looked at only while following the pieces: sorting the band's pieces first is one
-/// step without a look.
+/// Cancel is looked at before and after the sort of the band's pieces and every few thousand pieces
+/// while following them; the sort itself (one call of the standard library) has no look.
 fn trace(pieces: &[Piece], spot: &dyn Fn(u64) -> Option<(f64, f64)>) -> Result<(Vec<Vec<u64>>, usize), String> {
+    crate::control::check()?;
     let mut order: Vec<u32> = (0..pieces.len() as u32).collect();
     order.sort_unstable_by_key(|i| (pieces[*i as usize].from, *i));
+    crate::control::check()?;
     let leaving = |key: u64| {
         let start = order.partition_point(|i| pieces[*i as usize].from < key);
         let len = order[start..].partition_point(|i| pieces[*i as usize].from == key);
@@ -697,10 +836,11 @@ fn trace(pieces: &[Piece], spot: &dyn Fn(u64) -> Option<(f64, f64)>) -> Result<(
     Ok((rings, broken))
 }
 
-/// A ring of coordinates, open (its end joins its start), simple, and what it encloses.
+/// A ring in cells (columns and rows from the first cell's centre, the rows going down), open (its
+/// end joins its start), simple, and what it encloses.
 struct Loop {
     pts: Vec<Coord>,
-    /// The signed area, positive for a ring that goes anticlockwise on the ground.
+    /// The signed area in cells, negative for a ring that goes anticlockwise as the grid is drawn.
     area: f64,
     bounds: [f64; 4],
 }
@@ -774,13 +914,146 @@ struct Band {
     broken: usize,
 }
 
+/// A ring of cells placed on the ground, open, with a place that comes twice in a row once (rings
+/// closer than the coordinates can tell collapse to fewer places).
+fn world_ring(s: &Surface<'_>, ring: &[Coord]) -> Vec<Coord> {
+    let mut pts: Vec<Coord> = Vec::with_capacity(ring.len());
+    for c in ring {
+        let c = s.world((c.x, c.y));
+        if pts.last() != Some(&c) {
+            pts.push(c);
+        }
+    }
+    while pts.len() > 1 && pts.first() == pts.last() {
+        pts.pop();
+    }
+    pts
+}
+
+/// The area, in cells, that a ring within `bounds` can't be told from none by: what the rounding of
+/// its coordinates (each good to a few units in the last place of its distance from the first
+/// cell's centre) amounts to along the ring's own length. A ring with more area than that is a
+/// shape, however small.
+fn rounding_area(bounds: [f64; 4]) -> f64 {
+    let extent = (bounds[2] - bounds[0]).max(bounds[3] - bounds[1]);
+    let reach = bounds.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    8.0 * f64::EPSILON * (reach + extent) * extent
+}
+
+/// The most cells of a [`ShellGrid`] one outer ring is listed in: a bigger one is looked at for
+/// every hole.
+const GRID_CELLS_A_RING: usize = 16;
+
+/// Which outer rings may hold a place: a grid over their bounds, each ring listed in the cells its
+/// bounds reach (by its rank, the order of its area), so a hole is tested against the few outer
+/// rings near it and not against all of them.
+struct ShellGrid {
+    low: [f64; 2],
+    cell: [f64; 2],
+    n: usize,
+    cells: Vec<Vec<u32>>,
+    /// The rings listed in no cell, being too big for it.
+    big: Vec<u32>,
+}
+
+impl ShellGrid {
+    /// The grid over `shells`, `by_size` being their numbers from the smallest area.
+    fn new(shells: &[Loop], by_size: &[usize]) -> Self {
+        let n = (shells.len() as f64).sqrt().ceil().clamp(1.0, 1024.0) as usize;
+        let all = shells.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, l| {
+            [b[0].min(l.bounds[0]), b[1].min(l.bounds[1]), b[2].max(l.bounds[2]), b[3].max(l.bounds[3])]
+        });
+        let side = |axis: usize| ((all[axis + 2] - all[axis]) / n as f64).max(f64::MIN_POSITIVE);
+        let mut grid = ShellGrid { low: [all[0], all[1]], cell: [side(0), side(1)], n, cells: vec![Vec::new(); n * n], big: Vec::new() };
+        for (rank, si) in by_size.iter().enumerate() {
+            let b = shells[*si].bounds;
+            let ((x0, x1), (y0, y1)) = ((grid.index(b[0], 0), grid.index(b[2], 0)), (grid.index(b[1], 1), grid.index(b[3], 1)));
+            let rank = rank as u32;
+            if (x1 - x0 + 1) * (y1 - y0 + 1) > GRID_CELLS_A_RING {
+                grid.big.push(rank);
+            } else {
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        grid.cells[y * n + x].push(rank);
+                    }
+                }
+            }
+        }
+        grid
+    }
+
+    /// The column (`axis` 0) or row (1) of the grid that the coordinate `v` is in.
+    fn index(&self, v: f64, axis: usize) -> usize {
+        (((v - self.low[axis]) / self.cell[axis]) as usize).min(self.n - 1)
+    }
+
+    /// The ranks of the rings listed where `p` is: all that can hold it, besides the big ones.
+    fn near(&self, p: Coord) -> &[u32] {
+        self.cells.get(self.index(p.y, 1) * self.n + self.index(p.x, 0)).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// The outer rings' holes: for each outer ring the numbers of the holes it holds, and how many holes
+/// no outer ring holds. A hole goes to the smallest outer ring that contains it (the middle of its
+/// first side is inside the ring, or outside, never on it), looked for among the rings near it by
+/// a [`ShellGrid`], and in the order of their area, so the result is that of looking through all of
+/// them. Cancel is looked at by the points of the outlines that are scanned.
+fn assign_holes(shells: &[Loop], holes: &[Loop], pace: &mut crate::control::Pace) -> Result<(Vec<Vec<usize>>, usize), String> {
+    let mut by_size: Vec<usize> = (0..shells.len()).collect();
+    by_size.sort_by(|a, b| shells[*a].area.abs().total_cmp(&shells[*b].area.abs()));
+    let grid = ShellGrid::new(shells, &by_size);
+    let mut members: Vec<Vec<usize>> = vec![Vec::new(); shells.len()];
+    let mut unplaced = 0usize;
+    for (n, hole) in holes.iter().enumerate() {
+        let probe = match (hole.pts.first(), hole.pts.get(1)) {
+            (Some(a), Some(b)) => Coord::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0),
+            _ => continue,
+        };
+        let (listed, big) = (grid.near(probe), grid.big.as_slice());
+        let (mut i, mut j) = (0, 0);
+        let mut holder = None;
+        while holder.is_none() {
+            // The next rank of the two lists, each ascending.
+            let from_listed = match (listed.get(i), big.get(j)) {
+                (Some(a), Some(b)) => a < b,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            let rank = if from_listed {
+                i += 1;
+                listed[i - 1]
+            } else {
+                j += 1;
+                big[j - 1]
+            };
+            let Some(&si) = by_size.get(rank as usize) else { continue };
+            let shell = &shells[si];
+            let (o, h) = (shell.bounds, hole.bounds);
+            let fits = o[0] <= h[0] && o[1] <= h[1] && h[2] <= o[2] && h[3] <= o[3];
+            // A look at the outline scans all of it: that is the work to count.
+            if pace.stop(1 + if fits { shell.pts.len() } else { 0 }) {
+                return Err(crate::control::Cancelled.into());
+            }
+            if fits && inside(&shell.pts, probe) {
+                holder = Some(si);
+            }
+        }
+        match holder {
+            Some(si) => members[si].push(n),
+            None => unplaced += 1,
+        }
+    }
+    Ok((members, unplaced))
+}
+
 /// The polygons of a band, from the pieces of its boundary.
+///
+/// The rings are told apart (outer ring or hole, what contains what) in cells, from the first
+/// cell's centre, where the numbers stay small whatever the pixel size, and are placed on the
+/// ground, with the raster's own direction, only to be written.
 fn band_polygons(s: &Surface<'_>, pieces: &[Piece], levels: &[f64]) -> Result<Band, String> {
     let (rings, mut broken) = trace(pieces, &|key| s.place(key, levels))?;
-    let ground = s.r.transform.pixel_width * s.r.transform.pixel_height;
-    // North up, a ring with the band on its left goes anticlockwise on the ground.
-    let outer_is_positive = ground < 0.0;
-    let tiny = ground.abs() * 1e-12;
     let (mut shells, mut holes): (Vec<Loop>, Vec<Loop>) = (Vec::new(), Vec::new());
     let mut flat = 0usize;
     let mut pace = crate::control::Pace::default();
@@ -791,7 +1064,7 @@ fn band_polygons(s: &Surface<'_>, pieces: &[Piece], levels: &[f64]) -> Result<Ba
                 return Err(crate::control::Cancelled.into());
             }
             match s.place(*key, levels) {
-                Some(at) => pts.push(s.world(at)),
+                Some(at) => pts.push(Coord::new(at.0, at.1)),
                 None => {
                     broken += 1;
                     pts.clear();
@@ -801,43 +1074,30 @@ fn band_polygons(s: &Surface<'_>, pieces: &[Piece], levels: &[f64]) -> Result<Ba
         }
         for lp in simple_rings(pts) {
             let area = signed_area(&lp);
-            if lp.len() < 3 || area.abs() <= tiny {
-                flat += 1;
-                continue;
-            }
             let bounds = lp.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, c| {
                 [b[0].min(c.x), b[1].min(c.y), b[2].max(c.x), b[3].max(c.y)]
             });
+            // Left out: a ring with no area, or one that the coordinates can't tell from none, or
+            // one that is fewer than three places once it is on the ground.
+            if lp.len() < 3 || area.abs() <= rounding_area(bounds) || world_ring(s, &lp).len() < 3 {
+                flat += 1;
+                continue;
+            }
+            // With the rows going down, an outer ring (the band on its left, anticlockwise as the
+            // grid is drawn north up) has a negative area, and a hole a positive one.
             let lp = Loop { pts: lp, area, bounds };
-            if (area > 0.0) == outer_is_positive { shells.push(lp) } else { holes.push(lp) }
+            if area < 0.0 { shells.push(lp) } else { holes.push(lp) }
         }
     }
-    // Each hole goes to the smallest outer ring that contains it (the middle of its first side is
-    // inside the ring, or outside, never on it).
-    let mut by_size: Vec<usize> = (0..shells.len()).collect();
-    by_size.sort_by(|a, b| shells[*a].area.abs().total_cmp(&shells[*b].area.abs()));
-    let mut members: Vec<Vec<usize>> = vec![Vec::new(); shells.len()];
-    for (n, hole) in holes.iter().enumerate() {
-        if pace.stop(shells.len().max(1)) {
-            return Err(crate::control::Cancelled.into());
-        }
-        let probe = match (hole.pts.first(), hole.pts.get(1)) {
-            (Some(a), Some(b)) => Coord::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0),
-            _ => continue,
-        };
-        let contains = |shell: &Loop| {
-            let (o, h) = (shell.bounds, hole.bounds);
-            o[0] <= h[0] && o[1] <= h[1] && h[2] <= o[2] && h[3] <= o[3] && inside(&shell.pts, probe)
-        };
-        match by_size.iter().copied().find(|si| contains(&shells[*si])) {
-            Some(si) => members[si].push(n),
-            None => broken += 1,
-        }
-    }
+    let (members, unplaced) = assign_holes(&shells, &holes, &mut pace)?;
+    broken += unplaced;
+    // On the ground the area is the grid's times the pixel's (negative north up): a ring goes
+    // anticlockwise there when the two have the same sign.
+    let ground = s.r.transform.pixel_width * s.r.transform.pixel_height;
     let ring = |lp: &Loop, outer: bool| {
-        let mut pts = lp.pts.clone();
+        let mut pts = world_ring(s, &lp.pts);
         // Outer rings anticlockwise on the ground, holes clockwise.
-        if (lp.area > 0.0) != outer {
+        if ((lp.area < 0.0) == (ground < 0.0)) != outer {
             pts.reverse();
         }
         pts.extend(pts.first().copied());
@@ -853,6 +1113,26 @@ fn band_polygons(s: &Surface<'_>, pieces: &[Piece], levels: &[f64]) -> Result<Ba
         })
         .collect();
     Ok(Band { polygons, flat, broken })
+}
+
+/// What the bands lost, as losses: rings with no area, and rings that could not be closed or placed.
+fn ring_losses(flat: usize, broken: usize) -> Vec<LossMessage> {
+    let mut losses = Vec::new();
+    if flat > 0 {
+        losses.push(LossMessage {
+            code: LossCode::DroppedGeometry,
+            text: format!(
+                "Contour: {flat} ring(s) of the bands with no area (or too little to tell from rounding, or fewer than three places at the raster's precision), as around a cell exactly at a level, were not written"
+            ),
+        });
+    }
+    if broken > 0 {
+        losses.push(LossMessage {
+            code: LossCode::DroppedGeometry,
+            text: format!("Contour: {broken} ring(s) of the bands could not be closed or placed and were left out of them"),
+        });
+    }
+    losses
 }
 
 pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
@@ -888,6 +1168,9 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         ));
     }
     let marched = march(&surface, &levels, plan.kind == Kind::Polygons, name)?;
+    if plan.kind == Kind::Lines {
+        lines_within(&marched.segs, record_limit(Kind::Lines), name)?;
+    }
     let (mut messages, mut losses) = (Vec::new(), Vec::new());
     let how = match &plan.spacing {
         Spacing::Every { interval, base } => format!("every {interval} from {base}"),
@@ -903,14 +1186,20 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             out =
                 Dataset::new(out_name(p, format!("{name}_Contours")), GeometryType::Polyline, vec![Field::new("ELEV", FieldType::Double)]);
             let (mut count, mut left_out) = (0usize, 0usize);
+            // The higher side is on the left of a line as the grid is drawn north up: on a raster
+            // placed the other way round on one axis (rows going up, say) the line is turned back.
+            let mirrored = r.transform.pixel_width * r.transform.pixel_height > 0.0;
             crate::control::begin(levels.len());
             for (at, (level, segs)) in levels.iter().zip(&marched.segs).enumerate() {
                 crate::control::check()?;
                 crate::control::reached(at);
-                let (lines, gone) = polylines(&surface, segs, *level)?;
+                let (lines, gone) = polylines(&surface, segs, at, &levels)?;
                 left_out += gone;
                 count += lines.len();
-                for line in lines {
+                for mut line in lines {
+                    if mirrored {
+                        line.reverse();
+                    }
                     out.push_next(Some(Geometry::Line(vec![line])), vec![Value::Float(*level)]);
                 }
             }
@@ -927,7 +1216,9 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             if left_out > 0 {
                 losses.push(LossMessage {
                     code: LossCode::DroppedFeature,
-                    text: format!("Contour: {left_out} line(s) that shrank to a point, at a cell exactly at a level, were not written"),
+                    text: format!(
+                        "Contour: {left_out} line(s) that shrank to a point, at a cell exactly at a level, or had an end that could not be placed, were not written"
+                    ),
                 });
             }
         }
@@ -943,28 +1234,27 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             let room = record_limit(Kind::Polygons).saturating_sub(held);
             let by_band = border_pieces(&surface, &marched.borders, &levels, room, name)?;
             let (mut bands, mut parts, mut flat, mut broken) = (0usize, 0usize, 0usize, 0usize);
+            let (mut first_written, mut top_written) = (false, false);
             let count = by_band.len();
             crate::control::begin(count);
             for (b, mut pieces) in by_band.into_iter().enumerate() {
                 crate::control::check()?;
                 crate::control::reached(b);
-                if b > 0 {
-                    let low = b - 1;
+                let below = b.checked_sub(1).and_then(|low| marched.segs.get(low).map(|segs| (low, segs)));
+                let above = marched.segs.get(b);
+                // The room for them at once, not by doubling: the band's list is counted as it is.
+                pieces.reserve_exact(below.map_or(0, |(_, segs)| segs.len()) + above.map_or(0, Vec::len));
+                if let Some((low, segs)) = below {
                     pieces.extend(
-                        marched
-                            .segs
-                            .get(low)
-                            .into_iter()
-                            .flatten()
-                            .map(|(a, z)| Piece { from: surface.vertex(*a, low, &levels), to: surface.vertex(*z, low, &levels) }),
+                        segs.iter().map(|(a, z)| Piece { from: surface.vertex(*a, low, &levels), to: surface.vertex(*z, low, &levels) }),
                     );
                 }
-                if let Some(high) = marched.segs.get(b) {
+                if let Some(high) = above {
                     pieces.extend(
                         high.iter().map(|(a, z)| Piece { from: surface.vertex(*z, b, &levels), to: surface.vertex(*a, b, &levels) }),
                     );
                 }
-                cancel_pairs(&mut pieces);
+                cancel_pairs(&mut pieces)?;
                 let band = band_polygons(&surface, &pieces, &levels)?;
                 (flat, broken) = (flat + band.flat, broken + band.broken);
                 if band.polygons.is_empty() {
@@ -973,6 +1263,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
                 let min = if b == 0 { lowest } else { levels.get(b - 1).copied().unwrap_or(lowest) };
                 let max = levels.get(b).copied().unwrap_or(highest);
                 bands += 1;
+                (first_written, top_written) = (first_written || b == 0, top_written || b + 1 == count);
                 parts += band.polygons.len();
                 out.push_next(Some(Geometry::Polygon(band.polygons)), vec![Value::Float(min), Value::Float(max)]);
             }
@@ -980,8 +1271,15 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             if bands == 0 {
                 return Err(format!("band {} of '{name}' has no square of four values to make a polygon of", plan.band + 1));
             }
+            // The rules for the first and last bands only where those bands were written.
+            let last = if top_written {
+                format!(", except the last, which includes its ELEV_MAX, the highest value, {highest}")
+            } else {
+                String::new()
+            };
+            let first = if first_written { format!(" (the first band starts at the lowest value, {lowest})") } else { String::new() };
             messages.push(format!(
-                "Contour: {bands} band(s) of {parts} polygon(s) at {} level(s) {how}{from_to}, from band {} of '{name}' (values times {}): each band holds the values from ELEV_MIN up to, not including, ELEV_MAX, except the last, which includes its ELEV_MAX, the highest value, {highest} (the first band starts at the lowest value, {lowest})",
+                "Contour: {bands} band(s) of {parts} polygon(s) at {} level(s) {how}{from_to}, from band {} of '{name}' (values times {}): each band holds the values from ELEV_MIN up to, not including, ELEV_MAX{last}{first}",
                 levels.len(),
                 plan.band + 1,
                 plan.z_factor
@@ -989,20 +1287,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             messages.push(
                 "The bands cover the squares between the centres of the cells that have a value: the area from the first cell centre to the last, half a cell inside the raster's edge, and around the cells with no value".into(),
             );
-            if flat > 0 {
-                losses.push(LossMessage {
-                    code: LossCode::DroppedGeometry,
-                    text: format!(
-                        "Contour: {flat} ring(s) of the bands with no area (or too little to tell from rounding), as around a cell exactly at a level, were not written"
-                    ),
-                });
-            }
-            if broken > 0 {
-                losses.push(LossMessage {
-                    code: LossCode::DroppedGeometry,
-                    text: format!("Contour: {broken} ring(s) of the bands could not be closed or placed and were left out of them"),
-                });
-            }
+            losses.extend(ring_losses(flat, broken));
         }
     }
     if marched.unusable > 0 {
@@ -1565,13 +1850,10 @@ mod tests {
         assert!(result.losses.is_empty(), "{:?}", result.losses);
         assert_valid(&result);
         near(bands(&result).iter().map(|b| area(&b.2)).sum::<f64>(), 4.0 * 4.0 * 100.0);
-        // A corner a hair under the level cuts a triangle of no area (to the tolerance): the ring
-        // is left out and said, once, with its code.
+        // A corner at a level that leaves a triangle of area is whole; one a unit in the last place
+        // under it leaves a ring the coordinates can't tell from a point (see
+        // `a_ring_that_the_coordinates_cannot_tell_apart_is_left_out_and_said`).
         let corner = dem(2, 2, |c, row| if c == 0.0 && row == 0.0 { 1.0 } else { 0.0 });
-        let result = contour(&corner, serde_json::json!({"levels": [0.999999], "outputType": "Polygons"})).unwrap();
-        assert_eq!(lost(&result), [LossCode::DroppedGeometry]);
-        assert!(result.losses[0].text.starts_with("Contour: 1 ring(s) of the bands with no area"), "{:?}", result.losses);
-        // The same corner at a level that leaves a triangle of area is whole.
         let result = contour(&corner, serde_json::json!({"levels": [0.5], "outputType": "Polygons"})).unwrap();
         assert!(result.losses.is_empty(), "{:?}", result.losses);
         assert_valid(&result);
@@ -1645,5 +1927,338 @@ mod tests {
             "{:?}",
             result.messages
         );
+    }
+    #[test]
+    fn a_base_goes_with_an_interval_not_a_list() {
+        let r = dem(6, 5, |c, _| c * 10.0);
+        let said = |p: Json| contour(&r, p).err().unwrap_or_default();
+        let refused = "base counts the levels of an interval from a starting level, and a list of levels has none: give an interval, or leave the base out";
+        assert_eq!(said(serde_json::json!({"levels": [20], "base": 5})), refused);
+        assert_eq!(said(serde_json::json!({"levels": "20, 30", "base": "5"})), refused);
+        // The default base, 0, the form always sends, and an empty one, are not a base asked for.
+        for base in [serde_json::json!(0), serde_json::json!("0"), serde_json::json!(""), Json::Null] {
+            assert_eq!(lines(&contour(&r, serde_json::json!({"levels": [20], "base": base})).unwrap()).len(), 1);
+        }
+        // With an interval it still counts from the base.
+        assert!(contour(&r, serde_json::json!({"interval": 20, "base": 5})).is_ok());
+    }
+
+    #[test]
+    fn a_ridge_one_cell_wide_is_one_line_not_two() {
+        // A column of cells at the level between two columns below it: each square of the ridge
+        // cuts it, one the way up and one the way down, along the same cells.
+        let r = dem(3, 4, |c, _| if c == 1.0 { 10.0 } else { 0.0 });
+        let got = lines(&contour(&r, serde_json::json!({"levels": [10]})).unwrap());
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].1.len(), 4);
+        assert!(got[0].1.iter().all(|p| (p.x - centre(1.0, 0.0).0).abs() < 1e-9), "{got:?}");
+        // Contours on the two sides of it, at another level, are two lines.
+        let got = lines(&contour(&r, serde_json::json!({"levels": [5]})).unwrap());
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got.iter().all(|l| l.1.len() == 4));
+        // The bands still cover the squares: the ridge has no width.
+        let result = contour(&r, serde_json::json!({"levels": [10], "outputType": "Polygons"})).unwrap();
+        near(bands(&result).iter().map(|b| area(&b.2)).sum::<f64>(), 2.0 * 3.0 * 100.0);
+    }
+
+    #[test]
+    fn a_band_of_small_but_real_area_is_kept() {
+        // A corner a millionth under the level: a triangle of 5e-13 cells, which is a shape.
+        let corner = dem(2, 2, |c, row| if c == 0.0 && row == 0.0 { 1.0 } else { 0.0 });
+        let result = contour(&corner, serde_json::json!({"levels": [0.999999], "outputType": "Polygons"})).unwrap();
+        assert!(result.losses.is_empty(), "{:?}", result.losses);
+        let got = bands(&result);
+        assert_eq!(got.len(), 2, "{got:?}");
+        // 5e-13 cells of 100 square metres.
+        assert!((area(&got[1].2) - 5e-11).abs() < 1e-12, "{}", area(&got[1].2));
+        // Together with the band below, the whole square: no gap.
+        near(got.iter().map(|b| area(&b.2)).sum::<f64>(), 100.0);
+    }
+
+    #[test]
+    fn a_ring_that_the_coordinates_cannot_tell_apart_is_left_out_and_said() {
+        let lost = |r: &ToolResult| r.losses.iter().map(|l| l.code).collect::<Vec<_>>();
+        // A corner a unit in the last place under the level: a triangle of 1e-16 cells on a side,
+        // which the coordinates of the ground (10 metres a cell, at 1005) can't tell from a point.
+        let corner = dem(2, 2, |c, row| if c == 0.0 && row == 0.0 { 1.0 } else { 0.0 });
+        let level = 1.0 - f64::EPSILON / 2.0;
+        let result = contour(&corner, serde_json::json!({"levels": [level], "outputType": "Polygons"})).unwrap();
+        assert_eq!(lost(&result), [LossCode::DroppedGeometry]);
+        assert!(result.losses[0].text.starts_with("Contour: 1 ring(s) of the bands with no area"), "{:?}", result.losses);
+        // The band below still covers the square, with the corner gone from it.
+        let got = bands(&result);
+        assert_eq!(got.len(), 1);
+        near(area(&got[0].2), 100.0);
+        // A corner under a level that leaves a triangle of area loses nothing.
+        let result = contour(&corner, serde_json::json!({"levels": [0.5], "outputType": "Polygons"})).unwrap();
+        assert!(result.losses.is_empty(), "{:?}", result.losses);
+        assert_eq!(bands(&result).len(), 2);
+    }
+
+    #[test]
+    fn rings_that_do_not_close_or_cannot_be_placed_are_a_loss() {
+        let r = dem(3, 3, |c, _| c);
+        let s = surface(&r);
+        // Pieces that go from one cell to the next and no further: nothing to close.
+        let open = [Piece { from: cell_key(0), to: cell_key(1) }];
+        let band = band_polygons(&s, &open, &[]).unwrap();
+        assert_eq!((band.polygons.len(), band.broken, band.flat), (0, 1, 0));
+        // A ring through a crossing of a level there is none of: it can't be placed.
+        let lost = crossing_key(0, 7);
+        let ring =
+            [Piece { from: cell_key(0), to: cell_key(1) }, Piece { from: cell_key(1), to: lost }, Piece { from: lost, to: cell_key(0) }];
+        let band = band_polygons(&s, &ring, &[]).unwrap();
+        assert_eq!((band.polygons.len(), band.broken), (0, 1));
+        // Said once, with its code; nothing is said when nothing was left out.
+        let losses = ring_losses(0, 2);
+        assert_eq!(losses.len(), 1);
+        assert_eq!(losses[0].code, LossCode::DroppedGeometry);
+        assert_eq!(losses[0].text, "Contour: 2 ring(s) of the bands could not be closed or placed and were left out of them");
+        assert!(ring_losses(0, 0).is_empty());
+        assert_eq!(ring_losses(3, 1).iter().map(|l| l.code).collect::<Vec<_>>(), [LossCode::DroppedGeometry; 2]);
+    }
+
+    #[test]
+    fn an_overview_is_said_for_polygons_too() {
+        let mut coarse = dem(6, 5, |c, _| c * 10.0);
+        coarse.overview = Some((600, 500));
+        let result = contour(&coarse, serde_json::json!({"interval": 20, "outputType": "Polygons"})).unwrap();
+        assert_eq!(result.losses.iter().map(|l| l.code).collect::<Vec<_>>(), [LossCode::ApproximatedOverview]);
+        assert_eq!(
+            result.losses[0].text,
+            "Contour: 'dem' is held as an overview of its file (6 × 5 of its 600 × 500 cells): the contours follow those cells, not the file's"
+        );
+    }
+
+    #[test]
+    fn interval_levels_are_not_rounded_before_the_base_is_added() {
+        // From 1e16, 11 apart: 1, 12 and 23 are within 0 to 25, and 11 × the step is no number of
+        // doubles at that size until the base is added.
+        let (levels, outside) = levels_within(&Spacing::Every { interval: 11.0, base: 1e16 }, 0.0, 25.0).unwrap();
+        assert_eq!((levels, outside), (vec![1.0, 12.0, 23.0], 0));
+        let r = dem(2, 2, |c, _| c * 25.0);
+        let result = contour(&r, serde_json::json!({"interval": 11, "base": 1e16})).unwrap();
+        assert_eq!(lines(&result).iter().map(|l| l.0).collect::<Vec<_>>(), [1.0, 12.0, 23.0]);
+    }
+
+    #[test]
+    fn lines_keep_the_higher_side_on_the_left_whatever_the_placement() {
+        // A line along the rows with the high values to the north: east has the north on its left.
+        let go = |pixel_width: f64, pixel_height: f64, rows: [f32; 4]| {
+            let transform = GeoTransform { origin_x: 1000., origin_y: 5000., pixel_width, pixel_height };
+            let r = Raster::new("dem", 2, 2, vec![rows.to_vec()], transform, Crs::Epsg(32723), None, ColorHint::Gray, "Float32").unwrap();
+            let line = lines(&contour(&r, serde_json::json!({"levels": [5]})).unwrap()).remove(0).1;
+            (line[0], line[line.len() - 1])
+        };
+        // North up: the first row is the north.
+        let (from, to) = go(10., -10., [10., 10., 0., 0.]);
+        assert!(from.x < to.x, "{from:?} {to:?}");
+        // South up: the first row is the south, so the north is the second.
+        let (from, to) = go(10., 10., [0., 0., 10., 10.]);
+        assert!(from.x < to.x, "{from:?} {to:?}");
+        // East to west (negative pixel width), north up: the first row is still the north.
+        let (from, to) = go(-10., -10., [10., 10., 0., 0.]);
+        assert!(from.x < to.x, "{from:?} {to:?}");
+        // Columns going west and rows going up: a turn half way round, not a mirror.
+        let (from, to) = go(-10., 10., [0., 0., 10., 10.]);
+        assert!(from.x < to.x, "{from:?} {to:?}");
+    }
+
+    #[test]
+    fn the_top_band_is_described_only_when_it_is_written() {
+        let nodata = f64::from(NODATA);
+        // The highest value, 10, has no square of four values: no band holds it.
+        let r = dem(4, 2, |c, row| match (c as u32, row as u32) {
+            (2, _) | (3, 1) => nodata,
+            (3, _) => 10.0,
+            (c, _) => f64::from(c),
+        });
+        let result = contour(&r, serde_json::json!({"levels": [0.5, 5], "outputType": "Polygons"})).unwrap();
+        let got = bands(&result);
+        assert_eq!(got.iter().map(|b| (b.0, b.1)).collect::<Vec<_>>(), [(0.0, 0.5), (0.5, 5.0)], "{got:?}");
+        assert!(!result.messages[0].contains("except the last"), "{:?}", result.messages);
+        assert!(!result.messages[0].contains("ELEV_MAX, the highest value"), "{:?}", result.messages);
+        assert!(result.messages[0].contains("(the first band starts at the lowest value, 0)"), "{:?}", result.messages);
+        // Written, it is described.
+        let r = dem(6, 5, |c, _| c * 10.0);
+        let result = contour(&r, serde_json::json!({"levels": [20], "outputType": "Polygons"})).unwrap();
+        assert!(
+            result.messages[0].contains("except the last, which includes its ELEV_MAX, the highest value, 50"),
+            "{:?}",
+            result.messages
+        );
+    }
+
+    #[test]
+    fn lines_left_out_say_what_may_have_left_them_out() {
+        let r = dem(5, 5, |c, row| if c == 2.0 && row == 2.0 { 10.0 } else { 0.0 });
+        let result = contour(&r, serde_json::json!({"levels": [5, 10]})).unwrap();
+        assert_eq!(
+            result.losses[0].text,
+            "Contour: 1 line(s) that shrank to a point, at a cell exactly at a level, or had an end that could not be placed, were not written"
+        );
+    }
+
+    #[test]
+    fn rings_are_told_apart_in_cells_whatever_the_pixel_size() {
+        // Pixels of 1e155: the area of a ring on the ground is no number, in cells it is 1.
+        let place = |size: f64| {
+            let transform = GeoTransform { origin_x: 0., origin_y: 0., pixel_width: size, pixel_height: -size };
+            let r = Raster::new("dem", 2, 2, vec![vec![0.0, 1.0, 0.0, 1.0]], transform, Crs::Epsg(3857), None, ColorHint::Gray, "Float32")
+                .unwrap();
+            contour(&r, serde_json::json!({"levels": [2], "outputType": "Polygons"}))
+        };
+        for size in [1e155, 1.0, 1e-100] {
+            let result = place(size).unwrap();
+            assert!(result.losses.is_empty(), "{size}: {:?}", result.losses);
+            let got = bands(&result);
+            assert_eq!(got.len(), 1, "{size}");
+            let ring = &got[0].2[0][0];
+            assert_eq!((got[0].2.len(), got[0].2[0].len(), ring.len(), ring[0] == ring[4]), (1, 1, 5, true), "{size}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn border_sides_count_in_the_cap_as_they_are_added() {
+        // Two squares at the bottom, cut by the level once each, and the squares' eight outer sides.
+        let r = dem(3, 3, |_, row| if row == 2.0 { 1.0 } else { 0.0 });
+        let s = surface(&r);
+        let found = march_within(&s, &[0.5], true, "dem", 10).unwrap();
+        assert_eq!((found.segs[0].len(), found.borders.len()), (2, 8));
+        for cap in 0..10 {
+            let err = march_within(&s, &[0.5], true, "dem", cap).err().unwrap();
+            assert!(err.contains(&format!("more than {cap} segments and border sides")), "{cap}: {err}");
+        }
+        // Lines have no border sides: only their segments count.
+        assert!(march_within(&s, &[0.5], false, "dem", 2).is_ok());
+        assert!(march_within(&s, &[0.5], false, "dem", 1).err().unwrap().contains("more than 1 segments,"));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn what_a_record_holds_is_worked_out_from_the_types() {
+        assert_eq!((size_of::<Piece>(), size_of::<Border>(), size_of::<Coord>()), (16, 24, 16));
+        assert_eq!(LINE_ASSEMBLY_BYTES, 109);
+        assert_eq!(POLYGON_RECORD_BYTES, 154);
+        // The limits keep the bytes of the floor: 8 million records of 32 bytes, 1.66 million of 154.
+        assert!(record_limit(Kind::Lines) >= 8_000_000 && record_limit(Kind::Polygons) >= 1_662_337);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn the_index_that_joins_lines_is_charged_before_it_is_built() {
+        let level = |n: usize| vec![(0u64, 1u64); n];
+        // 100 segments, and their index at 109 bytes each in records of 32: 100 + 341.
+        assert!(lines_within(&[level(100)], 441, "dem").is_ok());
+        let err = lines_within(&[level(100)], 440, "dem").unwrap_err();
+        assert!(err.contains("index that joins them into lines") && err.contains("more than 440"), "{err}");
+        // The same segments in ten levels join one level at a time: 100 + 35.
+        let many = vec![level(10); 10];
+        assert!(lines_within(&many, 135, "dem").is_ok());
+        assert!(lines_within(&many, 134, "dem").is_err());
+        assert!(lines_within(&[], 0, "dem").is_ok());
+    }
+
+    #[test]
+    fn cancel_is_looked_at_around_the_steps_that_have_no_look_inside() {
+        use crate::control::Control;
+        // The look before the sort of `trace` and the one after it: cancelled at the second.
+        let cancel = Control::cancelled_at_look(2);
+        let err = crate::run_under("Contour", &cancel, || trace(&[Piece { from: 0, to: 2 }], &|_| None).map(|_| ())).unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        let counting = Control::cancelled_at_look(u64::MAX);
+        crate::run_under("Contour", &counting, || trace(&[Piece { from: 0, to: 2 }], &|_| None).map(|_| ())).unwrap();
+        assert!(counting.looked() >= 2, "{}", counting.looked());
+        // `cancel_pairs` looks before it builds its tables, and says so by stopping.
+        let cancel = Control::cancelled_at_look(1);
+        let mut pieces = vec![Piece { from: 0, to: 2 }, Piece { from: 2, to: 0 }];
+        let err = crate::run_under("Contour", &cancel, || cancel_pairs(&mut pieces)).unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        // Not cancelled, it drops the pair and keeps the rest.
+        let mut pieces = vec![Piece { from: 0, to: 2 }, Piece { from: 2, to: 0 }, Piece { from: 2, to: 4 }, Piece { from: 6, to: 6 }];
+        cancel_pairs(&mut pieces).unwrap();
+        assert_eq!(pieces.iter().map(|p| (p.from, p.to)).collect::<Vec<_>>(), [(2, 4)]);
+    }
+
+    /// An outer ring that is the rectangle `b`.
+    fn rect(b: [f64; 4]) -> Loop {
+        let pts = vec![Coord::new(b[0], b[1]), Coord::new(b[2], b[1]), Coord::new(b[2], b[3]), Coord::new(b[0], b[3])];
+        Loop { pts, area: -(b[2] - b[0]) * (b[3] - b[1]), bounds: b }
+    }
+
+    /// What `assign_holes` came to by looking through every outer ring from the smallest.
+    fn by_scanning(shells: &[Loop], holes: &[Loop]) -> (Vec<Vec<usize>>, usize) {
+        let mut by_size: Vec<usize> = (0..shells.len()).collect();
+        by_size.sort_by(|a, b| shells[*a].area.abs().total_cmp(&shells[*b].area.abs()));
+        let mut members = vec![Vec::new(); shells.len()];
+        let mut unplaced = 0;
+        for (n, hole) in holes.iter().enumerate() {
+            let probe = Coord::new((hole.pts[0].x + hole.pts[1].x) / 2.0, (hole.pts[0].y + hole.pts[1].y) / 2.0);
+            let fits = |shell: &Loop| {
+                let (o, h) = (shell.bounds, hole.bounds);
+                o[0] <= h[0] && o[1] <= h[1] && h[2] <= o[2] && h[3] <= o[3] && inside(&shell.pts, probe)
+            };
+            match by_size.iter().copied().find(|si| fits(&shells[*si])) {
+                Some(si) => members[si].push(n),
+                None => unplaced += 1,
+            }
+        }
+        (members, unplaced)
+    }
+
+    #[test]
+    fn holes_find_their_outer_ring_through_the_grid_as_by_scanning_all_of_them() {
+        // 40 × 40 islands, each with an island inside it for some, and rings around many of them
+        // (too big for the grid's cells), nested one in another.
+        let mut shells = Vec::new();
+        for i in 0..40 {
+            for j in 0..40 {
+                let (x, y) = (f64::from(i) * 10.0, f64::from(j) * 10.0);
+                shells.push(rect([x, y, x + 8.0, y + 8.0]));
+                if (i + j) % 4 == 0 {
+                    shells.push(rect([x + 1.0, y + 1.0, x + 7.0, y + 7.0]));
+                }
+            }
+        }
+        shells.push(rect([-5.0, -5.0, 405.0, 405.0]));
+        shells.push(rect([95.0, 95.0, 205.0, 205.0]));
+        shells.push(rect([100.0, 100.0, 200.0, 150.0]));
+        let mut holes = Vec::new();
+        for i in 0..40 {
+            for j in 0..40 {
+                let (x, y) = (f64::from(i) * 10.0, f64::from(j) * 10.0);
+                // In the island (and the one in it, where there is one), in the gap between islands
+                // (in the big rings only), and with no ring at all around it.
+                holes.push(rect([x + 2.0, y + 2.0, x + 4.0, y + 4.0]));
+                holes.push(rect([x + 8.2, y + 8.2, x + 9.4, y + 9.4]));
+                holes.push(rect([x + 2.0 - 1000.0, y + 2.0, x + 4.0 - 1000.0, y + 4.0]));
+            }
+        }
+        let mut pace = crate::control::Pace::default();
+        let (members, unplaced) = assign_holes(&shells, &holes, &mut pace).unwrap();
+        assert_eq!((members.clone(), unplaced), by_scanning(&shells, &holes));
+        assert_eq!(unplaced, 1600);
+        assert_eq!(members.iter().map(Vec::len).sum::<usize>(), 3200);
+    }
+
+    #[test]
+    fn many_islands_and_holes_come_out_whole() {
+        // 64 plateaus of 5 × 5 cells at 10, each with a pit in the middle at 0, in a plain at 0:
+        // at 5 the lower band is the plain with a hole for each plateau, and a pit of its own in
+        // each, and the upper band is the plateaus, each with a hole where its pit is.
+        let r = dem(49, 49, |c, row| {
+            let (tc, tr) = ((c as u32 + 5) % 6, (row as u32 + 5) % 6);
+            if c as u32 > 47 || row as u32 > 47 || tc > 4 || tr > 4 || (tc == 2 && tr == 2) { 0.0 } else { 10.0 }
+        });
+        let result = contour(&r, serde_json::json!({"levels": [5], "outputType": "Polygons"})).unwrap();
+        assert_valid(&result);
+        assert!(result.losses.is_empty(), "{:?}", result.losses);
+        let got = bands(&result);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].2.len(), 1 + 64, "the plain and the 64 pits");
+        assert_eq!(got[0].2.iter().map(|p| p.len() - 1).sum::<usize>(), 64, "a hole for each plateau");
+        assert!(got[1].2.iter().all(|p| p.len() == 2), "a plateau with the hole of its pit");
+        assert_eq!(got[1].2.len(), 64);
+        near(got.iter().map(|b| area(&b.2)).sum::<f64>(), 48.0 * 48.0 * 100.0);
     }
 }

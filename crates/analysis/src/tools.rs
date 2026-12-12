@@ -1249,7 +1249,7 @@ pub static TOOLS: &[ToolSpec] = &[
                 kind: K::Number,
                 required: false,
                 default: "0",
-                help: "The level that Interval counts from, such as 5 for levels at 5, 15, 25 with an interval of 10.",
+                help: "The level that Interval counts from, such as 5 for levels at 5, 15, 25 with an interval of 10. It goes with Interval only: a Base other than 0 given with Levels is refused.",
             },
             P {
                 name: "levels",
