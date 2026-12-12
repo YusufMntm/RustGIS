@@ -186,3 +186,26 @@ fn a_small_zfactor_recommendation_keeps_its_digits() {
     let notes = said(mercator_at(crs, 0.0), json!({"layer": "dem", "function": "slope", "name": "out"}));
     assert!(cell_scale_notes(&notes)[0].contains("zFactor 0.900"), "{notes:?}");
 }
+
+#[test]
+fn an_overcompensating_zfactor_names_no_direction() {
+    // 60° N in Web Mercator: cells are half as long on the ground, so zFactor 3 makes slopes too
+    // steep, not too flat; the notice can't tell, so it names no direction.
+    let notes = said(mercator_at(Crs::WebMercator, 60.0), json!({"layer": "dem", "function": "slope", "zFactor": 3.0, "name": "out"}));
+    let found = cell_scale_notes(&notes);
+    assert_eq!(found.len(), 1, "{notes:?}");
+    for wrong in ["too flat", "too low", "too steep", "set zFactor"] {
+        assert!(!found[0].contains(wrong), "{wrong} in {}", found[0]);
+    }
+    assert!(found[0].contains("zFactor of 3 in use"), "{}", found[0]);
+}
+
+#[test]
+fn a_fitting_zfactor_past_the_range_is_not_offered() {
+    // Cells 100,000 times as long on the ground: 0.00001 is below the smallest zFactor (0.0001).
+    let crs = Crs::parse("+proj=merc +k_0=0.00001 +datum=WGS84 +units=m +no_defs").unwrap();
+    let notes = said(mercator_at(crs, 0.0), json!({"layer": "dem", "function": "slope", "name": "out"}));
+    let found = cell_scale_notes(&notes);
+    assert_eq!(found.len(), 1, "{notes:?}");
+    assert!(!found[0].contains("set zFactor") && found[0].contains("project the DEM") && found[0].contains("too steep"), "{}", found[0]);
+}

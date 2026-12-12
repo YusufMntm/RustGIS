@@ -693,6 +693,9 @@ fn mercator_cell_scale(r: &Raster, function: &str, zf: f64, ground: Option<&rust
     Some(CellScale { raster: r.name.clone(), crs: r.crs.label(), function: function.to_string(), scale, place, zf })
 }
 
+/// The zFactor terrain functions take; a value past it is clamped.
+const ZFACTOR_RANGE: (f64, f64) = (0.0001, 100_000.0);
+
 /// A Z factor with at least three significant figures (`1.28`, `0.580`, `0.00100`), so a small
 /// one isn't rounded away.
 fn zfactor_text(zf: f64) -> String {
@@ -714,18 +717,23 @@ fn cell_scale_note(steps: &[(CellScale, usize)]) -> Option<String> {
             let (what, flat, steep) =
                 if c.function == "hillshade" { ("hillshade", "shaded too flat", "shaded too steep") } else { ("slope", "too low", "too steep") };
             let (place, scale) = (&c.place, c.scale);
-            let (effect, state) = if scale < 1.0 { (flat, "too flat") } else { (steep, "too steep") };
+            let effect = if scale < 1.0 { flat } else { steep };
             let head = format!("{} ({what}): {} cells are about {scale:.2} times as long on the ground here ({place})", c.raster, c.crs);
-            if (c.zf - 1.0).abs() < 1e-9 {
+            let fit = 1.0 / scale;
+            if (c.zf - 1.0).abs() >= 1e-9 {
+                // Another zFactor may convert units as well, so the direction of what is left isn't known.
                 format!(
-                    "{head}, so the result comes out {effect}; project the DEM to a local system first, or set zFactor {} (right only near {place})",
-                    zfactor_text(1.0 / scale)
-                )
-            } else {
-                format!(
-                    "{head}, so the result is {state} unless the zFactor of {} in use already makes up for it; project the DEM to a local system first",
+                    "{head}, so the result is off unless the zFactor of {} in use already makes up for it; project the DEM to a local system first",
                     c.zf
                 )
+            } else if (ZFACTOR_RANGE.0..=ZFACTOR_RANGE.1).contains(&fit) {
+                format!(
+                    "{head}, so the result comes out {effect}; project the DEM to a local system first, or set zFactor {} (right only near {place})",
+                    zfactor_text(fit)
+                )
+            } else {
+                // The zFactor that fits is past what the parameter takes, so only projecting helps.
+                format!("{head}, so the result comes out {effect}; project the DEM to a local system first")
             }
         })
         .collect();
@@ -1866,7 +1874,7 @@ fn apply_function(
     core: Option<([usize; 4], bool)>,
 ) -> Result<Vec<f32>, String> {
     let band = band_of(p, r)?;
-    let zf = f(p, "zFactor").unwrap_or(1.0).clamp(0.0001, 100_000.0);
+    let zf = f(p, "zFactor").unwrap_or(1.0).clamp(ZFACTOR_RANGE.0, ZFACTOR_RANGE.1);
     let function = ps(p, "function").ok_or("function is required")?;
     // Whether this input holds cells outside its block's own (margins its neighbours read too,
     // for this step or a later one): a count over all of it is then at most so many.
