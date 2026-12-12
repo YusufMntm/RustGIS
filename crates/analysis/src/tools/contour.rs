@@ -417,14 +417,6 @@ struct Marched {
     squares: u64,
 }
 
-/// Cuts every square of the surface with each level that crosses it (looking at Cancel between rows
-/// and every few thousand segments within one).
-/// With `borders`, also lists the sides of the squares that have four values and no neighbour that has.
-fn march(s: &Surface<'_>, levels: &[f64], borders: bool, name: &str) -> Result<Marched, String> {
-    let kind = if borders { Kind::Polygons } else { Kind::Lines };
-    march_within(s, levels, borders, name, record_limit(kind))
-}
-
 /// The work units (see [`crate::control::Pace`]) a segment made by [`march_within`] counts.
 const SEGMENT_WORK: usize = 16;
 
@@ -445,7 +437,10 @@ fn add_border(sides: &mut Vec<Border>, side: Border, segments: usize, cap: usize
     Ok(())
 }
 
-/// [`march`] with the most records (segments and border sides together) it may hold.
+/// Cuts every square of the surface with each level that crosses it (looking at Cancel between rows
+/// and every few thousand segments within one), holding at most `cap` records (segments and border
+/// sides together).
+/// With `borders`, also lists the sides of the squares that have four values and no neighbour that has.
 fn march_within(s: &Surface<'_>, levels: &[f64], borders: bool, name: &str, cap: usize) -> Result<Marched, String> {
     let (w, h) = (s.w, s.h);
     let mut found = Marched { segs: vec![Vec::new(); levels.len()], borders: Vec::new(), unusable: 0, squares: 0 };
@@ -671,7 +666,15 @@ fn crossing_key(edge: u64, level: usize) -> u64 {
 /// crossing of the band's lower or upper level.
 ///
 /// Holds at most `room` pieces in all: a side that spans many levels makes a piece for each band.
-fn border_pieces(s: &Surface<'_>, borders: &[Border], levels: &[f64], room: usize, name: &str) -> Result<Vec<Vec<Piece>>, String> {
+/// `cap` is the run's whole limit, which a refusal names (`room` is what the march left of it).
+fn border_pieces(
+    s: &Surface<'_>,
+    borders: &[Border],
+    levels: &[f64],
+    room: usize,
+    cap: usize,
+    name: &str,
+) -> Result<Vec<Vec<Piece>>, String> {
     let mut by_band: Vec<Vec<Piece>> = vec![Vec::new(); levels.len() + 1];
     let (mut pace, mut held) = (crate::control::Pace::default(), 0usize);
     for side in borders {
@@ -683,7 +686,7 @@ fn border_pieces(s: &Surface<'_>, borders: &[Border], levels: &[f64], room: usiz
         for band in band_a.min(band_b)..=band_a.max(band_b) {
             held += 1;
             if held > room {
-                return Err(too_much(name, room, "pieces of band borders"));
+                return Err(too_much(name, cap, "segments, border sides and pieces of band borders"));
             }
             if pace.stop(1) {
                 return Err(crate::control::Cancelled.into());
@@ -1093,7 +1096,8 @@ fn band_polygons(s: &Surface<'_>, pieces: &[Piece], levels: &[f64]) -> Result<Ba
     broken += unplaced;
     // On the ground the area is the grid's times the pixel's (negative north up): a ring goes
     // anticlockwise there when the two have the same sign.
-    let ground = s.r.transform.pixel_width * s.r.transform.pixel_height;
+    // By the signs, not the product, which a tiny pixel size rounds to zero.
+    let ground = if (s.r.transform.pixel_width < 0.0) != (s.r.transform.pixel_height < 0.0) { -1.0 } else { 1.0 };
     let ring = |lp: &Loop, outer: bool| {
         let mut pts = world_ring(s, &lp.pts);
         // Outer rings anticlockwise on the ground, holes clockwise.
@@ -1167,9 +1171,11 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             plan.z_factor
         ));
     }
-    let marched = march(&surface, &levels, plan.kind == Kind::Polygons, name)?;
+    // Planned once, so the memory the march takes doesn't shrink the limit of the steps after it.
+    let cap = record_limit(plan.kind);
+    let marched = march_within(&surface, &levels, plan.kind == Kind::Polygons, name, cap)?;
     if plan.kind == Kind::Lines {
-        lines_within(&marched.segs, record_limit(Kind::Lines), name)?;
+        lines_within(&marched.segs, cap, name)?;
     }
     let (mut messages, mut losses) = (Vec::new(), Vec::new());
     let how = match &plan.spacing {
@@ -1188,7 +1194,8 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             let (mut count, mut left_out) = (0usize, 0usize);
             // The higher side is on the left of a line as the grid is drawn north up: on a raster
             // placed the other way round on one axis (rows going up, say) the line is turned back.
-            let mirrored = r.transform.pixel_width * r.transform.pixel_height > 0.0;
+            // By the signs, not the product, which a tiny pixel size rounds to zero.
+            let mirrored = (r.transform.pixel_width < 0.0) == (r.transform.pixel_height < 0.0);
             crate::control::begin(levels.len());
             for (at, (level, segs)) in levels.iter().zip(&marched.segs).enumerate() {
                 crate::control::check()?;
@@ -1231,8 +1238,8 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             // What the march holds (segments and border sides) and the pieces of the borders share one
             // limit: the pieces are charged as the records are.
             let held = marched.borders.len() + marched.segs.iter().map(Vec::len).sum::<usize>();
-            let room = record_limit(Kind::Polygons).saturating_sub(held);
-            let by_band = border_pieces(&surface, &marched.borders, &levels, room, name)?;
+            let room = cap.saturating_sub(held);
+            let by_band = border_pieces(&surface, &marched.borders, &levels, room, cap, name)?;
             let (mut bands, mut parts, mut flat, mut broken) = (0usize, 0usize, 0usize, 0usize);
             let (mut first_written, mut top_written) = (false, false);
             let count = by_band.len();
@@ -1827,12 +1834,12 @@ mod tests {
         let levels = [10.0, 20.0, 30.0];
         let found = march_within(&s, &levels, true, "dem", 1000).unwrap();
         // The two sides along the rows run from 0 to 100: a piece in each of 4 bands, twice.
-        let by_band = border_pieces(&s, &found.borders, &levels, 1000, "dem").unwrap();
+        let by_band = border_pieces(&s, &found.borders, &levels, 1000, 1000, "dem").unwrap();
         assert!(by_band.iter().all(|b| b.len() >= 2), "{:?}", by_band.iter().map(Vec::len).collect::<Vec<_>>());
         let total: usize = by_band.iter().map(Vec::len).sum();
-        let err = border_pieces(&s, &found.borders, &levels, total - 1, "dem").err().unwrap();
-        assert!(err.contains("pieces of band borders"), "{err}");
-        assert!(border_pieces(&s, &found.borders, &levels, total, "dem").is_ok());
+        let err = border_pieces(&s, &found.borders, &levels, total - 1, 5000, "dem").err().unwrap();
+        assert!(err.contains("more than 5000 segments, border sides and pieces of band borders"), "{err}");
+        assert!(border_pieces(&s, &found.borders, &levels, total, 5000, "dem").is_ok());
     }
 
     #[test]
@@ -2061,6 +2068,17 @@ mod tests {
         assert!(from.x < to.x, "{from:?} {to:?}");
         // Columns going west and rows going up: a turn half way round, not a mirror.
         let (from, to) = go(-10., 10., [0., 0., 10., 10.]);
+        assert!(from.x < to.x, "{from:?} {to:?}");
+        // Cells so small that the product of their sides rounds to zero: the signs still decide.
+        let tiny = |pixel_height: f64, rows: [f32; 4]| {
+            let transform = GeoTransform { origin_x: 0., origin_y: 0., pixel_width: 1e-170, pixel_height };
+            let r = Raster::new("dem", 2, 2, vec![rows.to_vec()], transform, Crs::Epsg(32723), None, ColorHint::Gray, "Float32").unwrap();
+            let line = lines(&contour(&r, serde_json::json!({"levels": [5]})).unwrap()).remove(0).1;
+            (line[0], line[line.len() - 1])
+        };
+        let (from, to) = tiny(-1e-170, [10., 10., 0., 0.]);
+        assert!(from.x < to.x, "{from:?} {to:?}");
+        let (from, to) = tiny(1e-170, [0., 0., 10., 10.]);
         assert!(from.x < to.x, "{from:?} {to:?}");
     }
 
