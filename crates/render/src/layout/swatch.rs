@@ -61,8 +61,11 @@ pub(super) fn swatch(
             }
             return;
         }
-        // No picture to cast them in: the swatch alone, as without them, and said.
-        crate::approximations::legend_shadow_left_out(&l.name, b.what());
+        // No picture to cast them in: the swatch alone, as without them, and said when they would
+        // show. A swatch that shows no ink casts no shadow, so none is lost.
+        if ink.is_some() && shows_ink((x, y, w, h), (lo, y, hi - lo, h), gt, (s, strokes, fills), (across, ppp * k)) {
+            crate::approximations::legend_shadow_left_out(&l.name, b.what());
+        }
     }
     if gt == GeometryType::Point {
         if !point_swatch(pm, (x, y, w, h), (s, &in_levels(l, strokes)), opacity, ppp * k)
@@ -219,7 +222,9 @@ fn stroke_ink(
         if !crate::line_markers::shows(m, c, w) {
             return None;
         }
-        let r = crate::line_markers::reach(std::slice::from_ref(&rustgis_map::LineStroke { offset: 0.0, ..*st }), w) * wppp;
+        // Each mark's outline is stroked at least `MIN_STROKE_PX` wide, however thin its width.
+        let r = crate::line_markers::reach(std::slice::from_ref(&rustgis_map::LineStroke { offset: 0.0, ..*st }), w) * wppp
+            + crate::MIN_STROKE_PX;
         if !r.is_finite() {
             return None;
         }
@@ -983,6 +988,43 @@ mod tests {
                 assert!(inked, "y={y} drawn, recorded {record}");
                 assert!(said.is_empty(), "y={y} drawn, recorded {record}: {said:?}");
             }
+        }
+    }
+
+    /// A swatch with a drop shadow whose picture can't be allocated says the shadow is left out
+    /// only when the swatch shows ink: a clear polygon casts none, so it says nothing, with memory
+    /// or without; a red one says so with `DroppedEffect`.
+    #[test]
+    fn a_clear_swatch_with_a_shadow_without_memory_says_nothing() {
+        use rustgis_data::{Dataset, loss::LossCode};
+        use rustgis_map::effects::DropShadow;
+        use rustgis_map::{Map, Rgba, Symbol};
+        let across = PatchSize { width: 16.0, height: 9.0, shape: LegendPatchShape::Rectangle };
+        let mut map = Map::new("Map");
+        let id = map.add_dataset(Dataset::new("Parks", GeometryType::Polygon, Vec::new()));
+        let mut l = map.layer(id).unwrap().clone();
+        l.shadow = Some(DropShadow { dx: 0.0, dy: 2.0, blur: 0.0, color: Rgba::rgb(0, 0, 0), opacity: 1.0 });
+        let clear = Rgba::new(0, 0, 0, 0);
+        let base = Symbol::default_for(GeometryType::Polygon, 0);
+        let run = |s: &Symbol, record: bool, fail: bool| {
+            let mut pm = if record { Canvas::recording(60, 40).unwrap() } else { Canvas::new(60, 40).unwrap() };
+            let _ = crate::approximations::take();
+            let _cap = fail.then(|| crate::canvas::SubLimit::set(0));
+            swatch(&mut pm, (10.0, 10.0, 16.0, 15.0), &l, (s, &[], &[]), 0.5, 1.0, (1.0, across, (0.0, 6.0)));
+            drop(_cap);
+            crate::approximations::take().into_iter().filter_map(|n| n.loss).collect::<Vec<_>>()
+        };
+        let clear_poly = Symbol { fill: clear, stroke: clear, ..base };
+        let red_poly = Symbol { fill: Rgba::rgb(200, 0, 0), stroke: clear, ..base };
+        for record in [false, true] {
+            for fail in [true, false] {
+                let said = run(&clear_poly, record, fail);
+                assert!(said.is_empty(), "clear, recorded {record}, failed {fail}: {said:?}");
+            }
+            let said = run(&red_poly, record, true);
+            assert!(said.contains(&LossCode::DroppedEffect), "red, recorded {record}: {said:?}");
+            let said = run(&red_poly, record, false);
+            assert!(said.is_empty(), "red drawn, recorded {record}: {said:?}");
         }
     }
 }
