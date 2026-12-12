@@ -99,3 +99,35 @@ fn stac_add_index_lists_cigreen_and_gemi_with_their_bands() {
     assert_eq!(crate::cmd::imagery::index_undefined("ndvi", 1, 2), None);
     assert!(crate::cmd::imagery::index_undefined_note("ci", 0).is_none());
 }
+
+#[test]
+fn cells_past_the_range_of_32_bit_floats_are_said_with_their_loss_code() {
+    // 3e38 / 0.001 is past the range of 32-bit floats: that cell has no value, and it is a coded loss, as in stac.addIndex.
+    let mut s = scene([0.001, 0.5, 0.25, 0.5], [3.0e38, 0.5, 0.5, 0.5]);
+    let (_, said) = indexed(&mut s, json!({"layer": "scene", "index": "ci", "green": 1, "nir": 2}));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].0.starts_with("scene_ci: 1 cell past the range of 32-bit floats"), "{said:?}");
+    assert_eq!(said[0].1, Some(LossCode::DroppedValue));
+    // Clean input says nothing.
+    let mut s = scene([0.1, 0.5, 0.25, 0.5], [0.5; 4]);
+    let (_, said) = indexed(&mut s, json!({"layer": "scene", "index": "ci", "green": 1, "nir": 2}));
+    assert!(said.is_empty(), "{said:?}");
+}
+
+#[test]
+fn an_index_with_no_value_in_any_cell_is_an_error_not_an_empty_layer() {
+    let layers = |s: &Session| s.map().layers.len();
+    // Green at or below 0 everywhere: CIgreen has no value anywhere.
+    let mut s = scene([-0.1; 4], [0.5; 4]);
+    let before = layers(&s);
+    let e = s.run("raster.index", &json!({"layer": "scene", "index": "ci", "green": 1, "nir": 2})).unwrap_err();
+    assert!(e.contains("no value in any cell") && e.contains("green"), "{e}");
+    assert_eq!(layers(&s), before);
+    // Red at or above 1 everywhere: the same for GEMI.
+    let mut s = scene([0.5; 4], [1.2; 4]);
+    let e = s.run("raster.index", &json!({"layer": "scene", "index": "gemi", "nir": 1, "red": 2})).unwrap_err();
+    assert!(e.contains("no value in any cell") && e.contains("red"), "{e}");
+    // One cell with a value is a result.
+    let mut s = scene([-0.1, -0.1, -0.1, 0.1], [0.5; 4]);
+    assert!(s.run("raster.index", &json!({"layer": "scene", "index": "ci", "green": 1, "nir": 2})).is_ok());
+}

@@ -1354,7 +1354,8 @@ pub(crate) fn change_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
     if !matches!(method.as_str(), "difference" | "ratio" | "percent") {
         return Err(format!("unknown method '{method}'"));
     }
-    let band = uint(p, "band").unwrap_or(1).saturating_sub(1) as usize;
+    // One that isn't a whole number from 1 to the bands is refused, not read as band 1 (#4221).
+    let band = super::raster::band(p, "band", a.held()).map_err(|e| format!("{}: {e}", a.held().name))?.unwrap_or(0);
     a.held().bands.get(band).ok_or("no such band")?;
     bfr.held().bands.get(band).ok_or_else(|| format!("{} has no band {}", bfr.held().name, band + 1))?;
     let out_name = name(p, format!("{}_change", a.held().name))?;
@@ -1861,50 +1862,94 @@ fn index_cells(r: &Raster, idx: &str, expr: &str, green: u64, red: u64) -> Resul
     }
 }
 
-/// What to say once an index is made: the cells past the range of 32-bit floats and those left
-/// without a value where it is undefined, each by the output's name.
-fn index_notes(idx: &str, out: &str, past: usize, undefined: usize) -> super::workflows::Then {
-    let past: Vec<String> = rasterops::past_f32_note(past).map(|n| format!("{out}: {n}")).into_iter().collect();
-    let said = index_undefined_note(idx, undefined).map(|n| n.prefixed(out));
-    let plain = super::workflows::notices(past);
-    Box::new(move |s: &mut Session, v: &mut Value| {
-        plain(s, v);
-        if let Some(note) = said {
+/// What to say once an index is made: a band left aside (`aside`), the cells past the range of
+/// 32-bit floats (a loss, as `stac.addIndex` says it) and those left without a value where it is
+/// undefined, each by the output's name.
+fn index_notes(idx: &str, out: &str, aside: Option<String>, past: usize, undefined: usize) -> super::workflows::Then {
+    use rustgis_data::loss::{LossCode, Note};
+    let aside = aside.map(|a| format!("{out}: {a}"));
+    let notes: Vec<Note> = rasterops::past_f32_note(past)
+        .map(|n| Note::loss(LossCode::DroppedValue, n).prefixed(out))
+        .into_iter()
+        .chain(index_undefined_note(idx, undefined).map(|n| n.prefixed(out)))
+        .collect();
+    Box::new(move |s: &mut Session, _: &mut Value| {
+        if let Some(a) = aside {
+            s.notify(a, false);
+        }
+        for note in notes {
             s.say(note);
         }
     })
 }
 
+/// The refusal of an index that is undefined in places and has no value in any cell.
+fn no_value(idx: &str) -> String {
+    let why = match idx {
+        "gemi" => "red is 1 or above everywhere (GEMI divides by 1 minus red, and needs reflectance from 0 to 1)",
+        _ => "green is 0 or below everywhere (CIgreen divides by green)",
+    };
+    format!("the {idx} index has no value in any cell: {why}, so it can't be worked out")
+}
+
 /// What a spectral index reads of the session, and the work that makes it.
 pub(crate) fn index_work(s: &Session, p: &Value) -> Result<super::workflows::Work, String> {
     let r = input(s, p)?;
-    let bn = |k: &str, d: u64| uint(p, k).unwrap_or(d);
-    let (blue, green, red, nir, swir) = (bn("blue", 1), bn("green", 2), bn("red", 3), bn("nir", 4), bn("swir", 5));
     let idx = ps(p, "index").ok_or("index is required")?.to_string();
+    // A band the index reads that isn't a whole number from 1 is refused, not read as the default
+    // (#4221); one it doesn't read is left aside, with a notice unless it is its own default (the
+    // desktop sends all five). With each key at its own default (1 to 5), the expression names the
+    // bands it reads.
+    let reads = index_expression(&idx, 1, 2, 3, 4, 5)?;
+    let read = |d: u64| reads.contains(&format!("b{d}"));
+    let bn = |k: &str, d: u64| if read(d) { super::raster::band_number(p, k, d) } else { Ok(d) };
+    let (blue, green, red, nir, swir) = (bn("blue", 1)?, bn("green", 2)?, bn("red", 3)?, bn("nir", 4)?, bn("swir", 5)?);
+    let unread: Vec<&str> = [("blue", 1), ("green", 2), ("red", 3), ("nir", 4), ("swir", 5)]
+        .into_iter()
+        .filter(|(k, d)| !read(*d) && p.get(*k).is_some_and(|v| !v.is_null()) && f(p, k) != Some(*d as f64))
+        .map(|(k, _)| k)
+        .collect();
+    let aside = (!unread.is_empty()).then(|| {
+        let it = if unread.len() == 1 { "it" } else { "them" };
+        format!("{} left aside: the {} index doesn't read {it}", unread.join(", "), idx.to_uppercase())
+    });
     let expr = index_expression(&idx, blue, green, red, nir, swir)?;
     let out = name(p, format!("{}_{idx}", r.held().name))?;
+    // An index that is undefined in places ([`index_undefined`]) and has no value anywhere is no result.
+    let guarded = index_undefined(&idx, green, red).is_some();
     // A file too large to read whole at its full size: a block at a time (#2865).
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(blocks) = super::in_blocks::plan(s, &r, &out)? {
         return Ok(Box::new(move || {
             // Cells past the range of 32-bit floats, and cells where the index is undefined, added up over the blocks and said once.
             let (past, undefined) = (std::cell::Cell::new(0usize), std::cell::Cell::new(0usize));
+            // Whether any block has a cell with a value: the result is judged whole, not block by block.
+            let any = std::cell::Cell::new(false);
             let made = blocks.run(
                 |block, _| {
                     let (cells, n, u) = index_cells(block, &idx, &expr, green, red)?;
                     past.set(past.get().saturating_add(n));
                     undefined.set(undefined.get().saturating_add(u));
+                    if guarded && !any.get() && rasterops::has_values(&cells, block.width as usize)? {
+                        any.set(true);
+                    }
                     Ok(cells)
                 },
                 super::in_blocks::Shape::default(),
             )?;
-            Ok(super::workflows::also(made, index_notes(&idx, &out, past.get(), undefined.get())))
+            if guarded && !any.get() {
+                return Err(no_value(&idx));
+            }
+            Ok(super::workflows::also(made, index_notes(&idx, &out, aside, past.get(), undefined.get())))
         }));
     }
     Ok(Box::new(move || {
         let r = r.read()?;
         let (cells, past, undefined) = index_cells(&r, &idx, &expr, green, red)?;
-        super::workflows::made_then(rasterops::derive(&r, &out, vec![cells])?, None, Some(index_notes(&idx, &out, past, undefined)))
+        if guarded && !rasterops::has_values(&cells, r.width as usize)? {
+            return Err(no_value(&idx));
+        }
+        super::workflows::made_then(rasterops::derive(&r, &out, vec![cells])?, None, Some(index_notes(&idx, &out, aside, past, undefined)))
     }))
 }
 

@@ -3272,7 +3272,7 @@ mod tests {
         let mut app = RustGisApp::with_sample();
         assert!(indices_offered(&stac::bands::bands(&scene(&["red", "green", "blue"]))).is_empty(), "no near infrared, no index");
         let some = indices_offered(&stac::bands::bands(&scene(&["red", "nir"])));
-        assert_eq!(some.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ["ndvi", "savi"]);
+        assert_eq!(some.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ["ndvi", "savi", "gemi"]);
         let layers = app.session.map().layers.len();
         add_item_index(&mut app, &scene(&["red", "nir"]), "ndvi");
         assert!(app.workflow.job.is_some() && app.workflow.error.is_none(), "{:?}", app.workflow.error);

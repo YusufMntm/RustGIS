@@ -263,17 +263,13 @@ mod desktop {
                 Some(undefined) => rustgis_analysis::rasterops::band_math_guarded(&stacked, &expr, undefined)?,
                 None => rustgis_analysis::rasterops::band_math_reported(&stacked, &expr).map(|(band, past)| (band, past, 0))?,
             };
-            notes.extend(super::super::imagery::index_undefined_note(index_id, left));
+            let undefined_note = super::super::imagery::index_undefined_note(index_id, left);
+            let left_why = undefined_note.as_ref().map(|n| n.text.clone());
+            notes.extend(undefined_note);
             notes.extend(rustgis_analysis::rasterops::past_f32_note(past).map(|note| Note::loss(LossCode::DroppedValue, note)));
             // An index with no value anywhere (every cell 0 / 0, say) is no result: an error, not an empty layer.
             if !rustgis_analysis::rasterops::has_values(&band, stacked.width as usize)? {
-                // A formula can be undefined by itself (a division by `red - red`): the bands aren't blamed.
-                if own_formula {
-                    return Err(format!(
-                        "{called} gives no finite value in any cell: check the formula, and that its bands have values here"
-                    ));
-                }
-                return Err(format!("{called} has no value in any cell: its bands are zero or empty here, so it can't be worked out"));
+                return Err(no_value_error(&called, own_formula, left_why));
             }
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let raster = rustgis_analysis::rasterops::derive(&stacked, &name, vec![band])?;
@@ -287,6 +283,19 @@ mod desktop {
                 layer.style.stretch = Stretch::Custom { min, max, bands: None };
             })
         }))
+    }
+
+    /// What an index with no value in any cell says: a formula can be undefined by itself (a division by
+    /// `red - red`), so its bands aren't blamed; an index left without a value where it is undefined
+    /// says those cells (`why`, with their count); any other, that its bands are zero or empty.
+    pub(super) fn no_value_error(called: &str, own_formula: bool, why: Option<String>) -> String {
+        if own_formula {
+            return format!("{called} gives no finite value in any cell: check the formula, and that its bands have values here");
+        }
+        match why {
+            Some(why) => format!("{called} has no value in any cell: {why}, so it can't be worked out"),
+            None => format!("{called} has no value in any cell: its bands are zero or empty here, so it can't be worked out"),
+        }
     }
 
     /// The colours an index is drawn in and the values they run between (low to high): greens for
@@ -805,6 +814,15 @@ mod desktop {
 #[expect(clippy::unwrap_used, reason = "a test module gated on more than `test`, which clippy's allow-unwrap-in-tests does not see")]
 mod tests {
     #[test]
+    fn an_index_with_every_cell_excluded_says_why_and_other_empty_results_keep_their_words() {
+        let why = crate::cmd::imagery::index_undefined_note("gemi", 4).map(|n| n.text);
+        let e = no_value_error("the gemi index", false, why);
+        assert!(e.contains("4 cells where red is 1 or above") && !e.contains("zero or empty"), "{e}");
+        assert!(no_value_error("the ndvi index", false, None).contains("zero or empty"));
+        assert!(no_value_error("the formula", true, None).contains("check the formula"));
+    }
+
+    #[test]
     fn a_formulas_default_layer_name_is_never_cut() {
         assert_eq!(formula_name("scene", "nir * 2"), "scene nir * 2");
         assert_eq!(formula_name("scene", &"nir+".repeat(60)), "scene custom index");
@@ -825,7 +843,7 @@ mod tests {
         assert!(Budget::new(16, usize::MAX - 1).admit(u64::MAX, 16).is_err());
     }
 
-    use super::desktop::{Budget, auto_cell, formula_name, index_look, note_kind, read_windows, stack};
+    use super::desktop::{Budget, auto_cell, formula_name, index_look, no_value_error, note_kind, read_windows, stack};
     use crate::render::rustgis_tiles::stac::bands::Band;
     use rustgis_data::loss::{LossCode, Note};
     use rustgis_data::raster::{ColorHint, GeoTransform, Raster, crs::Crs};
