@@ -3169,10 +3169,26 @@ fn local_path(rl: &RasterLayer) -> Option<&str> {
     rl.path.as_deref().filter(|p| !rl.in_place && !p.contains("://"))
 }
 
+/// The header of the TIFF at `path` on this computer ([`raster::geotiff::stored_at`]); none in the
+/// browser, which has no files to read by path.
+fn stored_on_disk(path: &str) -> Option<raster::geotiff::Stored> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        raster::geotiff::stored_at(Path::new(path))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// How the layer's file is stored, for `raster.info`: its format, its compression and overviews
 /// where the file is a TIFF whose header reads, the format's name alone for another file. Null for
-/// a layer with no file (a computed one).
-fn stored_file(rl: &RasterLayer, r: &Raster) -> Value {
+/// a layer with no file (a computed one). A file on this computer is read only for the user's own
+/// commands (`user`): outside them `source` isn't given either, and the read would reach files the
+/// caller wasn't granted.
+fn stored_file(rl: &RasterLayer, user: bool) -> Value {
     // A computed layer holds the GeoTIFF it was written as and has a file name to export under, but no file of its own.
     if rl.written_file().is_some() {
         return Value::Null;
@@ -3180,34 +3196,40 @@ fn stored_file(rl: &RasterLayer, r: &Raster) -> Value {
     // Only a path or embedded bytes make a file.
     let Some(name) = rl.path.as_deref().or(rl.file_name.as_deref().filter(|_| rl.embedded.is_some())) else { return Value::Null };
     let ext = file_extension(name);
-    let stored = if !matches!(ext.as_str(), "tif" | "tiff") {
-        None
-    } else if let (None, Some(bytes)) = (&rl.path, &rl.embedded) {
-        raster::geotiff::stored_as(std::io::Cursor::new(bytes.as_slice()))
+    let format = (!ext.is_empty()).then(|| format_name(&ext));
+    if !matches!(ext.as_str(), "tif" | "tiff") {
+        return json!({"format": format, "compression": null, "overviews": null});
+    }
+    let local = local_path(rl).filter(|_| user && !cfg!(target_arch = "wasm32"));
+    let (stored, unread) = if let (None, Some(bytes)) = (&rl.path, &rl.embedded) {
+        (raster::geotiff::stored_as(std::io::Cursor::new(bytes.as_slice())), "its header couldn't be read")
+    } else if let Some(path) = local {
+        (stored_on_disk(path), "its header couldn't be read")
+    } else if local_path(rl).is_some() && !cfg!(target_arch = "wasm32") {
+        (None, "a file on this computer is read only for the app's own commands, not for the Assistant, MCP or a plugin")
     } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            local_path(rl).and_then(|p| raster::geotiff::stored_at(Path::new(p)))
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            None
-        }
+        (None, "the header of a web address or of a file read in place isn't fetched for this")
     };
+    // Looked for even when the file's own header doesn't read.
+    let external = local.map_or(Value::Null, external_overviews);
     match stored {
         Some(stored) => {
-            let external = local_path(rl).map_or(Value::Null, external_overviews);
             let mut overviews = json!({"internal": stored.overviews, "external": external});
             if !stored.complete {
                 overviews["note"] = json!("counted only up to the file's 64th image, or one that couldn't be read: it may hold more");
             }
             json!({
-                "format": if r.georeferenced { "GeoTIFF" } else { "TIFF" },
+                "format": if stored.geo { "GeoTIFF" } else { "TIFF" },
                 "compression": stored.compression,
                 "overviews": overviews,
             })
         }
-        None => json!({"format": (!ext.is_empty()).then(|| format_name(&ext)), "compression": null, "overviews": null}),
+        None => json!({
+            "format": format,
+            "compression": null,
+            "overviews": (!external.is_null()).then(|| json!({"internal": null, "external": external})),
+            "note": unread,
+        }),
     }
 }
 
@@ -3222,14 +3244,6 @@ fn file_extension(name: &str) -> String {
         .map(|e| e.to_string_lossy().to_lowercase())
         .filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
         .unwrap_or_default()
-}
-
-/// Whether `raster.info` reads files on this computer for the layer: the header of its local
-/// TIFF and an `.ovr` beside it ([`stored_file`]), so its policy reach includes files.
-pub(crate) fn info_reads_files(rl: &RasterLayer) -> bool {
-    !cfg!(target_arch = "wasm32")
-        && rl.written_file().is_none()
-        && local_path(rl).is_some_and(|p| matches!(file_extension(p).as_str(), "tif" | "tiff"))
 }
 
 fn info(s: &mut Session, p: &Value) -> CmdResult {
@@ -3270,7 +3284,7 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
         "extentInCrs": placed.then(|| json!({"xmin": x.0.min(x.1), "ymin": y.0.min(y.1), "xmax": x.0.max(x.1), "ymax": y.0.max(y.1), "unit": unit})),
         "cellSizeUnit": placed.then_some(unit),
         "cellSizeText": placed.then(|| format!("{} × {}{}{symbol}", twelve(cx), twelve(cy), if symbol == "°" { "" } else { " " })),
-        "file": stored_file(rl, &r),
+        "file": stored_file(rl, s.policy_user()),
     }))
 }
 

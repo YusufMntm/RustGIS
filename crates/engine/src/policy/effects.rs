@@ -194,10 +194,6 @@ pub(super) fn command(s: &crate::cmd::InputContext<'_>, spec: &CommandSpec, para
     {
         effects = effects.with(if crate::render::rustgis_tiles::cog::is_local_file(path) { Effect::Files } else { Effect::Network });
     }
-    // Raster Information reads its local TIFF's header and looks for an `.ovr` beside it (#4229).
-    if spec.id == "raster.info" && layer.and_then(|l| l.raster.as_ref()).is_some_and(crate::cmd::raster::info_reads_files) {
-        effects = effects.with(Effect::Files);
-    }
     if spec.id == "layer.loadAll"
         && let Some(source) = layer.and_then(|layer| layer.source.as_ref())
     {
@@ -295,33 +291,6 @@ mod identify_tests {
             let remote = path.starts_with("http");
             assert_eq!(reach.contains(Effect::Network), remote, "{path}: {reach:?}");
             assert_eq!(reach.contains(Effect::Files), !remote, "{path}: {reach:?}");
-        }
-    }
-
-    /// #4229: Raster Information reads a local TIFF's header, so it reaches files for one; not for
-    /// a web address, a layer read in place or another format.
-    #[test]
-    fn raster_info_reaches_files_for_a_local_tiff_only() {
-        use crate::cmd::InputSource;
-        use crate::policy::Effect;
-        let mut s = point_session();
-        let id = s.map().layer_by_name("pixel").unwrap().id;
-        let reach = |s: &crate::Session, path: &str, in_place: bool| {
-            let rl = s.map().layer(id).unwrap().raster.as_ref().unwrap();
-            assert_eq!(rl.path.as_deref(), Some(path));
-            assert_eq!(rl.in_place, in_place);
-            super::command(&s.input_context(), s.registry.get("raster.info").unwrap(), &json!({}), s.map().layer(id))
-                .contains(Effect::Files)
-        };
-        for (path, in_place, files) in [
-            ("/point.tif", false, true),
-            ("/point.tif", true, false),
-            ("/point.asc", false, false),
-            ("https://info.example/image.tif", false, false),
-        ] {
-            let rl = s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
-            (rl.path, rl.in_place) = (Some(path.into()), in_place);
-            assert_eq!(reach(&s, path, in_place), files, "{path}, in place {in_place}");
         }
     }
 

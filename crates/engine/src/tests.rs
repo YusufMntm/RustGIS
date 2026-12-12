@@ -5646,6 +5646,12 @@ fn raster_info_reports_the_stretch_the_extent_in_its_system_and_the_file() {
     std::fs::write(&ovr, std::fs::read(&geo).unwrap()).unwrap();
     let info = s.run("raster.info", &json!({"layer": "geo"})).unwrap();
     assert_eq!(info["file"]["overviews"]["external"], json!({"path": "geo.tif.ovr", "levels": 1, "read": false}), "{info}");
+    // Outside the user's own commands the file isn't read, and that is said; nothing of it is named.
+    let narrow = crate::policy::Narrow::Item { kind: "task", name: "item".into() };
+    let item = s.narrowed(narrow, |s| s.run("raster.info", &json!({"layer": "geo"}))).unwrap().unwrap();
+    assert!(item["file"]["compression"].is_null() && item["file"]["overviews"].is_null(), "{item}");
+    assert!(item["file"]["note"].as_str().is_some_and(|n| n.contains("app's own commands")), "{item}");
+    assert!(!item.to_string().contains("geo.tif"), "{item}");
     // A cloud-optimised GeoTIFF has its overviews inside: one large enough to have some.
     let big = {
         use rustgis_data::raster::{ColorHint, Raster, geotiff};

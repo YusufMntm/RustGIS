@@ -1998,8 +1998,12 @@ fn read_sparse_limited(parts: &Sparse, name: &str, max: usize) -> Result<Partial
 /// of the file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stored {
-    /// The first image's compression, by name (`LZW`, `Deflate`, `None`, …).
+    /// The first image's compression, by name (`LZW`, `Deflate`, `None`, …), `unknown` when its
+    /// tag is there but can't be read.
     pub compression: String,
+    /// Whether the first image holds GeoTIFF keys (a GeoKeyDirectory tag): a GeoTIFF, not a TIFF
+    /// placed by a world file.
+    pub geo: bool,
     /// The images after the first that are marked reduced-resolution (NewSubfileType bit 1) and
     /// are smaller than it, mask images left out: its internal overviews. The smaller pages of a
     /// multi-page TIFF aren't overviews.
@@ -2032,7 +2036,12 @@ fn compression_name(code: u16) -> String {
 /// pages costs a bounded read.
 pub fn stored_as<R: Read + Seek>(input: R) -> Option<Stored> {
     let mut dec = Decoder::new(input).ok()?.with_limits(limits());
-    let compression = compression_name(dec.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten().unwrap_or(1));
+    // No tag means none, as the TIFF specification says; a tag that can't be read is unknown.
+    let compression = match dec.find_tag_unsigned::<u16>(Tag::Compression) {
+        Ok(code) => compression_name(code.unwrap_or(1)),
+        Err(_) => "unknown".into(),
+    };
+    let geo = dec.find_tag(Tag::GeoKeyDirectoryTag).ok().flatten().is_some();
     let (w, h) = dec.dimensions().ok()?;
     let (mut images, mut overviews, mut failed) = (1, 0, false);
     for _ in 1..MAX_IFDS {
@@ -2055,7 +2064,7 @@ pub fn stored_as<R: Read + Seek>(input: R) -> Option<Stored> {
     }
     // Every image was looked at when none failed and none is left past the last one allowed.
     let complete = !failed && !dec.more_images();
-    Some(Stored { compression, overviews, images, complete })
+    Some(Stored { compression, geo, overviews, images, complete })
 }
 
 /// [`stored_as`] of a file (opened as every read of a file is, so a run's guard applies).
@@ -6520,6 +6529,7 @@ mod tests {
         };
         let lzw = stored(Compression::Lzw, &[(16, 0), (8, 1), (4, 1)]).unwrap();
         assert_eq!((lzw.compression.as_str(), lzw.overviews, lzw.images, lzw.complete), ("LZW", 2, 3, true));
+        assert!(!lzw.geo, "no GeoTIFF keys");
         let plain = stored(Compression::Uncompressed, &[(16, 0)]).unwrap();
         assert_eq!((plain.compression.as_str(), plain.overviews, plain.images), ("None", 0, 1));
         let deflate = stored(Compression::Deflate(Default::default()), &[(16, 0), (8, 1), (16, 4)]).unwrap();
