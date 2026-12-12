@@ -12764,6 +12764,9 @@ fn complete(map: &mut Map, view: &View, record: bool, failed_source: &mut Option
 fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut Option<u64>, env: &Env) -> Option<Rendered> {
     // What had come when it drew: what lands meanwhile is news to the wait.
     let mut drawn_at = rustgis_tiles::cache::generation();
+    // Elevation tiles that couldn't be read are the last pass's to count (a tile on its way in an
+    // earlier one may fail too), unless a frame before this one said them already.
+    let terrain_tiles_said = approximations::terrain_tiles_kept();
     let mut r = render_cpu(map, view, true, record, failed_source, env)?;
     if NO_TILE_WAIT.with(std::cell::Cell::get) {
         return Some(r);
@@ -12789,6 +12792,9 @@ fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut
         SHADOWS_TO_COME.with(|c| c.set(false));
         TURNS_TO_COME.with(|c| c.set(false));
         take_shadow_notices();
+        if !terrain_tiles_said {
+            approximations::forget_terrain_tiles();
+        }
         r = render_cpu(map, view, true, record, failed_source, env)?;
     }
     Some(r)
@@ -18122,6 +18128,53 @@ mod tests {
         assert_eq!(&later[0].0, key);
         let read = said("https://tiles.test/red/terrain/{z}/{x}/{y}.png", &view_at(-0.6));
         assert!(read.is_empty(), "{read:?}");
+    }
+
+    /// An export draws again while elevation tiles are on their way: one that fails after its
+    /// first pass is counted with the rest, so it says the count of the pass it keeps, not the
+    /// first one's.
+    #[test]
+    fn an_export_counts_an_elevation_tile_that_failed_after_its_first_pass() {
+        crate::tiles::tests::serve();
+        let center = lonlat_to_merc(Coord::new(0.0, -0.6));
+        let view = View {
+            width: 200.0,
+            height: 150.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center, res: 600.0, bearing: 0.0, pitch: 65.0 },
+            sky: false,
+        };
+        let said = |url: &str| {
+            let mut m = Map::new("Map");
+            m.basemap = rustgis_map::Basemap::Blank;
+            m.view.terrain = Some(rustgis_map::view::Terrain {
+                source: rustgis_map::view::TerrainSource::Tiles {
+                    url: url.into(),
+                    encoding: rustgis_map::view::TerrainEncoding::Terrarium,
+                },
+                exaggeration: 1.0,
+                block: None,
+                water: None,
+            });
+            let (r, said) = shadows_said(|| render_complete(&mut m, &view));
+            assert!(r.is_some());
+            said.notices.into_iter().filter(|n| n.text.contains("elevation tile")).map(|n| n.text).collect::<Vec<_>>()
+        };
+        let all = said("https://tiles.test/gone/all/{z}/{x}/{y}.png");
+        assert_eq!(all.len(), 1, "{all:?}");
+        // The view's detail zoom is 6 (see `Ground::heights_of`); the tile under its centre is held
+        // on its way through the first pass, then fails.
+        let half = std::f64::consts::PI * rustgis_geom::MERCATOR_R;
+        let (x, y) = (((center.x + half) / (2.0 * half) * 64.0).floor(), ((half - center.y) / (2.0 * half) * 64.0).floor());
+        let fetch = crate::tiles::tests::hold_fetch(&format!("https://tiles.test/gone/late/6/{x}/{y}.png"));
+        let answer = std::thread::spawn(move || {
+            let done = fetch.recv_timeout(std::time::Duration::from_secs(30)).expect("the centre tile is asked for");
+            std::thread::sleep(std::time::Duration::from_millis(300)); // test-wait: the first pass draws with the tile still on its way
+            done(Err("http status: 404".into()));
+        });
+        let late = said("https://tiles.test/gone/late/{z}/{x}/{y}.png");
+        answer.join().unwrap();
+        assert_eq!(late, all);
     }
 
     #[test]

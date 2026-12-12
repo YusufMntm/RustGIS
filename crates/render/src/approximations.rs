@@ -943,7 +943,22 @@ pub(crate) fn terrain_tiles_failed_text(n: usize) -> String {
 /// kind, so panning over other failing tiles is not a new notice each frame; it keeps the count
 /// it was first noted with.
 pub(crate) fn terrain_tiles_failed(text: String) {
-    note_loss("\0terrain tiles".to_string(), LossCode::ApproximatedTerrainTiles, text);
+    note_loss(TERRAIN_TILES.to_string(), LossCode::ApproximatedTerrainTiles, text);
+}
+
+/// The kind of the one notice of elevation tiles that couldn't be read ([`terrain_tiles_failed`]).
+const TERRAIN_TILES: &str = "\0terrain tiles";
+
+/// Whether this thread keeps the notice of elevation tiles that couldn't be read already.
+pub(crate) fn terrain_tiles_kept() -> bool {
+    SAID.with_borrow(|s| s.iter().any(|(key, _)| key == TERRAIN_TILES))
+}
+
+/// Forgets the notice of elevation tiles that couldn't be read, for a frame drawn again until its
+/// tiles have come: its last pass says the count it drew (`complete_passes`), not its first, which
+/// had tiles still on their way that may fail too.
+pub(crate) fn forget_terrain_tiles() {
+    SAID.with_borrow_mut(|s| s.retain(|(key, _)| key != TERRAIN_TILES));
 }
 
 /// Notes [`ground_without_height_text`].
