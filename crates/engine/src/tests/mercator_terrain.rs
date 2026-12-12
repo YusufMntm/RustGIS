@@ -90,7 +90,7 @@ fn longer_cells_say_slopes_come_out_too_steep() {
     let notes = said(mercator_at(crs, 30.0), json!({"layer": "dem", "function": "slope", "name": "out"}));
     let found = cell_scale_notes(&notes);
     assert_eq!(found.len(), 1, "{notes:?}");
-    assert!(found[0].contains("about 1.73 times") && found[0].contains("too steep") && found[0].contains("zFactor 0.58"), "{}", found[0]);
+    assert!(found[0].contains("about 1.73 times") && found[0].contains("too steep") && found[0].contains("zFactor 0.577"), "{}", found[0]);
     // A scale factor below 1 on the equator gives the same direction.
     let crs = Crs::parse("+proj=merc +k_0=0.9 +datum=WGS84 +units=m +no_defs").unwrap();
     let notes = said(mercator_at(crs, 0.0), json!({"layer": "dem", "function": "hillshade", "name": "out"}));
@@ -157,4 +157,32 @@ fn world_mercator_says_so_too() {
     let notes = said(dem("dem3395", Crs::Epsg(3395), gt), json!({"layer": "dem3395", "function": "slope", "name": "out"}));
     let text = notes.iter().find(|(_, loss)| *loss == Some(LossCode::ApproximatedCellScale)).map(|(t, _)| t.clone()).unwrap_or_default();
     assert!(text.contains("about 0.50 times") && text.contains("60.0° N") && text.contains("zFactor 2.00"), "{text}");
+}
+
+#[test]
+fn repeated_identical_terrain_steps_are_each_counted() {
+    for function in ["slope", "hillshade"] {
+        let steps = json!([{"function": function}, {"function": function, "azimuth": 90.0}]);
+        let mut s = Session::new(Project::default());
+        s.map_mut().add_raster("dem3857", rustgis_map::raster::RasterLayer::from_path(mercator(), "dem.tif"));
+        let mark = s.notice_mark();
+        s.run("raster.functionChain", &json!({"layer": "dem3857", "steps": steps, "name": "out"})).unwrap();
+        let all: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss)).collect();
+        let found = cell_scale_notes(&all);
+        assert_eq!(found.len(), 1, "{function}: {all:?}");
+        assert!(found[0].contains("2 terrain steps"), "{function}: {}", found[0]);
+    }
+}
+
+#[test]
+fn a_small_zfactor_recommendation_keeps_its_digits() {
+    // Cells 1000 times as long on the ground: the fitting factor is 0.001, not 0.00.
+    let crs = Crs::parse("+proj=merc +k_0=0.001 +datum=WGS84 +units=m +no_defs").unwrap();
+    let notes = said(mercator_at(crs, 0.0), json!({"layer": "dem", "function": "slope", "name": "out"}));
+    let found = cell_scale_notes(&notes);
+    assert_eq!(found.len(), 1, "{notes:?}");
+    assert!(found[0].contains("zFactor 0.00100"), "{}", found[0]);
+    let crs = Crs::parse("+proj=merc +k_0=0.9 +datum=WGS84 +units=m +no_defs").unwrap();
+    let notes = said(mercator_at(crs, 0.0), json!({"layer": "dem", "function": "slope", "name": "out"}));
+    assert!(cell_scale_notes(&notes)[0].contains("zFactor 0.900"), "{notes:?}");
 }

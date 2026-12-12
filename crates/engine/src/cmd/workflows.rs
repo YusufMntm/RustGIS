@@ -611,8 +611,9 @@ fn installed(mut layer: rustgis_map::RasterLayer, dest: &std::path::Path) -> rus
 #[derive(Default)]
 struct Remaps {
     terrain: Vec<(String, rasterops::TerrainEdges)>,
-    /// Each terrain step on a Mercator raster ([`mercator_cell_scale`]), once; one notice says them all.
-    cell_scale: Vec<CellScale>,
+    /// Each terrain step on a Mercator raster ([`mercator_cell_scale`]), with how many steps were
+    /// the same; one notice says them all.
+    cell_scale: Vec<(CellScale, usize)>,
     empty: Vec<(String, f64, f64)>,
     emptied: Option<String>,
     /// Each raster whose cells came out past the range of 32-bit floats, with how many, and
@@ -692,16 +693,24 @@ fn mercator_cell_scale(r: &Raster, function: &str, zf: f64, ground: Option<&rust
     Some(CellScale { raster: r.name.clone(), crs: r.crs.label(), function: function.to_string(), scale, place, zf })
 }
 
+/// A Z factor with at least three significant figures (`1.28`, `0.580`, `0.00100`), so a small
+/// one isn't rounded away.
+fn zfactor_text(zf: f64) -> String {
+    let decimals = if zf.is_finite() && zf > 0.0 && zf < 100.0 { (2.0 - zf.log10().floor()).clamp(2.0, 12.0) as usize } else { 2 };
+    format!("{zf:.decimals$}")
+}
+
 /// The one notice for every step in `steps`, with how many: each raster and function, the factor,
 /// and the Z factor that fits where it applies (a `zFactor` of 1 only; another one may already
 /// make up for it).
-fn cell_scale_note(steps: &[CellScale]) -> Option<String> {
+fn cell_scale_note(steps: &[(CellScale, usize)]) -> Option<String> {
     if steps.is_empty() {
         return None;
     }
+    let total: usize = steps.iter().map(|(_, n)| *n).sum();
     let items: Vec<String> = steps
         .iter()
-        .map(|c| {
+        .map(|(c, _)| {
             let (what, flat, steep) =
                 if c.function == "hillshade" { ("hillshade", "shaded too flat", "shaded too steep") } else { ("slope", "too low", "too steep") };
             let (place, scale) = (&c.place, c.scale);
@@ -709,8 +718,8 @@ fn cell_scale_note(steps: &[CellScale]) -> Option<String> {
             let head = format!("{} ({what}): {} cells are about {scale:.2} times as long on the ground here ({place})", c.raster, c.crs);
             if (c.zf - 1.0).abs() < 1e-9 {
                 format!(
-                    "{head}, so the result comes out {effect}; project the DEM to a local system first, or set zFactor {:.2} (right only near {place})",
-                    1.0 / scale
+                    "{head}, so the result comes out {effect}; project the DEM to a local system first, or set zFactor {} (right only near {place})",
+                    zfactor_text(1.0 / scale)
                 )
             } else {
                 format!(
@@ -722,8 +731,8 @@ fn cell_scale_note(steps: &[CellScale]) -> Option<String> {
         .collect();
     Some(format!(
         "{} terrain step{} took a Mercator elevation model's cells as stored, not as long as they are on the ground: {}",
-        items.len(),
-        if items.len() == 1 { "" } else { "s" },
+        total,
+        if total == 1 { "" } else { "s" },
         items.join("; ")
     ))
 }
@@ -1888,9 +1897,12 @@ fn apply_function(
         remaps.terrain.push((format!("{} ({function})", r.name), edges));
         if function != "aspect"
             && let Some(note) = mercator_cell_scale(r, function, zf, ground)
-            && !remaps.cell_scale.contains(&note)
         {
-            remaps.cell_scale.push(note);
+            // Every step counts, also one the same as an earlier step of the chain.
+            match remaps.cell_scale.iter_mut().find(|(c, _)| *c == note) {
+                Some((_, n)) => *n = n.saturating_add(1),
+                None => remaps.cell_scale.push((note, 1)),
+            }
         }
         return Ok(pixels);
     }
@@ -2087,8 +2099,9 @@ pub(crate) fn also(mut m: Made, then: Then) -> Made {
 #[derive(Default)]
 struct BlockRemaps {
     terrain: Vec<(String, rasterops::TerrainEdges)>,
-    /// Their Mercator steps ([`Remaps::cell_scale`]), the same in every block, once.
-    cell_scale: Vec<CellScale>,
+    /// Their Mercator steps ([`Remaps::cell_scale`]), the same in every block: the most steps
+    /// any block ran of each, not the sum.
+    cell_scale: Vec<(CellScale, usize)>,
     /// The ranges that match nothing, as every block so far found them; `None` before the first.
     empty: Option<Vec<(String, f64, f64)>>,
     /// Whether every block so far was left with no value, and the raster it was said of.
@@ -2101,9 +2114,10 @@ struct BlockRemaps {
 impl BlockRemaps {
     /// Adds what one block's remaps met.
     fn add(&mut self, r: Remaps) {
-        for note in r.cell_scale {
-            if !self.cell_scale.contains(&note) {
-                self.cell_scale.push(note);
+        for (note, n) in r.cell_scale {
+            match self.cell_scale.iter_mut().find(|(c, _)| *c == note) {
+                Some((_, total)) => *total = (*total).max(n),
+                None => self.cell_scale.push((note, n)),
             }
         }
         for (i, (name, edges)) in r.terrain.into_iter().enumerate() {
