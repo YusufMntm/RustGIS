@@ -177,17 +177,24 @@ pub struct JoinFieldReport {
     pub near_misses: usize,
     /// The first [`KEY_LIST_CAP`] of them.
     pub near_miss_pairs: Vec<NearMiss>,
-    /// Unmatched target text keys not compared for near misses, because more than
-    /// [`LOOSE_KEYS_CAP`] distinct ones were unmatched.
+    /// Unmatched target records (rows, not distinct keys) whose text key was not compared for near
+    /// misses, because the lookup was already at [`LOOSE_KEYS_CAP`] keys or [`LOOSE_BYTES_CAP`] bytes.
     pub near_miss_unexamined: usize,
 }
 
 /// How many keys (or pairs) a note names before it says how many more there are.
 pub const KEY_LIST_CAP: usize = 10;
 
-/// How many distinct unmatched target keys are held, in loose form, to look for near misses. This
-/// bounds the memory of that lookup whatever the size of the target.
+/// How many distinct unmatched target keys are held, in loose form, to look for near misses.
 pub const LOOSE_KEYS_CAP: usize = 10_000;
+
+/// The most bytes of loose keys held for that lookup, so long keys cannot grow it past the bound
+/// that [`LOOSE_KEYS_CAP`] alone would give. Peak of the lookup: this plus about 64 bytes of map
+/// overhead per key (`LOOSE_KEYS_CAP` of them), about 4.7 MiB whatever the size of the target.
+pub const LOOSE_BYTES_CAP: usize = 4 << 20;
+
+/// How many distinct target keys with the same loose form are kept, so a note can name them all.
+pub const SAME_LOOSE_CAP: usize = 4;
 
 /// A join-table key and a target key that differ only in edge spaces, case or Unicode composition.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -198,8 +205,16 @@ pub struct NearMiss {
     pub reason: String,
 }
 
-/// A key as a note shows it: quoted, or `(empty)` for a null or empty key. Quotes, backslashes and
-/// control characters are escaped, so a note stays one line and the closing quote is unambiguous.
+/// Whether a note must not show `c` as written: control characters (including line and paragraph
+/// separators) and bidi controls, which would split the line or reorder the text around the key.
+fn is_unsafe_in_note(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// A key as a note shows it: quoted, or `(empty)` for a null or empty key. Quotes, backslashes,
+/// control characters and bidi controls are escaped, so a note stays one line and shows the key
+/// that was read.
 fn quoted(key: &str) -> String {
     if key.is_empty() {
         return "(empty)".to_string();
@@ -210,7 +225,7 @@ fn quoted(key: &str) -> String {
         match c {
             '\'' => out.push_str("\\'"),
             '\\' => out.push_str("\\\\"),
-            c if c.is_control() => out.extend(c.escape_default()),
+            c if is_unsafe_in_note(c) => out.extend(c.escape_default()),
             c => out.push(c),
         }
     }
@@ -255,12 +270,16 @@ impl JoinFieldReport {
     /// The unmatched keys that differ only in edge spaces, case or composition, or `None`.
     pub fn near_miss_notice(&self) -> Option<String> {
         let unexamined = if self.near_miss_unexamined > 0 {
-            format!(" ({} unmatched target keys beyond the first {LOOSE_KEYS_CAP} were not checked)", self.near_miss_unexamined)
+            format!(
+                " ({} more unmatched target records were not checked: the lookup holds at most {LOOSE_KEYS_CAP} keys)",
+                self.near_miss_unexamined
+            )
         } else {
             String::new()
         };
         if self.near_misses == 0 {
-            return (self.near_miss_unexamined > 0).then(|| format!("No near misses found{unexamined}"));
+            return (self.near_miss_unexamined > 0)
+                .then(|| format!("Near-miss check was partial: none found among the keys compared{unexamined}"));
         }
         let mut pairs = self
             .near_miss_pairs
@@ -532,7 +551,9 @@ pub(crate) fn join_field_prepared(
     // first few keys to name, and every unmatched text key by its loose form for the near misses.
     let mut source_matched = vec![false; source.features.len()];
     let mut unmatched_target_keys: Vec<String> = Vec::new();
-    let mut unmatched_target_loose: HashMap<String, usize> = HashMap::new();
+    // Per loose form, the target rows (at most `SAME_LOOSE_CAP`, distinct texts) that hold it.
+    let mut unmatched_target_loose: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut loose_bytes = 0usize;
     let mut near_miss_unexamined = 0usize;
 
     // 6. Join records into target
@@ -585,8 +606,18 @@ pub(crate) fn join_field_prepared(
             }
             if let (Value::Text(text), Some(JoinKey::Text(_))) = (t_val, &t_key) {
                 let key = loose(text);
-                if unmatched_target_loose.len() < LOOSE_KEYS_CAP || unmatched_target_loose.contains_key(&key) {
-                    unmatched_target_loose.entry(key).or_insert(t_idx);
+                if let Some(rows) = unmatched_target_loose.get_mut(&key) {
+                    let known = rows.iter().any(|&r| matches!(target.features.value(r, target_key_idx), Value::Text(s) if s == text));
+                    if known {
+                        // The same key again: already held.
+                    } else if rows.len() < SAME_LOOSE_CAP {
+                        rows.push(t_idx);
+                    } else {
+                        near_miss_unexamined += 1;
+                    }
+                } else if unmatched_target_loose.len() < LOOSE_KEYS_CAP && loose_bytes.saturating_add(key.len()) <= LOOSE_BYTES_CAP {
+                    loose_bytes += key.len();
+                    unmatched_target_loose.insert(key, vec![t_idx]);
                 } else {
                     near_miss_unexamined += 1;
                 }
@@ -622,18 +653,22 @@ pub(crate) fn join_field_prepared(
         }
         if let Value::Text(text) = val
             && !unmatched_target_loose.is_empty()
-            && let Some(Value::Text(target_key)) =
-                unmatched_target_loose.get(&loose(text)).map(|&t_idx| target.features.value(t_idx, target_key_idx))
-            && target_key != text
+            && let Some(rows) = unmatched_target_loose.get(&loose(text))
             && near_miss_seen.insert(text.as_str())
         {
-            near_misses += 1;
-            if near_miss_pairs.len() < KEY_LIST_CAP {
-                near_miss_pairs.push(NearMiss {
-                    join_key: text.clone(),
-                    target_key: target_key.clone(),
-                    reason: loose_reason(text, target_key),
-                });
+            for &t_idx in rows {
+                if let Value::Text(target_key) = target.features.value(t_idx, target_key_idx)
+                    && target_key != text
+                {
+                    near_misses += 1;
+                    if near_miss_pairs.len() < KEY_LIST_CAP {
+                        near_miss_pairs.push(NearMiss {
+                            join_key: text.clone(),
+                            target_key: target_key.clone(),
+                            reason: loose_reason(text, target_key),
+                        });
+                    }
+                }
             }
         }
     }
@@ -1696,7 +1731,29 @@ mod tests {
         assert_eq!(note.lines().count(), 1);
         assert_eq!(report.near_miss_notice(), None);
         report.near_miss_unexamined = 3;
-        assert!(report.near_miss_notice().unwrap().starts_with("No near misses found (3 unmatched target keys beyond the first"));
+        let partial = report.near_miss_notice().unwrap();
+        assert!(partial.starts_with("Near-miss check was partial"), "{partial}");
+        assert!(partial.contains("3 more unmatched target records were not checked"), "{partial}");
+        assert!(!partial.contains("No near misses"), "{partial}");
+    }
+
+    #[test]
+    fn quoted_escapes_separators_and_bidi_controls() {
+        for (c, shown) in [
+            ('\u{2028}', "\\u{2028}"),
+            ('\u{2029}', "\\u{2029}"),
+            ('\u{202a}', "\\u{202a}"),
+            ('\u{202e}', "\\u{202e}"),
+            ('\u{2066}', "\\u{2066}"),
+            ('\u{2069}', "\\u{2069}"),
+            ('\u{200f}', "\\u{200f}"),
+            ('\u{85}', "\\u{85}"),
+            ('\r', "\\r"),
+            ('\'', "\\'"),
+        ] {
+            assert_eq!(quoted(&format!("a{c}b")), format!("'a{shown}b'"));
+        }
+        assert!(quoted("a\u{2067}\u{2028}b").is_ascii());
     }
 
     #[test]
@@ -1730,6 +1787,47 @@ mod tests {
         assert_eq!(rep.near_misses, 1);
         let note = rep.near_miss_notice().unwrap();
         assert!(note.contains("'K0' ~ 'k0' (case)"), "{note}");
-        assert!(note.ends_with("beyond the first 10000 were not checked)"), "{note}");
+        assert!(note.contains("5 more unmatched target records were not checked"), "{note}");
+    }
+
+    fn join_texts(target: Vec<&str>, source: Vec<&str>) -> (JoinFieldReport, String) {
+        let rows = |keys: Vec<&str>| keys.into_iter().map(|k| vec![Value::Text(k.into())]).collect();
+        let target = make_table("target", vec![("key", FieldType::Text)], rows(target));
+        let source = make_table("source", vec![("key", FieldType::Text)], rows(source));
+        let opts = JoinFieldOptions {
+            target_field: "key",
+            join_field: "key",
+            fields_to_transfer: None,
+            prefix: "",
+            duplicate_strategy: DuplicateStrategy::First,
+            output_name: "joined".into(),
+        };
+        let (_, rep) = join_field(&target, &source, &opts).unwrap();
+        let note = rep.near_miss_notice().unwrap_or_default();
+        (rep, note)
+    }
+
+    #[test]
+    fn near_miss_lookup_is_bounded_in_bytes_too() {
+        // Four keys of a quarter of the budget each fill it; the fifth is not held.
+        let long = |c: char| c.to_string().repeat(LOOSE_BYTES_CAP / 4);
+        let targets = [long('a'), long('b'), long('c'), long('d'), long('e')];
+        let (rep, note) = join_texts(targets.iter().map(String::as_str).collect(), vec!["x"]);
+        assert_eq!(rep.near_miss_unexamined, 1);
+        assert!(note.starts_with("Near-miss check was partial"), "{note}");
+    }
+
+    #[test]
+    fn near_misses_name_every_target_with_the_same_loose_form() {
+        let (rep, note) = join_texts(vec!["A", " a ", "A"], vec!["a"]);
+        assert_eq!(rep.near_misses, 2, "{note}");
+        assert_eq!(rep.near_miss_unexamined, 0);
+        assert!(note.contains("'a' ~ 'A' (case)"), "{note}");
+        assert!(note.contains("'a' ~ ' a ' (spaces at both ends)"), "{note}");
+        // Past the small bound, the rest are counted as not checked.
+        let many = ["A", " a", "a ", " A ", "\ta"];
+        let (rep, _) = join_texts(many.to_vec(), vec!["a"]);
+        assert_eq!(rep.near_misses, SAME_LOOSE_CAP);
+        assert_eq!(rep.near_miss_unexamined, 1);
     }
 }
