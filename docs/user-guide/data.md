@@ -1798,11 +1798,13 @@ DRA on they follow the pixels in view, known only as the map draws, so it says `
 `"bands": null`, unless the stretch's bounds are fixed; a layer drawn by classes, a colour table or
 relief has no bands); `extentInCrs` (the extent in the raster's own system, with its `unit`),
 `cellSizeUnit` and `cellSizeText` (the cell size to 12 significant digits, such as `0.2 × 0.2 m`);
-and `file` (`format`, `compression`, and `overviews` with the number held `internal` and an
-`external` `.ovr` beside the file, named with its levels and `"read": false`, as it isn't read). A
-GeoTIFF's compression and overviews are read from the header of a file on this computer; another
-format, a web address and a layer read in place give the format alone, and a computed layer's
-`file` is `null`.
+and `file` (`format`, `compression`, and `overviews` with the number held `internal`, the images
+marked as reduced-resolution, and an `external` `.ovr` beside the file, named with its levels and
+`"read": false`, as it isn't read; a `note` says when the count stopped before the file's last
+image). A GeoTIFF's compression and overviews are read from the header of a file on this computer,
+so in the Assistant and MCP it asks for approval as other file reads do; another format, a web
+address (its query left out) and a layer read in place give the format alone, and a computed
+layer's `file` is `null`.
 `share.exportRaster` writes an untiled GeoTIFF, in strips of rows, with an 8-bit grey band (a
 hillshade, say) as bytes and another single band as 32-bit floats (so is an RGBA raster with a NaN
 colour that isn't see-through); with `"cog": true` it writes a cloud-optimised one: 512-pixel

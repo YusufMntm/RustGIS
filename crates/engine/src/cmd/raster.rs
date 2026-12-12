@@ -3179,7 +3179,7 @@ fn stored_file(rl: &RasterLayer, r: &Raster) -> Value {
     }
     // Only a path or embedded bytes make a file.
     let Some(name) = rl.path.as_deref().or(rl.file_name.as_deref().filter(|_| rl.embedded.is_some())) else { return Value::Null };
-    let ext = Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let ext = file_extension(name);
     let stored = if !matches!(ext.as_str(), "tif" | "tiff") {
         None
     } else if let (None, Some(bytes)) = (&rl.path, &rl.embedded) {
@@ -3197,14 +3197,39 @@ fn stored_file(rl: &RasterLayer, r: &Raster) -> Value {
     match stored {
         Some(stored) => {
             let external = local_path(rl).map_or(Value::Null, external_overviews);
+            let mut overviews = json!({"internal": stored.overviews, "external": external});
+            if !stored.complete {
+                overviews["note"] = json!("counted only up to the file's 64th image, or one that couldn't be read: it may hold more");
+            }
             json!({
                 "format": if r.georeferenced { "GeoTIFF" } else { "TIFF" },
                 "compression": stored.compression,
-                "overviews": {"internal": stored.overviews, "external": external},
+                "overviews": overviews,
             })
         }
-        None => json!({"format": format_name(&ext), "compression": null, "overviews": null}),
+        None => json!({"format": (!ext.is_empty()).then(|| format_name(&ext)), "compression": null, "overviews": null}),
     }
+}
+
+/// The lower-case extension of a layer's file name or address. A web address's query and fragment
+/// are left out, so a signed address's token never reaches `raster.info`'s output, and an
+/// extension that isn't a short run of letters and digits is none.
+fn file_extension(name: &str) -> String {
+    let remote = name.contains("://") || name.starts_with(rustgis_data::s3_address::PREFIX);
+    let name = if remote { name.split(['?', '#']).next().unwrap_or_default() } else { name };
+    Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or_default()
+}
+
+/// Whether `raster.info` reads files on this computer for the layer: the header of its local
+/// TIFF and an `.ovr` beside it ([`stored_file`]), so its policy reach includes files.
+pub(crate) fn info_reads_files(rl: &RasterLayer) -> bool {
+    !cfg!(target_arch = "wasm32")
+        && rl.written_file().is_none()
+        && local_path(rl).is_some_and(|p| matches!(file_extension(p).as_str(), "tif" | "tiff"))
 }
 
 fn info(s: &mut Session, p: &Value) -> CmdResult {
@@ -3771,6 +3796,18 @@ pub(crate) fn say_scaled(s: &mut Session, what: &str, counts: raster::ScaleCount
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #4229: `raster.info`'s file format comes from the address's path alone, so a signed web
+    /// address's token never reaches its output; a local file keeps its extension.
+    #[test]
+    fn raster_info_takes_no_format_from_an_address_query() {
+        assert_eq!(file_extension("https://example.org/dem.tif?X-Amz-Signature=abc.def"), "tif");
+        assert_eq!(file_extension("https://example.org/dem?token=1234567890.secret"), "");
+        assert_eq!(file_extension("rustgis-s3::0::s3://bucket/k.TIFF#frag"), "tiff");
+        assert_eq!(file_extension("/data/grid.asc"), "asc");
+        assert_eq!(file_extension("/data/odd.t?f"), "");
+        assert_eq!(file_extension("/data/no-extension"), "");
+    }
 
     /// A layer read in place whose overview has values rounded as they were read and again as they
     /// were scaled (how many isn't known) says so as it is added, of its overview, with its code;

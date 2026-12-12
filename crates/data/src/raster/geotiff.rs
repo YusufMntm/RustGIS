@@ -2000,11 +2000,15 @@ fn read_sparse_limited(parts: &Sparse, name: &str, max: usize) -> Result<Partial
 pub struct Stored {
     /// The first image's compression, by name (`LZW`, `Deflate`, `None`, …).
     pub compression: String,
-    /// The images after the first that are smaller than it, mask images left out: its internal
-    /// overviews.
+    /// The images after the first that are marked reduced-resolution (NewSubfileType bit 1) and
+    /// are smaller than it, mask images left out: its internal overviews. The smaller pages of a
+    /// multi-page TIFF aren't overviews.
     pub overviews: usize,
     /// Every image in the file, mask images left out (an external `.ovr`'s overview levels).
     pub images: usize,
+    /// Whether every image was looked at: false when the file holds more than [`MAX_IFDS`] or one
+    /// couldn't be read, so the counts are only of the images before it.
+    pub complete: bool,
 }
 
 /// The name of a TIFF Compression tag value.
@@ -2030,21 +2034,28 @@ pub fn stored_as<R: Read + Seek>(input: R) -> Option<Stored> {
     let mut dec = Decoder::new(input).ok()?.with_limits(limits());
     let compression = compression_name(dec.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten().unwrap_or(1));
     let (w, h) = dec.dimensions().ok()?;
-    let (mut images, mut overviews) = (1, 0);
+    let (mut images, mut overviews, mut failed) = (1, 0, false);
     for _ in 1..MAX_IFDS {
-        if !dec.more_images() || dec.next_image().is_err() {
+        if !dec.more_images() {
             break;
         }
+        if dec.next_image().is_err() {
+            failed = true;
+            break;
+        }
+        let subfile = dec.find_tag_unsigned::<u32>(Tag::NewSubfileType).ok().flatten().unwrap_or(0);
         // A transparency mask is no image of its own.
-        if dec.find_tag_unsigned::<u32>(Tag::NewSubfileType).ok().flatten().unwrap_or(0) & 4 != 0 {
+        if subfile & 4 != 0 {
             continue;
         }
         images += 1;
-        if dec.dimensions().is_ok_and(|(ow, oh)| ow < w && oh < h) {
+        if subfile & 1 != 0 && dec.dimensions().is_ok_and(|(ow, oh)| ow < w && oh < h) {
             overviews += 1;
         }
     }
-    Some(Stored { compression, overviews, images })
+    // Every image was looked at when none failed and none is left past the last one allowed.
+    let complete = !failed && !dec.more_images();
+    Some(Stored { compression, overviews, images, complete })
 }
 
 /// [`stored_as`] of a file (opened as every read of a file is, so a run's guard applies).
@@ -6493,23 +6504,33 @@ mod tests {
     #[test]
     fn a_tiff_says_its_compression_and_how_many_overviews_it_holds() {
         use tiff::encoder::{Compression, TiffEncoder, colortype};
-        let stored = |compression: Compression, sizes: &[u32]| {
+        // Each image by its width and its NewSubfileType (1 an overview, 4 a mask, 0 a page).
+        let stored = |compression: Compression, images: &[(u32, u32)]| {
             let mut out = std::io::Cursor::new(Vec::new());
             {
                 let mut enc = TiffEncoder::new(&mut out).unwrap().with_compression(compression);
-                for &w in sizes {
-                    enc.write_image::<colortype::Gray8>(w, w, &vec![7u8; (w * w) as usize]).unwrap();
+                for &(w, kind) in images {
+                    let mut image = enc.new_image::<colortype::Gray8>(w, w).unwrap();
+                    image.encoder().write_tag(Tag::NewSubfileType, kind).unwrap();
+                    image.write_data(&vec![7u8; (w * w) as usize]).unwrap();
                 }
             }
             out.set_position(0);
             stored_as(out)
         };
-        let lzw = stored(Compression::Lzw, &[16, 8, 4]).unwrap();
-        assert_eq!((lzw.compression.as_str(), lzw.overviews, lzw.images), ("LZW", 2, 3));
-        let plain = stored(Compression::Uncompressed, &[16]).unwrap();
+        let lzw = stored(Compression::Lzw, &[(16, 0), (8, 1), (4, 1)]).unwrap();
+        assert_eq!((lzw.compression.as_str(), lzw.overviews, lzw.images, lzw.complete), ("LZW", 2, 3, true));
+        let plain = stored(Compression::Uncompressed, &[(16, 0)]).unwrap();
         assert_eq!((plain.compression.as_str(), plain.overviews, plain.images), ("None", 0, 1));
-        let deflate = stored(Compression::Deflate(Default::default()), &[16, 8]).unwrap();
-        assert_eq!((deflate.compression.as_str(), deflate.overviews), ("Deflate", 1));
+        let deflate = stored(Compression::Deflate(Default::default()), &[(16, 0), (8, 1), (16, 4)]).unwrap();
+        assert_eq!((deflate.compression.as_str(), deflate.overviews, deflate.images), ("Deflate", 1, 2));
+        // Smaller pages of a multi-page TIFF, not marked reduced-resolution, are no overviews.
+        let pages = stored(Compression::Uncompressed, &[(16, 0), (8, 0), (4, 0)]).unwrap();
+        assert_eq!((pages.overviews, pages.images), (0, 3));
+        // More images than are looked at: the counts say they are incomplete.
+        let many: Vec<(u32, u32)> = std::iter::once((16, 0)).chain(std::iter::repeat_n((8, 1), MAX_IFDS + 5)).collect();
+        let many = stored(Compression::Uncompressed, &many).unwrap();
+        assert_eq!((many.overviews, many.images, many.complete), (MAX_IFDS - 1, MAX_IFDS, false));
         // Not a TIFF: nothing to say.
         assert_eq!(stored_as(std::io::Cursor::new(b"not a tiff at all".to_vec())), None);
         assert_eq!(stored_as(std::io::Cursor::new(Vec::new())), None);

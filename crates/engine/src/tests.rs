@@ -5646,13 +5646,26 @@ fn raster_info_reports_the_stretch_the_extent_in_its_system_and_the_file() {
     std::fs::write(&ovr, std::fs::read(&geo).unwrap()).unwrap();
     let info = s.run("raster.info", &json!({"layer": "geo"})).unwrap();
     assert_eq!(info["file"]["overviews"]["external"], json!({"path": "geo.tif.ovr", "levels": 1, "read": false}), "{info}");
-    // A cloud-optimised GeoTIFF has its overviews inside.
+    // A cloud-optimised GeoTIFF has its overviews inside: one large enough to have some.
+    let big = {
+        use rustgis_data::raster::{ColorHint, Raster, geotiff};
+        let data = vec![(0..600 * 600).map(|i| (i % 251) as f32).collect()];
+        let gt = GeoTransform { origin_x: 10.0, origin_y: 50.0, pixel_width: 0.001, pixel_height: -0.001 };
+        let r = Raster::new("big", 600, 600, data, gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+        let path = dir.join("big.tif");
+        std::fs::write(&path, geotiff::write(&r, 0).unwrap()).unwrap();
+        path.display().to_string()
+    };
+    s.run("layer.addData", &json!({"path": big})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "big"})).unwrap();
+    assert_eq!(info["file"]["overviews"]["internal"], 0, "a plain GeoTIFF has none: {info}");
     let cog = dir.join("cog.tif").display().to_string();
-    s.run("share.exportRaster", &json!({"layer": "utm", "path": cog, "cog": true})).unwrap();
+    s.run("share.exportRaster", &json!({"layer": "big", "path": cog, "cog": true})).unwrap();
     s.run("layer.addData", &json!({"path": cog})).unwrap();
     let info = s.run("raster.info", &json!({"layer": "cog"})).unwrap();
     assert_eq!(info["file"]["format"], "GeoTIFF", "{info}");
-    assert!(info["file"]["overviews"]["internal"].as_u64().is_some(), "{info}");
+    assert_eq!(info["file"]["overviews"]["internal"], 1, "600 pixels make one 300-pixel level: {info}");
+    assert!(info["file"]["overviews"].get("note").is_none(), "every image was looked at: {info}");
     // Another format: its name alone.
     let asc = dir.join("grid.asc");
     std::fs::write(&asc, "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n1 2\n3 4\n").unwrap();
