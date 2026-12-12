@@ -62,12 +62,13 @@ fn cigreen_is_nir_over_green_less_one_and_cells_with_no_green_are_said() {
 #[test]
 fn gemi_is_the_published_formula_and_cells_with_red_at_one_or_more_are_said() {
     // Band 1 near infrared, band 2 red. NIR 0.5, red 0.1: eta = 1.28 / 1.1, GEMI = eta (1 - eta / 4) + 0.025 / 0.9 = 0.852902.
-    // NIR 0.5, red 0: eta = 1.25, GEMI = 1.25 (1 - 0.3125) + 0.125 = 0.984375. Red 1 and 1.5 divide by nothing or less.
-    let mut s = scene([0.5; 4], [0.1, 0.0, 1.0, 1.5]);
+    // NIR 0.5, red 0: eta = 1.25, GEMI = 1.25 (1 - 0.3125) + 0.125 = 0.984375. Red 1 divides by nothing, and so does
+    // near infrared plus red at -0.5 (eta's denominator).
+    let mut s = scene([0.5, 0.5, 0.5, -0.25], [0.1, 0.0, 1.0, -0.25]);
     let (cells, said) = indexed(&mut s, json!({"layer": "scene", "index": "gemi", "nir": 1, "red": 2}));
     close(&cells, &[0.852902, 0.984375, NODATA, NODATA]);
-    let want =
-        "scene_gemi: 2 cells where red is 1 or above have no GEMI value (it divides by 1 minus red, and needs reflectance from 0 to 1)";
+    let want = "scene_gemi: 2 cells where red is 1 or above, or near infrared plus red is -0.5, have no GEMI value \
+                (it divides by 1 minus red and by near infrared plus red plus 0.5, and needs reflectance from 0 to 1)";
     assert_eq!(said, [(want.to_string(), Some(LossCode::DroppedValue))]);
     // Clean input says nothing.
     let mut s = scene([0.5; 4], [0.1, 0.0, 0.2, 0.3]);
@@ -94,9 +95,10 @@ fn stac_add_index_lists_cigreen_and_gemi_with_their_bands() {
     // Where each is among the bands read: nir first, then green or red.
     assert_eq!(crate::cmd::imagery::index_expression("ci", 1, 2, 1, 1, 1).unwrap(), "b1 / b2 - 1");
     assert!(crate::cmd::imagery::index_expression("gemi", 1, 1, 2, 1, 1).unwrap().contains("(b2 - 0.125) / (1 - b2)"));
-    assert_eq!(crate::cmd::imagery::index_undefined("ci", 2, 1), Some(rustgis_analysis::rasterops::Undefined::AtMost(2, 0.0)));
-    assert_eq!(crate::cmd::imagery::index_undefined("gemi", 1, 2), Some(rustgis_analysis::rasterops::Undefined::AtLeast(2, 1.0)));
-    assert_eq!(crate::cmd::imagery::index_undefined("ndvi", 1, 2), None);
+    use rustgis_analysis::rasterops::Undefined;
+    assert_eq!(crate::cmd::imagery::index_undefined("ci", 2, 1, 1), [Undefined::AtMost(2, 0.0)]);
+    assert_eq!(crate::cmd::imagery::index_undefined("gemi", 1, 2, 1), [Undefined::AtLeast(2, 1.0), Undefined::SumIs(1, 2, -0.5)]);
+    assert!(crate::cmd::imagery::index_undefined("ndvi", 1, 2, 3).is_empty());
     assert!(crate::cmd::imagery::index_undefined_note("ci", 0).is_none());
 }
 
@@ -121,12 +123,19 @@ fn an_index_with_no_value_in_any_cell_is_an_error_not_an_empty_layer() {
     let mut s = scene([-0.1; 4], [0.5; 4]);
     let before = layers(&s);
     let e = s.run("raster.index", &json!({"layer": "scene", "index": "ci", "green": 1, "nir": 2})).unwrap_err();
-    assert!(e.contains("no value in any cell") && e.contains("green"), "{e}");
+    assert!(e.contains("no value in any cell: 4 cells where green is 0 or below"), "{e}");
     assert_eq!(layers(&s), before);
+    // Near infrared with no value anywhere: green isn't blamed, as it is above 0.
+    let mut s = scene([0.1; 4], [f32::NAN; 4]);
+    let e = s.run("raster.index", &json!({"layer": "scene", "index": "ci", "green": 1, "nir": 2})).unwrap_err();
+    assert!(e.contains("no value in any cell: its bands are zero or empty"), "{e}");
+    let mut s = scene([f32::NAN; 4], [0.1; 4]);
+    let e = s.run("raster.index", &json!({"layer": "scene", "index": "gemi", "nir": 1, "red": 2})).unwrap_err();
+    assert!(e.contains("no value in any cell: its bands are zero or empty"), "{e}");
     // Red at or above 1 everywhere: the same for GEMI.
     let mut s = scene([0.5; 4], [1.2; 4]);
     let e = s.run("raster.index", &json!({"layer": "scene", "index": "gemi", "nir": 1, "red": 2})).unwrap_err();
-    assert!(e.contains("no value in any cell") && e.contains("red"), "{e}");
+    assert!(e.contains("no value in any cell: 4 cells where red is 1 or above"), "{e}");
     // One cell with a value is a result.
     let mut s = scene([-0.1, -0.1, -0.1, 0.1], [0.5; 4]);
     assert!(s.run("raster.index", &json!({"layer": "scene", "index": "ci", "green": 1, "nir": 2})).is_ok());

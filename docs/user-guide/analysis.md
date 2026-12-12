@@ -2380,7 +2380,8 @@ commands described here aren't on the tab or part of the extension, and run whet
   CIgreen (`"ci"`, Gitelson et al.) is near infrared over green, less one: it isn't bounded to
   -1…1, and a cell where green is 0 or below has no value. GEMI (`"gemi"`, Pinty and Verstraete
   1992) reads near infrared and red as **reflectance from 0 to 1**, so apply the scale and offset
-  first (`stac.addIndex` does); a cell where red is 1 or above has no value. Each of these says how
+  first (`stac.addIndex` does); a cell where red is 1 or above, or where near infrared plus red
+  is -0.5, has no value. Each of these says how
   many cells it left without a value.
 - **Mosaic Rasters** (`raster.mosaic`) merges tiles of one grid, such as the 1 km tiles of a state
   elevation model, into one raster in their own coordinate system and cell size, optionally

@@ -85,7 +85,7 @@ its common name (`red`, `nir`, `swir16`…), from a file of its own before a col
 finest one by nearest cell, and a cell with no value in one band is no data in all, which is said.
 Where no cell has a value in every band (the item's data doesn't reach this part of the map), it is
 an error and no layer is added. CIgreen (near infrared and green) and GEMI (near infrared and red) leave a cell
-with green 0 or below, or red 1 or above, without a value and say how many; GEMI needs the reflectance
+with green 0 or below, or red 1 or above (or near infrared plus red at -0.5), without a value and say how many; GEMI needs the reflectance
 from 0 to 1 that the scale and offset give.
 
 **Index › Custom formula…** takes a name and your own formula over band names, such as

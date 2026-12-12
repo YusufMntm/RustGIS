@@ -20,7 +20,7 @@ pub fn commands() -> Vec<C> {
         r#"{"item": a STAC item (from stac.search), "combination"?: "trueColor"|"colorInfrared"|"shortwaveInfrared"|"falseColorUrban"|"agriculture"|"geology"|"bathymetric" (default trueColor), "red"?, "green"?, "blue"?: band names (red, nir, swir16… or an asset's key) used instead of a combination, "bbox"?: [west, south, east, north] in degrees | "view" (default), "cellSize"?: the coarsest overview whose cells are at most this size is read, and of a GeoTIFF in strips one strip and column in as many as that size holds on it (default: about 2,048 cells across the box), "name"?: text, "ran"?: (internal: a raster the app has worked out)}"#,
     ),
     C::new("stac.addIndex", "Add STAC Index", "Home › Add › Web Data › STAC Search", add_index).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).raster("Add STAC Index", index_work).params(
-        r#"{"item": a STAC item (from stac.search), "index"?: "ndvi"|"ndwi"|"savi"|"nbr"|"ndbi"|"evi"|"ci"|"gemi" (the Indices section's formulas, on the item's bands: NDVI nir and red, NDWI green and nir, SAVI nir and red, NBR nir and swir22, NDBI swir16 and nir, EVI nir, red and blue, CIgreen nir and green, GEMI nir and red; their scale and offset applied; CIgreen leaves cells with green 0 or below, and GEMI cells with red 1 or above, without a value), "formula"?: the user's own index instead of index, in quoted prose: arithmetic over the item's band names (red, nir, swir16… or an asset's key), numbers (1e-4 too), + - * / and brackets, such as "(nir - red) / (nir + red)"; at most 16 bands and 1,000 characters; drawn red to blue over -1 to 1, "bbox"?: [west, south, east, north] in degrees | "view" (default), "cellSize"?: the coarsest overview whose cells are at most this size is read, and of a GeoTIFF in strips one strip and column in as many as that size holds on it (default: about 2,048 cells across the box), "name"?: text, "ran"?: (internal: a raster the app has worked out)} → a raster layer of one band"#,
+        r#"{"item": a STAC item (from stac.search), "index"?: "ndvi"|"ndwi"|"savi"|"nbr"|"ndbi"|"evi"|"ci"|"gemi" (the Indices section's formulas, on the item's bands: NDVI nir and red, NDWI green and nir, SAVI nir and red, NBR nir and swir22, NDBI swir16 and nir, EVI nir, red and blue, CIgreen nir and green, GEMI nir and red; their scale and offset applied; CIgreen leaves cells with green 0 or below, and GEMI cells with red 1 or above or near infrared plus red -0.5, without a value), "formula"?: the user's own index instead of index, in quoted prose: arithmetic over the item's band names (red, nir, swir16… or an asset's key), numbers (1e-4 too), + - * / and brackets, such as "(nir - red) / (nir + red)"; at most 16 bands and 1,000 characters; drawn red to blue over -1 to 1, "bbox"?: [west, south, east, north] in degrees | "view" (default), "cellSize"?: the coarsest overview whose cells are at most this size is read, and of a GeoTIFF in strips one strip and column in as many as that size holds on it (default: about 2,048 cells across the box), "name"?: text, "ran"?: (internal: a raster the app has worked out)} → a raster layer of one band"#,
     )]
 }
 
@@ -219,7 +219,7 @@ mod desktop {
             Asked::Formula(_, f) => (f.names.clone(), true),
         };
         let (picked, hrefs, bbox, cell) = plan(s, p, &item, &all, &wanted, keys_first)?;
-        let (expr, undefined) = match &what {
+        let (expr, undefined): (String, Vec<rustgis_analysis::rasterops::Undefined>) = match &what {
             Asked::Index(ix) => {
                 // Where each input is in the bands read, for the formula (the ones it doesn't use are never named).
                 let at = |names: &[&str]| ix.channels.iter().position(|c| names.contains(c)).map_or(1, |i| i as u64 + 1);
@@ -232,9 +232,9 @@ mod desktop {
                     at(&["swir16", "swir22"]),
                 )?;
                 // CIgreen and GEMI divide where they can't: those cells are said, not just left empty.
-                (expr, super::super::imagery::index_undefined(ix.id, at(&["green"]), at(&["red"])))
+                (expr, super::super::imagery::index_undefined(ix.id, at(&["green"]), at(&["red"]), at(&["nir"])))
             }
-            Asked::Formula(_, f) => (f.expression.clone(), None),
+            Asked::Formula(_, f) => (f.expression.clone(), Vec::new()),
         };
         let index_id = match &what {
             Asked::Index(ix) => ix.id,
@@ -259,10 +259,7 @@ mod desktop {
         Ok(Box::new(move || {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let (stacked, mut notes) = read_and_stack(&name, &wanted, &picked, &hrefs, bbox, cell, anonymous, signs)?;
-            let (band, past, left) = match undefined {
-                Some(undefined) => rustgis_analysis::rasterops::band_math_guarded(&stacked, &expr, undefined)?,
-                None => rustgis_analysis::rasterops::band_math_reported(&stacked, &expr).map(|(band, past)| (band, past, 0))?,
-            };
+            let (band, past, left) = rustgis_analysis::rasterops::band_math_guarded(&stacked, &expr, &undefined)?;
             let undefined_note = super::super::imagery::index_undefined_note(index_id, left);
             let left_why = undefined_note.as_ref().map(|n| n.text.clone());
             notes.extend(undefined_note);
