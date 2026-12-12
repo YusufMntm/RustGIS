@@ -615,7 +615,10 @@ fn decoded_within(b64: &str, budget: usize) -> Option<Arc<Pixmap>> {
             }
             cache.order.push_back(key);
         }
-        if !hit {
+        // A hit fits too where the threads together hold past the budget: two threads missing at
+        // once can each fit in room the other had already taken, and that excess would otherwise
+        // stay until this thread's next miss.
+        if !hit || cache.pool.load(Ordering::Relaxed) > budget {
             fit(&mut cache, key, budget);
         }
         cache.images.get(&key).and_then(|(_, img)| img.clone())
@@ -1470,6 +1473,33 @@ mod tests {
         .unwrap();
         release.send(()).unwrap();
         other.join().unwrap();
+        assert_eq!(pool.load(Ordering::Relaxed), 0);
+    }
+
+    /// Where the threads together hold past the budget, as after two threads missed at once, a
+    /// hit lets this thread's oldest pictures go, keeping the one it draws.
+    #[test]
+    fn a_hit_lets_pictures_go_where_the_threads_hold_past_the_budget() {
+        let pool = new_pool();
+        std::thread::spawn(move || {
+            isolate(pool);
+            let size = |b64: &str| b64.len() + decode(b64).unwrap().data().len();
+            let (a, b) = (png(4, 4), png(5, 5));
+            let budget = size(&a) + size(&b);
+            for p in [&a, &b] {
+                assert!(decoded_within(p, budget).is_some());
+            }
+            assert_eq!(held_here(), budget, "both fit");
+            // Another thread's miss counted after this thread's: the two now hold past the budget.
+            pool.fetch_add(size(&a), Ordering::Relaxed);
+            let n = decodes();
+            assert!(decoded_within(&b, budget).is_some());
+            assert_eq!((held_here(), decodes()), (size(&b), n), "the oldest went on a hit, the newest kept");
+            assert_eq!(pool.load(Ordering::Relaxed), budget);
+            pool.fetch_sub(size(&a), Ordering::Relaxed);
+        })
+        .join()
+        .unwrap();
         assert_eq!(pool.load(Ordering::Relaxed), 0);
     }
 
