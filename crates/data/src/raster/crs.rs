@@ -729,7 +729,8 @@ impl Crs {
     }
 
     /// How long a map unit is on the ground at `lat` degrees, in a Mercator system (Web Mercator,
-    /// World Mercator, or any custom one whose PROJ method is `merc`), as the sphere gives it:
+    /// World Mercator (EPSG:3395, ESRI:54004), or any custom one whose PROJ method is `merc` or
+    /// `webmerc`), as the sphere gives it:
     /// cos(lat) over the scale on the equator, or over cos(`+lat_ts`) when the definition has one
     /// (about right on an ellipsoid, within half a percent). `None` for any other system, or a
     /// latitude that is no place.
@@ -744,14 +745,16 @@ impl Crs {
             Crs::Epsg(c) => epsg_proj4(c).map(str::to_string)?,
             Crs::Custom(_) => self.custom_def()?.proj4.clone(),
         };
-        let value = |key: &str| proj4.split_whitespace().find_map(|t| t.strip_prefix(key)).and_then(|v| v.parse::<f64>().ok());
-        let method = proj4.split_whitespace().find_map(|t| t.strip_prefix("+proj=")).map(|m| m.trim_matches('"'));
-        if !matches!(method, Some("merc" | "webmerc")) {
-            return None;
-        }
-        let at_origin = match value("+lat_ts=") {
-            Some(ts) if ts.abs() < 90.0 => ts.to_radians().cos(),
-            _ => value("+k_0=").or_else(|| value("+k=")).unwrap_or(1.0),
+        let token = |key: &str| proj4.split_whitespace().find_map(|t| t.strip_prefix(key));
+        let value = |key: &str| token(key).and_then(|v| v.parse::<f64>().ok());
+        let at_origin = match token("+proj=").map(|m| m.trim_matches('"')) {
+            // terrio-crs takes `webmerc` as the sphere at scale 1, whatever `+lat_ts` or `+k_0` say.
+            Some("webmerc") => 1.0,
+            Some("merc") => match token("+lat_ts=").and_then(angle_degrees) {
+                Some(ts) if ts.abs() < 90.0 => ts.to_radians().cos(),
+                _ => value("+k_0=").or_else(|| value("+k=")).unwrap_or(1.0),
+            },
+            _ => return None,
         };
         (at_origin.is_finite() && at_origin > 0.0).then_some(cos / at_origin)
     }
