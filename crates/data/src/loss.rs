@@ -83,6 +83,12 @@ loss_codes! {
         "A date-time was written to a date field, which keeps only the day, so the time of day was lost.",
         "Write to a date-time field to keep the time of day.",
     ),
+    DroppedViewExtent => (
+        "dropped.view-extent",
+        Dropped,
+        "An exported frame shows only the middle of the map view, because fitting the whole view into it would zoom the map out past its farthest zoom.",
+        "Set the keyframes at a closer scale, or export larger frames (up to 1920 × 1080).",
+    ),
     DroppedColumn => (
         "dropped.column",
         Dropped,
@@ -424,6 +430,12 @@ loss_codes! {
         Approximated,
         "A terrain result measured a Mercator elevation model's cells as they are stored, not as long as they are on the ground, so its slopes or shading come out too flat.",
         "Project the elevation model to a local system (a UTM zone) before running slope or hillshade; the notice also gives a zFactor that fits the model's centre latitude, right only near it."
+    ),
+    ApproximatedStagingScale => (
+        "approximated.staging-scale",
+        Approximated,
+        "A GeoLibre tool's vector layers were staged in one UTM zone though they reach far from its central meridian, so a tool that measures on the plane measures lengths and areas too large there.",
+        "Make a layer of the part within a few degrees of one zone (Make Layer From Selected Features, `select.layerFromSelection`) and run the tool on it, as a selection alone is staged in its whole layer's zone; or measure lengths and areas on the ellipsoid with Calculate Geometry (`edit.calculateGeometry`)."
     ),
     DroppedPdfAppearance => (
         "dropped.pdf-appearance",
