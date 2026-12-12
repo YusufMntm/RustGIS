@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// The most grids a map frame takes by command and draws (#4019); a file's further ones are
+/// saved again but not drawn.
+pub const MAX_GRIDS: usize = 4;
+
 /// What an element is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ElementKind {
@@ -15,6 +19,10 @@ pub enum ElementKind {
         shape: FrameShape,
         #[serde(default)]
         grid: Option<Grid>,
+        /// The grids drawn over `grid`, in order (#4019). Left out with none, so layouts saved
+        /// before keep their bytes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        grids: Vec<Grid>,
         /// The section lines drawn over the frame (#2863). Left out with none, so layouts saved
         /// before keep their bytes.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -188,8 +196,9 @@ pub enum ElementKind {
         /// when none, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<Rgba>,
-        /// The size of its layers' names and its classes' labels, in points, within
-        /// [`LAYOUT_TEXT_SIZE`] (#2581): its title, rows, swatches and gaps follow in proportion,
+        /// The size of its layers' names, in points, within [`LAYOUT_TEXT_SIZE`] (#2581); its
+        /// classes' labels and subtitle are drawn at 17/18 of it (#4210). Its title, rows, swatches
+        /// and gaps follow in proportion,
         /// a point symbol keeping the size the map draws it at. [`LEGEND_TEXT_PT`] unless set,
         /// and left out then, so layouts saved before keep their bytes.
         #[serde(default = "legend_text_pt", skip_serializing_if = "is_legend_text_pt")]
@@ -931,6 +940,12 @@ impl ElementKind {
         !matches!(self, ElementKind::MapFrame { .. })
     }
 
+    /// Whether an element of this kind draws the soft shadow it is given (#3458): a rectangle so
+    /// far, which casts the shadow of its fill and its outline.
+    pub fn casts_shadow(&self) -> bool {
+        matches!(self, ElementKind::Rectangle { .. })
+    }
+
     /// Whether an element of this kind turns about its centre: all but a map frame, which has its
     /// map's bearing, and a line, which has its angle.
     pub fn takes_rotation(&self) -> bool {
@@ -1025,7 +1040,7 @@ impl ElementKind {
         match self {
             ElementKind::Legend { text_size, .. } => !is_legend_text_pt(text_size),
             ElementKind::ScaleBar { text_size, .. } => !is_scale_bar_text_pt(text_size),
-            ElementKind::MapFrame { grid: Some(g), .. } => !is_grid_label_pt(&g.label_size),
+            ElementKind::MapFrame { .. } => self.grid_list().any(|g| !is_grid_label_pt(&g.label_size)),
             _ => false,
         }
     }
@@ -1113,27 +1128,44 @@ impl ElementKind {
             | ElementKind::ScaleBar { halo, .. }
             | ElementKind::NorthArrow { halo, .. }
             | ElementKind::Legend { halo, .. } => Some(halo),
-            ElementKind::MapFrame { grid: Some(g), .. } => Some(&mut g.halo),
             _ => None,
+        }
+    }
+
+    /// A map frame's grids, in drawing order; none for another kind.
+    pub fn grid_list(&self) -> impl Iterator<Item = &Grid> {
+        let (grid, rest) = match self {
+            ElementKind::MapFrame { grid, grids, .. } => (grid.as_ref(), grids.as_slice()),
+            _ => (None, &[][..]),
+        };
+        grid.into_iter().chain(rest)
+    }
+
+    /// Sets a map frame's grids: the first in `grid`, the others in `grids`.
+    pub fn set_grid_list(&mut self, list: Vec<Grid>) {
+        if let ElementKind::MapFrame { grid, grids, .. } = self {
+            let mut list = list.into_iter();
+            *grid = list.next();
+            *grids = list.collect();
         }
     }
 
     /// Whether this is a frame whose grid's halo isn't [`GRID_HALO`]: an older reader would
     /// draw its usual white border and save it again without.
     pub fn grid_uses_halo(&self) -> bool {
-        matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.has_own_halo())
+        self.grid_list().any(Grid::has_own_halo)
     }
 
     /// Whether this is a frame whose grid has a step across of its own (#4019): an older reader
     /// would draw one step both ways and save the grid again without it.
     pub fn grid_has_step_y(&self) -> bool {
-        matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.step_y.is_some())
+        self.grid_list().any(|g| g.step_y.is_some())
     }
 
     /// Whether this is a frame whose grid's labels are set outside it, drawn or off (#3847): an
     /// older reader would draw them inside and save it again without.
     pub fn grid_has_outside_position(&self) -> bool {
-        matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.label_position == LabelPosition::Outside)
+        self.grid_list().any(|g| g.label_position == LabelPosition::Outside)
     }
 
     /// Whether this is a legend with its halo on (#3722): an older reader would draw it
@@ -1247,7 +1279,9 @@ impl ElementKind {
     /// It holds a value and an index per feature with a number (16 bytes) ungrouped. Grouped, it
     /// holds a 48-byte tally and an index per value, with the value's name once: at most the
     /// group field's own text again when every feature has a value of its own; a number or a
-    /// yes/no value also has its key and index. Labels are read only for the bars drawn, except
+    /// yes/no value also has its key and index. That is bounded (#4191): past [`tally_limit`] bytes
+    /// for its values, their names, its stack's values and their pairs it reads no bars and says
+    /// [`ChartData::too_many_values`]. Labels are read only for the bars drawn, except
     /// sorted by label: then, while it sorts, a label and its lowercase copy are held for every
     /// bar not yet cut to its limit (every feature with a number, ungrouped), about the label
     /// field's own text twice over.
@@ -1298,6 +1332,27 @@ impl ElementKind {
         kept: Option<&[bool]>,
         colour: Option<&dyn Fn(usize) -> Option<Rgba>>,
     ) -> Option<ChartData> {
+        self.chart_data_within(ds, kept, colour, None)
+    }
+
+    /// [`ElementKind::chart_data_with`] with the tally held to `tally_cap` bytes (#4191); `None` holds it
+    /// to [`tally_limit`], asked only once the tally passes [`TALLY_FLOOR`], so an ordinary chart,
+    /// drawn on every frame, never asks the system for its free memory. Grouped, past the cap the
+    /// read stops with no bars and [`ChartData::too_many_values`], rather than hold a tally in step
+    /// with the rows: the group values, the stack values and their pairs are measured as each row is
+    /// read, so it holds at most one row's more than the cap.
+    pub(super) fn chart_data_within(
+        &self,
+        ds: &rustgis_data::Dataset,
+        kept: Option<&[bool]>,
+        colour: Option<&dyn Fn(usize) -> Option<Rgba>>,
+        tally_cap: Option<usize>,
+    ) -> Option<ChartData> {
+        let planned = std::cell::OnceCell::new();
+        let too_big = |bytes: usize| match tally_cap {
+            Some(cap) => bytes > cap,
+            None => bytes > TALLY_FLOOR && bytes > *planned.get_or_init(tally_limit),
+        };
         let ElementKind::Chart { field, label, group, statistic, order, bars, other, .. } = self else { return None };
         let fi = ds.field_index(field)?;
         let gi = match group {
@@ -1375,6 +1430,10 @@ impl ElementKind {
                         if let Some(shade) = shades.get_mut(at).filter(|s| !matches!(s, Shade::Mixed)) {
                             shade.add(colour(row));
                         }
+                    }
+                    // Past what memory gives the tally, no bars: the chart says so, never a cut tally.
+                    if too_big(tally_bytes(&index, &stacks, cells.len())) {
+                        return Some(ChartData { too_many_values: true, ..ChartData::default() });
                     }
                 }
                 if let Some((pair, cell)) = run.take() {
@@ -1535,6 +1594,7 @@ impl ElementKind {
             left_out,
             out_of_range,
             no_number,
+            too_many_values: false,
             title,
             colors,
             mixed,
