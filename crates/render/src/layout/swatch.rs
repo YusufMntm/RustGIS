@@ -38,11 +38,14 @@ pub(super) fn swatch(
         } else {
             swatch_ink((x, y, w, h), gt, (s, strokes, fills), (across, ppp * k))
         };
+        // Whether the swatch shows ink anywhere, not only in its row: a shadow can be cast into
+        // the row from ink outside it. A swatch that shows no ink casts no shadow: none of it is
+        // cut off, and none is lost.
+        let anywhere = (-1e30, -1e30, 2e30, 2e30);
+        let shows = ink.is_some() && shows_ink((x, y, w, h), anywhere, gt, (s, strokes, fills), (across, ppp * k));
         let mut capped = false;
         let cast = composited(pm, (lo, y, hi - lo, h), opacity, |c, (cl, ct)| {
-            // Said only of a row that shows, as its marks are. A swatch that shows no ink casts no
-            // shadow: none of it is cut off.
-            let shows = ink.is_some() && shows_ink((x, y, w, h), (lo, y, hi - lo, h), gt, (s, strokes, fills), (across, ppp * k));
+            // Said only of a row that shows, as its marks are.
             say_past_row(l, b, ink.filter(|_| shows), (lo, y, hi - lo, h), ppp * k);
             let cell = (x - cl, y - ct, w, h);
             if gt == GeometryType::Point {
@@ -62,10 +65,8 @@ pub(super) fn swatch(
             return;
         }
         // No picture to cast them in: the swatch alone, as without them, and said when they would
-        // show. A swatch that shows no ink casts no shadow, so none is lost. Its ink is looked for
-        // anywhere, not only in its row: a shadow can be cast into the row from ink outside it.
-        let anywhere = (-1e30, -1e30, 2e30, 2e30);
-        if ink.is_some() && shows_ink((x, y, w, h), anywhere, gt, (s, strokes, fills), (across, ppp * k)) {
+        // show.
+        if shows {
             crate::approximations::legend_shadow_left_out(&l.name, b.what());
         }
     }
@@ -1043,6 +1044,13 @@ mod tests {
             drop(cap);
             let said: Vec<_> = crate::approximations::take().into_iter().filter_map(|n| n.loss).collect();
             assert!(said.contains(&LossCode::DroppedEffect), "off-row line, recorded {record}: {said:?}");
+            // With memory, the shadow the row cuts is said as cut, as before.
+            line.shadow = Some(DropShadow { dy: 20.0, ..line.shadow.unwrap() });
+            let mut pm = if record { Canvas::recording(60, 80).unwrap() } else { Canvas::new(60, 80).unwrap() };
+            swatch(&mut pm, (10.0, 40.0, 16.0, 15.0), &line, (&s, &off_row, &[]), 0.5, 1.0, (1.0, across, (0.0, 6.0)));
+            let said: Vec<_> = crate::approximations::take().into_iter().filter_map(|n| n.loss).collect();
+            assert!(!said.is_empty(), "off-row line cut by its row, recorded {record}");
+            line.shadow = Some(DropShadow { dy: 30.0, ..line.shadow.unwrap() });
         }
     }
 }
