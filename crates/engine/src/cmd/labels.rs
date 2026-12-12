@@ -105,22 +105,178 @@ thread_local! {
     pub(crate) static PLACE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether the frame placing layer `l`'s labels would hold more than there is memory for.
-fn too_many_to_place(s: &Session, l: &rustgis_map::Layer) -> bool {
+/// What there is to draw the frame that places labels with, asked on the app's thread (a worker
+/// is given the answer).
+fn place_limit() -> usize {
     let limit = rustgis_data::memory::planned(PLACE_FLOOR, usize::MAX, 1);
     #[cfg(test)]
     let limit = PLACE_LIMIT.get().unwrap_or(limit);
-    let others = s.map().layers.iter().filter(|o| o.id != l.id && o.visible && o.raster.is_none());
-    let drawn = others.chain([l]).flat_map(|o| o.dataset.features.rows());
-    let bytes = drawn.map(|f| PLACE_FEATURE_BYTES + f.geometry().map_or(0, |g| g.coord_count()) * PLACE_VERTEX_BYTES);
-    bytes.fold(0, usize::saturating_add) > limit
+    limit
+}
+
+/// Whether the frame placing layer `l`'s labels in `map` would hold more than `limit`. It looks at
+/// Cancel as it counts, and counts the features for the progress.
+fn too_many_to_place(map: &rustgis_map::Map, l: &Layer, limit: usize) -> Result<bool, String> {
+    let others = map.layers.iter().filter(|o| o.id != l.id && o.visible && o.raster.is_none());
+    let total: usize = others.clone().chain([l]).map(|o| o.dataset.features.len()).sum();
+    rustgis_data::progress::begin(total);
+    let mut bytes = 0usize;
+    for (i, f) in others.chain([l]).flat_map(|o| o.dataset.features.rows()).enumerate() {
+        if i % 1024 == 0 {
+            rustgis_data::progress::step((total - i).min(1024)).map_err(|e| e.to_string())?;
+        }
+        bytes = bytes.saturating_add(PLACE_FEATURE_BYTES + f.geometry().map_or(0, |g| g.coord_count()) * PLACE_VERTEX_BYTES);
+    }
+    Ok(bytes > limit)
+}
+
+/// Where the map puts layer `l`'s labels, as [`placed_sites`] finds them, unless they aren't
+/// placed: the labels are paused, or there are more features to draw than there is memory for.
+struct Placed {
+    too_many: bool,
+    sites: std::collections::HashMap<(u64, usize), Site>,
+}
+
+/// Places layer `l`'s labels in `map` (a copy of the live map, drawn on) in a view of `view_size`.
+fn place(map: rustgis_map::Map, view_size: (f64, f64), l: &Layer, limit: usize) -> Result<Placed, String> {
+    if map.label_display.paused {
+        return Ok(Placed { too_many: false, sites: Default::default() });
+    }
+    if too_many_to_place(&map, l, limit)? {
+        return Ok(Placed { too_many: true, sites: Default::default() });
+    }
+    Ok(Placed { too_many: false, sites: placed_sites(map, view_size, l)? })
+}
+
+/// What a label placement is made for: the map and the view it was prepared for. The conversion is
+/// applied only while they are the same, as drawing them again here would hold the window.
+struct Stamp {
+    opened: u64,
+    map: u64,
+    view: (f64, f64),
+    camera: rustgis_map::Camera,
+    display: rustgis_map::LabelDisplay,
+    lock: Option<Vec<(rustgis_map::symbology::LabelKey, rustgis_map::LockedPlace)>>,
+    layers: Vec<Drawn>,
+}
+
+/// A layer the frame draws, as it was when the placement was prepared.
+struct Drawn {
+    id: u32,
+    instance: u64,
+    visible: bool,
+    scales: (Option<f64>, Option<f64>),
+    labels: Labeling,
+    /// `None` for the layer converted when it is read in place: its features are those of its
+    /// whole source, not the view's, which a read of the view may change meanwhile.
+    rows: Option<(std::sync::Weak<rustgis_data::Table>, u64)>,
+}
+
+impl Stamp {
+    fn of(s: &Session, id: u32) -> Self {
+        let map = s.map();
+        let layers = map
+            .layers
+            .iter()
+            .filter(|l| l.id == id || (l.visible && l.raster.is_none()))
+            .map(|l| Drawn {
+                id: l.id,
+                instance: l.instance_id(),
+                visible: l.visible,
+                scales: (l.min_scale, l.max_scale),
+                labels: l.labels.clone(),
+                rows: (l.id != id || !l.is_streamed()).then(|| (l.dataset.features.allocation_key(), l.geometry_rev)),
+            })
+            .collect();
+        Stamp {
+            opened: s.opened,
+            map: map.instance_id(),
+            view: s.view_size,
+            camera: map.camera,
+            display: map.label_display,
+            lock: map.label_lock.clone(),
+            layers,
+        }
+    }
+
+    fn same(&self, now: &Stamp) -> bool {
+        let rows =
+            |a: &Option<(std::sync::Weak<rustgis_data::Table>, u64)>, b: &Option<(std::sync::Weak<rustgis_data::Table>, u64)>| match (a, b)
+            {
+                (Some((a, rev)), Some((b, now))) => a.ptr_eq(b) && rev == now,
+                (None, None) => true,
+                _ => false,
+            };
+        self.opened == now.opened
+            && self.map == now.map
+            && self.view == now.view
+            && self.camera == now.camera
+            && self.display == now.display
+            && self.lock == now.lock
+            && self.layers.len() == now.layers.len()
+            && self.layers.iter().zip(&now.layers).all(|(a, b)| {
+                (a.id, a.instance, a.visible, a.scales) == (b.id, b.instance, b.visible, b.scales)
+                    && a.labels == b.labels
+                    && rows(&a.rows, &b.rows)
+            })
+    }
+}
+
+/// What `labels.convert` prepares on a thread of its own: the features of a layer read in place
+/// (all of its source's), and where the map places the labels, for the command to take as it
+/// lands when the map and the view are still the ones it was prepared for.
+struct ConvertAhead {
+    stamp: Stamp,
+    whole: Option<super::whole::ReadAhead>,
+    placed: Result<Placed, String>,
+}
+
+/// The key the preparation of the conversion of `l` is taken by.
+fn convert_key(l: &Layer) -> String {
+    format!("labels.convert:{}", l.instance_id())
+}
+
+/// Layer `live` holding all of its source's features `ds`, shown on the map as the live layer is
+/// (for moved labels' places, [`Dataset::shown_in`]).
+fn whole_copy(live: &Layer, mut ds: Dataset) -> Layer {
+    let mut copy = live.clone();
+    ds.shown_in = copy.dataset.shown_in;
+    copy.dataset = ds;
+    copy.source = None;
+    copy
+}
+
+/// The conversion's preparation, made on a thread of its own with progress and Cancel: a layer
+/// read in place read whole, and its labels placed by drawing a frame of the map's vector layers
+/// (`map`, a copy made when the command started).
+fn prepare_placing(
+    map: rustgis_map::Map,
+    (id, view_size, limit): (u32, (f64, f64), usize),
+    pending: Option<super::whole::Pending>,
+    stamp: Stamp,
+) -> ConvertAhead {
+    let whole = pending.map(super::whole::Pending::read);
+    let drawn = match (map.layer(id), &whole) {
+        (None, _) => Err("no such layer".to_string()),
+        // The command reads it again where it lands, and says why it failed.
+        (_, Some((_, _, Err(e)))) => Err(e.clone()),
+        (Some(live), Some((_, _, Ok((ds, _))))) => Ok(whole_copy(live, ds.clone())),
+        (Some(live), None) => Ok(live.clone()),
+    };
+    let placed = drawn.and_then(|l| place(map, view_size, &l, limit));
+    ConvertAhead { stamp, whole, placed }
 }
 
 fn prepare_convert(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
-    let layer = s.map().layer(s.layer_id(p)?).ok_or("no such layer")?;
+    let id = s.layer_id(p)?;
+    let layer = s.map().layer(id).ok_or("no such layer")?;
     // With no labels, or a view it refuses, the command can report that immediately.
     let reads = has_label_text(layer, s.map().scale()) && !refused_tilted(s);
-    let work = reads.then(|| super::whole::ahead(s, p, ctx.name)).flatten();
+    let work = reads.then(|| {
+        let (stamp, map, pending) = (Stamp::of(s, id), s.map().detached(), super::whole::Pending::of(layer));
+        let given = (id, s.view_size, place_limit());
+        super::reads::ahead(ctx.name, convert_key(layer), move || prepare_placing(map, given, pending, stamp))
+    });
     Ok(super::reads::Preparation { work, source: layer.source.clone(), ..Default::default() })
 }
 
@@ -1159,8 +1315,11 @@ struct Site {
 /// Where the map, as it stands and in a view the size of the command's, puts each of layer `l`'s
 /// labels, by feature id and class: drawn off screen on a copy of the map holding `l` (the whole
 /// of a layer read in place), its labels on. A repeated label gives the one at its line's middle.
-fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections::HashMap<(u64, usize), Site>, String> {
-    let mut map = s.map().detached();
+fn placed_sites(
+    mut map: rustgis_map::Map,
+    (width, height): (f64, f64),
+    l: &rustgis_map::Layer,
+) -> Result<std::collections::HashMap<(u64, usize), Site>, String> {
     let copy = map.layer_mut(l.id).ok_or("no such layer")?;
     *copy = l.clone();
     copy.labels.enabled = true;
@@ -1180,21 +1339,27 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
         map.label_lock_line_anchors.clear();
         map.label_display.locked = false;
     }
-    let (width, height) = s.view_size;
     let camera = map.camera;
     let view = rustgis_render::View { width, height, pixels_per_point: 1.0, camera, sky: false };
-    let frame = rustgis_render::render_offscreen(&mut map, &view).ok_or("the labels couldn't be placed; try again")?;
+    // The drawing looks at Cancel itself: a frame it gave up is a cancelled run, not a failed one.
+    let frame = rustgis_render::render_offscreen(&mut map, &view).ok_or_else(|| {
+        rustgis_data::progress::check().err().map_or_else(|| "the labels couldn't be placed; try again".to_string(), |e| e.to_string())
+    })?;
     let globe = map.projection.is_globe().then(|| rustgis_map::Globe::new(&camera, width, height));
     let to = l.dataset.lonlat_conversion().map_err(|e| format!("{}: {e}", l.name))?;
     let keyed: std::collections::HashSet<u64> = frame.keyed_labels().filter(|(k, _)| k.0 == l.id).map(|(k, _)| k.1).collect();
     // The label points of the features the view labelled, found in one pass.
-    let own: std::collections::HashMap<u64, Coord> = l
-        .dataset
-        .features
-        .rows()
-        .filter(|f| keyed.contains(&f.id()))
-        .filter_map(|f| Some((f.id(), f.geometry()?.label_point()?)))
-        .collect();
+    let count = l.dataset.features.len();
+    rustgis_data::progress::begin(count);
+    let mut own = std::collections::HashMap::<u64, Coord>::new();
+    for (i, f) in l.dataset.features.rows().enumerate() {
+        if i % 1024 == 0 {
+            rustgis_data::progress::step((count - i).min(1024)).map_err(|e| e.to_string())?;
+        }
+        if let Some(at) = keyed.contains(&f.id()).then(|| f.geometry()?.label_point()).flatten() {
+            own.insert(f.id(), at);
+        }
+    }
     let on_screen = |lonlat: Coord| match &globe {
         Some(globe) => globe.forward(lonlat),
         None => map.to_map(lonlat).map(|m| camera.to_screen(m, width, height)),
@@ -1239,13 +1404,16 @@ fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections:
 ///
 /// It places the labels first, drawing one frame of the map's vector layers on a copy (no rasters,
 /// tiles or terrain), at the command's view size and with the layer's labels on, unless they hold
-/// more than there is memory to draw, when each label is left at its feature's label point. That
-/// stays on the app's thread too: the points have to match the map the undoable step changes. Its
-/// cost grows with all those layers, not only this one (some 75 ms for 20,000 points, debug), and
-/// it has no Cancel within it.
+/// more than there is memory to draw, when each label is left at its feature's label point. Its
+/// cost grows with all those layers, not only this one, so the app does that on its thread of its
+/// own too, with the read and with progress and **Cancel** ([`prepare_convert`]), and the command
+/// takes it as it lands when the map and the view are still the ones it was prepared for;
+/// otherwise it says so and changes nothing, as drawing them again here would hold the window.
+/// A script or the command line places them where the command runs.
 fn convert(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let scale = s.map().scale();
+    let mut ahead = super::reads::take::<ConvertAhead>(s, &convert_key(s.map().layer(id).ok_or("no such layer")?));
     // Refused before a layer read in place is read whole for nothing.
     if !has_label_text(s.map().layer(id).ok_or("no such layer")?, scale) {
         return Err("the layer has no label field".into());
@@ -1254,15 +1422,19 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     if refused_tilted(s) {
         return Err("the view is tilted; look straight down to convert labels, as they're placed as the map shows them".into());
     }
+    if let Some(made) = &ahead
+        && !made.stamp.same(&Stamp::of(s, id))
+    {
+        let name = &s.map().layer(id).ok_or("no such layer")?.name;
+        return Err(format!("{name}: the map or its view changed while the labels were placed: convert again"));
+    }
     // Its features, all of them: a copy of a layer read in place holds those of its whole source.
     let whole = if s.map().layer(id).ok_or("no such layer")?.is_streamed() {
-        let (mut ds, unread) = super::whole::take_or_read(s, id)?;
-        let mut copy = s.map().layer(id).ok_or("no such layer")?.clone();
-        // Shown on the map as the live layer is, for moved labels' places (Dataset::shown_in).
-        ds.shown_in = copy.dataset.shown_in;
-        copy.dataset = ds;
-        copy.source = None;
-        Some((copy, unread))
+        let (ds, unread) = match &mut ahead {
+            Some(made) => super::whole::resolve(s.map().layer(id).ok_or("no such layer")?, made.whole.take())?,
+            None => super::whole::take_or_read(s, id)?,
+        };
+        Some((whole_copy(s.map().layer(id).ok_or("no such layer")?, ds), unread))
     } else {
         None
     };
@@ -1284,9 +1456,11 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     }
     let classes = !l.labels.classes.is_empty();
     // Not placed paused, or with more to draw than there is memory for: then at label points.
-    let too_many = !paused && too_many_to_place(s, l);
+    let Placed { too_many, sites } = match ahead {
+        Some(made) => made.placed?,
+        None => place(s.map().detached(), s.view_size, l, place_limit())?,
+    };
     let placing = !paused && !too_many;
-    let sites = if placing { placed_sites(s, l)? } else { Default::default() };
     // Labels the view didn't place, left at their feature's label point.
     let mut not_placed = 0usize;
     let rows = l.visible_rows();

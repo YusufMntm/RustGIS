@@ -398,3 +398,75 @@ fn vertices_count_towards_what_a_frame_may_draw() {
     crate::cmd::labels::PLACE_LIMIT.set(None);
     assert!(said(&s, mark, "too many features to place"));
 }
+
+/// Prepares `labels.convert` as the desktop does: the read made on its own thread under `control`.
+fn prepared_convert(
+    s: &mut Session,
+    params: &Value,
+    control: &std::sync::Arc<rustgis_analysis::control::Control>,
+) -> Result<crate::cmd::reads::Read, String> {
+    let read = crate::cmd::reads::read_ahead(s, "labels.convert", params)?;
+    assert!(read.reads(), "converting should prepare its labels in the background");
+    read.run(control)
+}
+
+#[test]
+fn a_conversion_prepared_in_the_background_gives_what_running_it_here_gives() {
+    let params = json!({"layer": "Cities"});
+    let mut here = world();
+    let mark = here.notice_mark();
+    here.run("labels.convert", &params).unwrap();
+    let mut ahead = world();
+    let ahead_mark = ahead.notice_mark();
+    let read = prepared_convert(&mut ahead, &params, &rustgis_analysis::control::Control::new()).unwrap();
+    crate::cmd::reads::read_land(&mut ahead, read).unwrap();
+    let points = |s: &Session| {
+        let ds = &s.map().layer_by_name("Cities Annotation").unwrap().dataset;
+        ds.features.rows().map(|f| f.geometry().unwrap().label_point()).collect::<Vec<_>>()
+    };
+    assert!(!points(&here).is_empty());
+    assert_eq!(points(&here), points(&ahead));
+    let texts = |s: &Session, mark| s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    assert_eq!(texts(&here, mark), texts(&ahead, ahead_mark));
+}
+
+#[test]
+fn a_cancelled_preparation_changes_nothing() {
+    let mut s = world();
+    let (before, depth) = (s.map().layers.len(), s.undo_depth());
+    let labels = s.map().layer_by_name("Cities").unwrap().labels.clone();
+    let control = rustgis_analysis::control::Control::cancelled_once_started();
+    let result = prepared_convert(&mut s, &json!({"layer": "Cities"}), &control)
+        .and_then(|read| crate::cmd::reads::read_land(&mut s, read).map_err(|e| e.to_string()));
+    assert!(result.unwrap_err().contains("cancelled"));
+    assert_eq!((s.map().layers.len(), s.undo_depth()), (before, depth));
+    assert!(s.map().layer_by_name("Cities Annotation").is_none());
+    assert!(s.map().layer_by_name("Cities").unwrap().labels == labels, "its own labels are as they were");
+}
+
+#[test]
+fn a_map_or_view_changed_while_the_labels_were_placed_is_refused() {
+    let changes: [(&str, fn(&mut Session)); 4] = [
+        ("panned", |s| s.map_mut().camera.bearing = 25.0),
+        ("resized", |s| s.view_size = (s.view_size.0 + 40.0, s.view_size.1)),
+        ("edited", |s| {
+            s.run("edit.setValue", &json!({"layer": "Cities", "row": 0, "field": "name", "value": "Elsewhere"})).unwrap();
+        }),
+        ("paused", |s| s.map_mut().label_display.paused = true),
+    ];
+    for (what, change) in changes {
+        let mut s = world();
+        let read = prepared_convert(&mut s, &json!({"layer": "Cities"}), &rustgis_analysis::control::Control::new()).unwrap();
+        change(&mut s);
+        let depth = s.undo_depth();
+        let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err().to_string();
+        assert!(error.contains("changed while the labels were placed"), "{what}: {error}");
+        assert!(s.map().layer_by_name("Cities Annotation").is_none(), "{what}: made the annotation");
+        assert_eq!(s.undo_depth(), depth, "{what}: left a step in Undo");
+    }
+    // Left as it was, it lands.
+    let mut s = world();
+    let read = prepared_convert(&mut s, &json!({"layer": "Cities"}), &rustgis_analysis::control::Control::new()).unwrap();
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert!(s.map().layer_by_name("Cities Annotation").is_some());
+}
