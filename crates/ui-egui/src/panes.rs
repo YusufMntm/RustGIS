@@ -112,9 +112,15 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         });
         app.ui.pane_rects[1] = Some(pane.response.rect);
     }
-    // Here rather than in the Symbology and Labeling panes, so a drag still finishes if the pane
-    // closes meanwhile; and after the panes, so a change the picker reports as the pointer is let
-    // go joins the drag instead of running a command of its own.
+    finish_drags(app, ui);
+}
+
+/// Ends the colour and label-size drags whose pointer is let go. Here rather than in the Symbology
+/// and Labeling panes, so a drag still finishes if the pane closes meanwhile; and after the panes,
+/// so a change the picker reports as the pointer is let go joins the drag instead of running a
+/// command of its own. A pane in a system window of its own calls this after it too (#4084): each
+/// drag is ended with the input of the window it began in.
+pub(crate) fn finish_drags(app: &mut RustGisApp, ui: &Ui) {
     finish_class_color_drag(app, ui);
     crate::labelpane::finish_color_drag(app, ui);
     crate::ribbon::finish_label_size_drag(app, ui);
@@ -633,6 +639,8 @@ pub struct Stack<'a> {
     pub strokes: &'a [LineStroke],
     pub fills: &'a [FillLayer],
     pub levels: bool,
+    /// A polygon layer's outline level ([`Layer::fill_outline_level`]).
+    pub outline: Option<u8>,
 }
 
 impl<'a> Stack<'a> {
@@ -646,6 +654,7 @@ impl<'a> Stack<'a> {
             strokes: if strokes.is_empty() { &l.line_strokes } else { strokes },
             fills: if fills.is_empty() { &l.fill_layers } else { fills },
             levels: l.stroke_levels,
+            outline: l.fill_outline_level,
         }
     }
 }
@@ -752,7 +761,10 @@ fn patch_sized(p: &egui::Painter, r: Rect, s: &Symbol, g: GeometryType, k: Optio
             let k = k.unwrap_or(1.0).min(half / strokes_reach(stack.strokes, s));
             strokes_preview(&p.with_clip_rect(r), (r.min.x + 2.0, r.max.x - 2.0), r.center().y, stack.strokes, s, stack.levels, k);
         }
-        GeometryType::Polygon if !stack.fills.is_empty() => crate::fill_editor::preview(p, r.shrink(2.0), stack.fills, s),
+        GeometryType::Polygon if !stack.fills.is_empty() => {
+            let (shown, under) = crate::fill_editor::in_levels(stack.fills, stack.levels, stack.outline);
+            crate::fill_editor::preview(p, r.shrink(2.0), &shown, under, s)
+        }
         GeometryType::Point => {
             // At most 14 points tall (less in a shorter patch), as far as its shape and half its
             // outline reach (a star's top point past its size). A shape is cut to the patch, as the
@@ -2412,7 +2424,18 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
                             ("matched", &matched.to_string()),
                             ("renderer", tl_raw!(l.renderer.kind_label())),
                         ];
-                        if src.sampled_matches() {
+                        let narrowed = src.sampled_narrowed();
+                        if narrowed == Some(rustgis_engine::data::source::Applied::Part) {
+                            crate::i18n::fmt(
+                                "{type} · {format}, read in place · a sample of {n} of the {matched} features in view matching part of the definition query (zoom in to see them all) · {renderer}",
+                                &args,
+                            )
+                        } else if narrowed == Some(rustgis_engine::data::source::Applied::Rechecked) {
+                            crate::i18n::fmt(
+                                "{type} · {format}, read in place · a sample of {n} of the {matched} features in view the database matches to the definition query (zoom in to see them all) · {renderer}",
+                                &args,
+                            )
+                        } else if src.sampled_matches() {
                             crate::i18n::fmt(
                                 "{type} · {format}, read in place · a sample of {n} of the {matched} features in view matching the definition query (zoom in to see them all) · {renderer}",
                                 &args,
@@ -6123,6 +6146,8 @@ pub(crate) struct ClassColorDrag {
     preview: rustgis_engine::map::Rgba,
     params: Value,
     before: ClassColorBefore,
+    /// The window the drag is in, whose input says when it is let go (#4084).
+    viewport: egui::ViewportId,
 }
 
 impl ClassColorDrag {
@@ -6270,9 +6295,8 @@ pub(crate) fn without_class_color_preview<T>(app: &mut RustGisApp, keep_after_ch
 }
 
 fn finish_class_color_drag(app: &mut RustGisApp, ui: &Ui) {
-    // Still dragging: the pointer is down and the window has focus (a release outside a window
-    // that lost focus may never arrive).
-    if ui.input(|i| i.pointer.primary_down() && i.focused) {
+    let Some(viewport) = app.class_color_drag.as_ref().map(|d| d.viewport) else { return };
+    if crate::widgets::drag_held(app, ui.ctx(), viewport) {
         return;
     }
     let Some(drag) = app.class_color_drag.take() else {
@@ -6522,6 +6546,7 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                                 preview: color,
                                 params,
                                 before,
+                                viewport: ui.ctx().viewport_id(),
                             });
                         } else {
                             run_class_style(app, params);
@@ -9008,6 +9033,7 @@ fn raster_class_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, rl: &rustgis_
                                     preview: color,
                                     params,
                                     before,
+                                    viewport: ui.ctx().viewport_id(),
                                 });
                             } else {
                                 run_class_style(app, params);
@@ -10407,6 +10433,7 @@ pub(crate) mod tests {
         }
         app.session.active_layer = app.session.map().layer_by_name("Countries").map(|l| l.id);
         let dots = |marker| FillLayer {
+            level: None,
             color: None,
             pattern: FillPattern::Dots {
                 marker,
@@ -13601,6 +13628,7 @@ mod install_completion_tests {
             preview: preview_color,
             params: json!({"layer": id, "value": "12345", "color": "#FF0000FF"}),
             before: ClassColorBefore::Raster(before_color.clone()),
+            viewport: egui::ViewportId::ROOT,
         });
         // Run an intervening label edit mid-drag: its undo snapshot must record `orig_color`, not
         // `preview_color`, and the drag stays alive for release.
@@ -13662,6 +13690,7 @@ mod install_completion_tests {
             preview: v_preview,
             params: json!({"layer": vid, "value": "a", "color": "#00AA00FF"}),
             before: ClassColorBefore::Vector { renderer: Box::new(v_before_renderer), fill: Some(v_orig_fill) },
+            viewport: egui::ViewportId::ROOT,
         });
         h.state_mut().run("layer.classStyle", json!({"layer": vid, "value": "b", "label": "Mid-drag vector"})).unwrap();
         h.step();
@@ -13715,6 +13744,7 @@ mod install_completion_tests {
             preview: preview_color,
             params: json!({"layer": id, "value": "12345", "color": "#0000FFFF"}),
             before: ClassColorBefore::Raster(before_color),
+            viewport: egui::ViewportId::ROOT,
         });
         h.state_mut().session.project.active_map = 1;
         h.step();
@@ -13789,6 +13819,7 @@ mod install_completion_tests {
             preview: preview_color,
             params: json!({"layer": id, "value": "1", "color": committed_color.hex8()}),
             before: ClassColorBefore::Raster(before_color),
+            viewport: egui::ViewportId::ROOT,
         });
 
         let color_of_1 = |app: &RustGisApp| -> Rgba {
@@ -13897,6 +13928,7 @@ mod install_completion_tests {
             preview: preview_color,
             params: json!({"layer": id, "value": "1", "color": "#FF0000FF"}),
             before: ClassColorBefore::Raster(before_color),
+            viewport: egui::ViewportId::ROOT,
         });
 
         let mut h = egui_kittest::Harness::builder().with_size(vec2(200.0, 200.0)).build_ui_state(
@@ -13987,6 +14019,7 @@ mod install_completion_tests {
             preview,
             params: json!({"layer": id, "index": 0, "color": "#FF0000FF"}),
             before: ClassColorBefore::Raster(before),
+            viewport: egui::ViewportId::ROOT,
         });
         h.state_mut().run("layer.classStyle", json!({"layer": id, "index": 1, "label": "Mid"})).unwrap();
         assert!(h.state().class_color_drag.is_some(), "label-only edit on same band keeps Classify colour drag alive");
