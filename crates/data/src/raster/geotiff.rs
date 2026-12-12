@@ -2763,7 +2763,9 @@ pub fn write_all_within(r: &Raster, limit: &Limit) -> Result<Vec<u8>> {
 
 /// Whether [`write_all`] writes `r`'s bands as bytes: an 8-bit raster whose every valid value is a
 /// whole number in 0–255, with an empty cell only where no-data can mark it. Only an 8-bit raster:
-/// a float one holding byte-range values keeps its type and range.
+/// a float one holding byte-range values keeps its type and range. One pass over every cell of
+/// every band (only for a `UInt8` raster whose bands fit bytes), with no look at Cancel inside it;
+/// [`all_writes_nodata_as_nan`] makes it again for the export's note.
 fn every_in_bytes(r: &Raster) -> bool {
     let in_bytes = |v: &f32| !r.is_valid(*v) || (v.fract() == 0.0 && (0.0..=255.0).contains(v));
     let marked = |v: &f32| r.nodata.is_some() || r.is_valid(*v);
