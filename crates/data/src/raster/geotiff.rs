@@ -1994,6 +1994,65 @@ fn read_sparse_limited(parts: &Sparse, name: &str, max: usize) -> Result<Partial
     out.map(|r| Partial::Done(Box::new(r)))
 }
 
+/// How a TIFF stores its image, from its tags alone (no pixels are read): what `raster.info` says
+/// of the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stored {
+    /// The first image's compression, by name (`LZW`, `Deflate`, `None`, …).
+    pub compression: String,
+    /// The images after the first that are smaller than it, mask images left out: its internal
+    /// overviews.
+    pub overviews: usize,
+    /// Every image in the file, mask images left out (an external `.ovr`'s overview levels).
+    pub images: usize,
+}
+
+/// The name of a TIFF Compression tag value.
+fn compression_name(code: u16) -> String {
+    match code {
+        1 => "None".into(),
+        5 => "LZW".into(),
+        6 | 7 => "JPEG".into(),
+        8 | 32946 => "Deflate".into(),
+        32773 => "PackBits".into(),
+        34887 => "LERC".into(),
+        34925 => "LZMA".into(),
+        50000 => "ZSTD".into(),
+        50001 => "WebP".into(),
+        other => format!("compression {other}"),
+    }
+}
+
+/// How the TIFF `input` is stored ([`Stored`]), or `None` for anything that isn't a TIFF whose
+/// first image's header reads. Looks at most [`MAX_IFDS`] images deep, so a file of thousands of
+/// pages costs a bounded read.
+pub fn stored_as<R: Read + Seek>(input: R) -> Option<Stored> {
+    let mut dec = Decoder::new(input).ok()?.with_limits(limits());
+    let compression = compression_name(dec.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten().unwrap_or(1));
+    let (w, h) = dec.dimensions().ok()?;
+    let (mut images, mut overviews) = (1, 0);
+    for _ in 1..MAX_IFDS {
+        if !dec.more_images() || dec.next_image().is_err() {
+            break;
+        }
+        // A transparency mask is no image of its own.
+        if dec.find_tag_unsigned::<u32>(Tag::NewSubfileType).ok().flatten().unwrap_or(0) & 4 != 0 {
+            continue;
+        }
+        images += 1;
+        if dec.dimensions().is_ok_and(|(ow, oh)| ow < w && oh < h) {
+            overviews += 1;
+        }
+    }
+    Some(Stored { compression, overviews, images })
+}
+
+/// [`stored_as`] of a file (opened as every read of a file is, so a run's guard applies).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn stored_at(path: &std::path::Path) -> Option<Stored> {
+    stored_as(std::io::BufReader::new(crate::provenance::open(path).ok()?))
+}
+
 /// [`read`] from a file, decoding its strips or tiles on several threads.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_file(path: &std::path::Path, name: &str) -> Result<Raster> {
@@ -6396,6 +6455,33 @@ mod tests {
         assert_ne!(f32::from(luma), red);
         layout.nodata = Some(f64::from(luma));
         assert_eq!(chunk(&layout, 1, 0)[0][16 * 64 + 16], red);
+    }
+
+    /// #4229: how a TIFF is stored comes from its tags: the first image's compression, the smaller
+    /// images after it as overviews, a transparency mask as none.
+    #[test]
+    fn a_tiff_says_its_compression_and_how_many_overviews_it_holds() {
+        use tiff::encoder::{Compression, TiffEncoder, colortype};
+        let stored = |compression: Compression, sizes: &[u32]| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            {
+                let mut enc = TiffEncoder::new(&mut out).unwrap().with_compression(compression);
+                for &w in sizes {
+                    enc.write_image::<colortype::Gray8>(w, w, &vec![7u8; (w * w) as usize]).unwrap();
+                }
+            }
+            out.set_position(0);
+            stored_as(out)
+        };
+        let lzw = stored(Compression::Lzw, &[16, 8, 4]).unwrap();
+        assert_eq!((lzw.compression.as_str(), lzw.overviews, lzw.images), ("LZW", 2, 3));
+        let plain = stored(Compression::Uncompressed, &[16]).unwrap();
+        assert_eq!((plain.compression.as_str(), plain.overviews, plain.images), ("None", 0, 1));
+        let deflate = stored(Compression::Deflate(Default::default()), &[16, 8]).unwrap();
+        assert_eq!((deflate.compression.as_str(), deflate.overviews), ("Deflate", 1));
+        // Not a TIFF: nothing to say.
+        assert_eq!(stored_as(std::io::Cursor::new(b"not a tiff at all".to_vec())), None);
+        assert_eq!(stored_as(std::io::Cursor::new(Vec::new())), None);
     }
 
     #[test]

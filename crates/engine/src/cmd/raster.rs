@@ -2952,6 +2952,152 @@ fn bands(s: &mut Session, p: &Value) -> CmdResult {
     })
 }
 
+/// A value to 12 significant digits with trailing zeros dropped: a stored `0.20000000000000107`
+/// reads `0.2`.
+fn twelve(v: f64) -> String {
+    format!("{v:.11e}").parse::<f64>().map_or_else(|_| v.to_string(), |r| r.to_string())
+}
+
+/// The unit of a system's coordinates, by name and by symbol.
+fn crs_unit(crs: rustgis_data::raster::Crs) -> (&'static str, &'static str) {
+    if crs.is_geographic() {
+        return ("degrees", "°");
+    }
+    let metres = crs.metres_per_unit();
+    if (metres - 1.0).abs() < 1e-9 {
+        ("metres", "m")
+    } else if (metres - 0.3048).abs() < 1e-9 {
+        ("feet", "ft")
+    } else if (metres - 1200.0 / 3937.0).abs() < 1e-9 {
+        ("US survey feet", "US ft")
+    } else {
+        ("units", "units")
+    }
+}
+
+/// The stretch's parameters and whether DRA is on, for `raster.info`.
+fn stretch_settings(style: &RasterStyle) -> Value {
+    let mut out = json!({"type": style.stretch.code(), "dra": style.dra});
+    match style.stretch {
+        Stretch::PercentClip { low, high } => (out["low"], out["high"]) = (json!(low), json!(high)),
+        Stretch::StandardDeviation { n } => out["n"] = json!(n),
+        Stretch::Custom { min, max, bands } => {
+            (out["min"], out["max"]) = (json!(min), json!(max));
+            if let Some(bands) = bands {
+                out["bands"] = json!(bands);
+            }
+        }
+        Stretch::None | Stretch::MinMax | Stretch::HistogramEqualize => {}
+    }
+    out
+}
+
+/// The bounds each drawn channel is stretched between, as the map draws them (the mask's pixels
+/// left out). With DRA on they come from the pixels in view, which only drawing reads: said, with
+/// no numbers, unless the stretch's bounds are fixed. A layer drawn by classes, a colour table or
+/// relief has no stretch: no bands.
+fn drawn_bounds(rl: &RasterLayer, r: &Raster) -> Value {
+    let channels: &[&str] = match &rl.style.renderer {
+        RasterRenderer::Stretch { .. } => &["gray"],
+        RasterRenderer::Rgb { .. } => &["red", "green", "blue"],
+        _ => &[],
+    };
+    // Fixed bounds ignore the statistics, so the view's don't move them ([`Normalizer::for_channel`]).
+    let fixed = matches!(rl.style.stretch, Stretch::Custom { .. }) || (rl.style.stretch == Stretch::None && r.data_type == "UInt8");
+    if rl.style.dra && !fixed && !channels.is_empty() {
+        return json!({"from": "view", "bands": null, "note": "DRA draws between the bounds of the pixels in view, known only as the map draws"});
+    }
+    let drawn = rl.style.renderer.bands();
+    let bands: Vec<Value> = channels
+        .iter()
+        .enumerate()
+        .filter_map(|(i, channel)| {
+            let (min, max) = channel_range(rl, r, i)?;
+            Some(json!({"band": drawn.get(i)? + 1, "channel": channel, "min": min, "max": max}))
+        })
+        .collect();
+    json!({"from": "layer", "bands": bands})
+}
+
+/// The name of a raster file format by its extension (GDAL's long names where short).
+fn format_name(ext: &str) -> String {
+    match ext {
+        "asc" => "ASCII Grid".into(),
+        "png" => "PNG".into(),
+        "jpg" | "jpeg" => "JPEG".into(),
+        "img" => "Erdas Imagine".into(),
+        "nc" => "NetCDF".into(),
+        "jp2" => "JPEG 2000".into(),
+        "tif" | "tiff" => "TIFF".into(),
+        other => other.to_uppercase(),
+    }
+}
+
+/// An external `<path>.ovr` beside the source file, which isn't read (`read` says so), with its
+/// levels when its header reads. Null where there is none, and in the browser.
+fn external_overviews(path: &str) -> Value {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let ovr = format!("{path}.ovr");
+        let ovr = Path::new(&ovr);
+        let Some(name) = ovr.file_name().filter(|_| ovr.is_file()) else { return Value::Null };
+        let mut out = json!({"path": name.to_string_lossy(), "read": false});
+        if let Some(stored) = raster::geotiff::stored_at(ovr) {
+            out["levels"] = json!(stored.images);
+        }
+        out
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        Value::Null
+    }
+}
+
+/// The layer's source when it is a file on this computer: never a web address or a source read in
+/// place from one, whose header `raster.info` doesn't fetch.
+fn local_path(rl: &RasterLayer) -> Option<&str> {
+    rl.path.as_deref().filter(|p| !rl.in_place && !p.contains("://"))
+}
+
+/// How the layer's file is stored, for `raster.info`: its format, its compression and overviews
+/// where the file is a TIFF whose header reads, the format's name alone for another file. Null for
+/// a layer with no file (a computed one).
+fn stored_file(rl: &RasterLayer, r: &Raster) -> Value {
+    // A computed layer holds the GeoTIFF it was written as and has a file name to export under, but no file of its own.
+    if rl.written_file().is_some() {
+        return Value::Null;
+    }
+    // Only a path or embedded bytes make a file.
+    let Some(name) = rl.path.as_deref().or(rl.file_name.as_deref().filter(|_| rl.embedded.is_some())) else { return Value::Null };
+    let ext = Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let stored = if !matches!(ext.as_str(), "tif" | "tiff") {
+        None
+    } else if let (None, Some(bytes)) = (&rl.path, &rl.embedded) {
+        raster::geotiff::stored_as(std::io::Cursor::new(bytes.as_slice()))
+    } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            local_path(rl).and_then(|p| raster::geotiff::stored_at(Path::new(p)))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    };
+    match stored {
+        Some(stored) => {
+            let external = local_path(rl).map_or(Value::Null, external_overviews);
+            json!({
+                "format": if r.georeferenced { "GeoTIFF" } else { "TIFF" },
+                "compression": stored.compression,
+                "overviews": {"internal": stored.overviews, "external": external},
+            })
+        }
+        None => json!({"format": format_name(&ext), "compression": null, "overviews": null}),
+    }
+}
+
 fn info(s: &mut Session, p: &Value) -> CmdResult {
     let (id, r) = get(s, p)?;
     let rl = s.map().layer(id).and_then(|l| l.raster.as_ref()).ok_or("no layer")?;
@@ -2961,6 +3107,12 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
         None => rl.file_name.clone(),
     };
     let (cx, cy) = r.cell_size();
+    let (unit, symbol) = crs_unit(r.crs);
+    // A scan's transform is a stand-in: no ground extent or cell size to give.
+    let placed = r.georeferenced;
+    let t = &r.transform;
+    let x = (t.origin_x, t.origin_x + t.pixel_width * f64::from(r.width));
+    let y = (t.origin_y, t.origin_y + t.pixel_height * f64::from(r.height));
     Ok(json!({
         "name": r.name,
         "source": source,
@@ -2979,6 +3131,12 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
         "renderer": rl.style.renderer.label(),
         "stretch": rl.style.stretch.label(),
         "mask": (!rl.style.mask.is_empty()).then(|| rl.style.mask.label()),
+        "stretchSettings": stretch_settings(&rl.style),
+        "drawnBounds": drawn_bounds(rl, &r),
+        "extentInCrs": placed.then(|| json!({"xmin": x.0.min(x.1), "ymin": y.0.min(y.1), "xmax": x.0.max(x.1), "ymax": y.0.max(y.1), "unit": unit})),
+        "cellSizeUnit": placed.then_some(unit),
+        "cellSizeText": placed.then(|| format!("{} × {}{}{symbol}", twelve(cx), twelve(cy), if symbol == "°" { "" } else { " " })),
+        "file": stored_file(rl, &r),
     }))
 }
 
