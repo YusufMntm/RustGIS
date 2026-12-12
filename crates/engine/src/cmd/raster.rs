@@ -507,10 +507,7 @@ fn export_band(p: &Value, r: &Raster, cog: bool) -> Result<(usize, bool), String
             }
             Ok((0, every))
         }
-        // A fractional number would be cut to the whole one below it, a band nobody asked for.
-        Some(_) if f(p, "band").filter(|v| v.fract() == 0.0).is_none() => {
-            Err(format!("band must be a whole number from 1 to {} or \"all\"", r.band_count()))
-        }
+        // A number: [`band`] refuses one that isn't whole, or text, as every band parameter does.
         Some(_) => Ok((band(p, "band", r)?.unwrap_or(0), false)),
     }
 }

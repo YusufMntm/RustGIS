@@ -2777,17 +2777,15 @@ fn every_in_bytes(r: &Raster) -> bool {
 /// Whether [`write_all`] writes `r`'s no-data as NaN (tagged `nan`) where the layer's is a number:
 /// a raster with an integer alpha band past what [`write`] keeps, written as floats, whose valid
 /// alpha divided by its opaque value would come to its no-data value ([`alpha_hits_no_data`]), so
-/// the file can't keep that number as its marker. For the export to say so.
+/// the file can't keep that number as its marker. For the export to say so, of a raster that isn't
+/// a colour one.
 pub fn all_writes_nodata_as_nan(r: &Raster) -> bool {
-    let rgb = matches!(r.color, ColorHint::Rgb { .. }) && r.bands.len() >= 3;
     if r.nodata.is_none() || written_bands(r, 0).len() >= r.bands.len() {
         return false;
     }
-    let alpha_band = if rgb {
-        matches!(r.color, ColorHint::Rgb { alpha: true }).then_some(3)
-    } else {
-        matches!(r.color, ColorHint::GrayAlpha).then_some(1)
-    };
+    // Only a grey raster's alpha: `share.exportRaster` writes every band of a raster that isn't a
+    // colour one, so a colour raster's alpha never reaches this.
+    let alpha_band = matches!(r.color, ColorHint::GrayAlpha).then_some(1);
     let opaque = super::alpha_max(&r.data_type);
     alpha_band.and_then(|a| r.bands.get(a)).is_some_and(|b| alpha_hits_no_data(r, opaque, &b.data)) && !every_in_bytes(r)
 }

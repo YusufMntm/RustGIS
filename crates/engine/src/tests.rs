@@ -35828,15 +35828,15 @@ fn export_raster_band_all_writes_every_band() {
     let two = read_path(&dir.join("two.tif")).unwrap();
     assert_eq!((two.band_count(), two.bands[0].data == want.bands[1].data), (1, true));
     // Anything else is refused, with no file written; so is "all" with a cloud-optimised file.
-    let whole = "band must be a whole number from 1 to 3 or \"all\"";
+    let whole = "a band is a whole number; the raster has bands 1–3";
     for (bad, want) in [
-        (json!("blue"), whole),
-        (json!(true), whole),
-        (json!([1, 2]), whole),
-        (json!(1.5), whole),
-        (json!(2.9), whole),
-        (json!(0), "band 0: the raster has bands 1–3"),
-        (json!(4), "band 4: the raster has bands 1–3"),
+        (json!("blue"), format!(r#"band "blue": {whole}"#)),
+        (json!(true), format!("band true: {whole}")),
+        (json!([1, 2]), format!("band [1,2]: {whole}")),
+        (json!(1.5), format!("band 1.5: {whole}")),
+        (json!(2.9), format!("band 2.9: {whole}")),
+        (json!(0), "band 0: the raster has bands 1–3".to_string()),
+        (json!(4), "band 4: the raster has bands 1–3".to_string()),
     ] {
         let e = s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("bad.tif"), "band": bad})).unwrap_err();
         assert_eq!(e, want, "{bad}");
