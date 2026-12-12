@@ -126,6 +126,8 @@ pub(crate) struct Pending {
 impl Pending {
     /// `l`'s whole read, or `None` for a layer in memory.
     pub(crate) fn of(l: &Layer) -> Option<Self> {
+        // Checked before the copy: a layer in memory has no whole read to make.
+        l.source.as_ref()?;
         let mut copy = l.clone();
         let source = copy.source.as_mut()?;
         // Its own read: the live layer keeps the one under way.

@@ -168,10 +168,16 @@ struct Stamp {
     layers: Vec<Drawn>,
 }
 
-/// A layer the frame draws, as it was when the placement was prepared.
+/// A vector layer of the map, as it was when the placement was prepared: one the frame draws, or a
+/// hidden one, which can still guide labels along its lines (by its name).
 struct Drawn {
     id: u32,
     instance: u64,
+    /// Its name: the annotation's default name is made from the converted layer's, and a guide
+    /// layer is found by its name.
+    name: String,
+    /// The scale its symbols and labels are drawn at their size, which their offsets follow.
+    reference_scale: Option<f64>,
     visible: bool,
     scales: (Option<f64>, Option<f64>),
     labels: Labeling,
@@ -204,12 +210,14 @@ impl Stamp {
         let layers = map
             .layers
             .iter()
-            .filter(|l| l.id == id || (l.visible && l.raster.is_none()))
+            .filter(|l| l.id == id || l.raster.is_none())
             .map(|l| {
                 let in_place = l.id == id && l.is_streamed();
                 Drawn {
                     id: l.id,
                     instance: l.instance_id(),
+                    name: l.name.clone(),
+                    reference_scale: l.reference_scale,
                     visible: l.visible,
                     scales: (l.min_scale, l.max_scale),
                     labels: l.labels.clone(),
@@ -255,6 +263,7 @@ impl Stamp {
             && self.layers.len() == now.layers.len()
             && self.layers.iter().zip(&now.layers).all(|(a, b)| {
                 (a.id, a.instance, a.visible, a.scales) == (b.id, b.instance, b.visible, b.scales)
+                    && (&a.name, a.reference_scale) == (&b.name, b.reference_scale)
                     && a.labels == b.labels
                     && a.definition_query == b.definition_query
                     && rows(&a.rows, &b.rows)
