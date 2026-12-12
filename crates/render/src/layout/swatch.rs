@@ -62,8 +62,10 @@ pub(super) fn swatch(
             return;
         }
         // No picture to cast them in: the swatch alone, as without them, and said when they would
-        // show. A swatch that shows no ink casts no shadow, so none is lost.
-        if ink.is_some() && shows_ink((x, y, w, h), (lo, y, hi - lo, h), gt, (s, strokes, fills), (across, ppp * k)) {
+        // show. A swatch that shows no ink casts no shadow, so none is lost. Its ink is looked for
+        // anywhere, not only in its row: a shadow can be cast into the row from ink outside it.
+        let anywhere = (-1e30, -1e30, 2e30, 2e30);
+        if ink.is_some() && shows_ink((x, y, w, h), anywhere, gt, (s, strokes, fills), (across, ppp * k)) {
             crate::approximations::legend_shadow_left_out(&l.name, b.what());
         }
     }
@@ -1025,6 +1027,22 @@ mod tests {
             assert!(said.contains(&LossCode::DroppedEffect), "red, recorded {record}: {said:?}");
             let said = run(&red_poly, record, false);
             assert!(said.is_empty(), "red drawn, recorded {record}: {said:?}");
+        }
+        // A line drawn wholly above its row casts its shadow into the row: said when it can't be.
+        let line_id = map.add_dataset(Dataset::new("Roads", GeometryType::Polyline, Vec::new()));
+        let mut line = map.layer(line_id).unwrap().clone();
+        line.shadow = Some(DropShadow { dx: 0.0, dy: 30.0, blur: 0.0, color: Rgba::rgb(0, 0, 0), opacity: 1.0 });
+        let s = line.symbol(0);
+        let off_row =
+            [rustgis_map::LineStroke { color: Some(Rgba::rgb(200, 0, 0)), width: Some(2.0), offset: -30.0, ..Default::default() }];
+        for record in [false, true] {
+            let mut pm = if record { Canvas::recording(60, 80).unwrap() } else { Canvas::new(60, 80).unwrap() };
+            let _ = crate::approximations::take();
+            let cap = crate::canvas::SubLimit::set(0);
+            swatch(&mut pm, (10.0, 40.0, 16.0, 15.0), &line, (&s, &off_row, &[]), 0.5, 1.0, (1.0, across, (0.0, 6.0)));
+            drop(cap);
+            let said: Vec<_> = crate::approximations::take().into_iter().filter_map(|n| n.loss).collect();
+            assert!(said.contains(&LossCode::DroppedEffect), "off-row line, recorded {record}: {said:?}");
         }
     }
 }
