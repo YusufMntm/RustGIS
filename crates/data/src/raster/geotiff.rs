@@ -2002,16 +2002,16 @@ pub struct Stored {
     /// tag is there but can't be read.
     pub compression: String,
     /// Whether the first image holds GeoTIFF keys (a GeoKeyDirectory tag): a GeoTIFF, not a TIFF
-    /// placed by a world file.
-    pub geo: bool,
+    /// placed by a world file. `None` when the tag is there but can't be read.
+    pub geo: Option<bool>,
     /// The images after the first that are marked reduced-resolution (NewSubfileType bit 1) and
     /// are smaller than it, mask images left out: its internal overviews. The smaller pages of a
     /// multi-page TIFF aren't overviews.
     pub overviews: usize,
     /// Every image in the file, mask images left out (an external `.ovr`'s overview levels).
     pub images: usize,
-    /// Whether every image was looked at: false when the file holds more than [`MAX_IFDS`] or one
-    /// couldn't be read, so the counts are only of the images before it.
+    /// Whether every image was looked at and its kind read: false when the file holds more than
+    /// [`MAX_IFDS`], or an image, its kind or its size couldn't be read, so the counts may be off.
     pub complete: bool,
 }
 
@@ -2041,7 +2041,7 @@ pub fn stored_as<R: Read + Seek>(input: R) -> Option<Stored> {
         Ok(code) => compression_name(code.unwrap_or(1)),
         Err(_) => "unknown".into(),
     };
-    let geo = dec.find_tag(Tag::GeoKeyDirectoryTag).ok().flatten().is_some();
+    let geo = dec.find_tag(Tag::GeoKeyDirectoryTag).map(|keys| keys.is_some()).ok();
     let (w, h) = dec.dimensions().ok()?;
     let (mut images, mut overviews, mut failed) = (1, 0, false);
     for _ in 1..MAX_IFDS {
@@ -2052,14 +2052,24 @@ pub fn stored_as<R: Read + Seek>(input: R) -> Option<Stored> {
             failed = true;
             break;
         }
-        let subfile = dec.find_tag_unsigned::<u32>(Tag::NewSubfileType).ok().flatten().unwrap_or(0);
+        // An image whose kind or size can't be read is counted as a page, and the counts said to
+        // be incomplete.
+        let subfile = dec.find_tag_unsigned::<u32>(Tag::NewSubfileType).unwrap_or_else(|_| {
+            failed = true;
+            None
+        });
+        let subfile = subfile.unwrap_or(0);
         // A transparency mask is no image of its own.
         if subfile & 4 != 0 {
             continue;
         }
         images += 1;
-        if subfile & 1 != 0 && dec.dimensions().is_ok_and(|(ow, oh)| ow < w && oh < h) {
-            overviews += 1;
+        if subfile & 1 != 0 {
+            match dec.dimensions() {
+                Ok((ow, oh)) if ow < w && oh < h => overviews += 1,
+                Ok(_) => {}
+                Err(_) => failed = true,
+            }
         }
     }
     // Every image was looked at when none failed and none is left past the last one allowed.
@@ -6529,7 +6539,7 @@ mod tests {
         };
         let lzw = stored(Compression::Lzw, &[(16, 0), (8, 1), (4, 1)]).unwrap();
         assert_eq!((lzw.compression.as_str(), lzw.overviews, lzw.images, lzw.complete), ("LZW", 2, 3, true));
-        assert!(!lzw.geo, "no GeoTIFF keys");
+        assert_eq!(lzw.geo, Some(false), "no GeoTIFF keys");
         let plain = stored(Compression::Uncompressed, &[(16, 0)]).unwrap();
         assert_eq!((plain.compression.as_str(), plain.overviews, plain.images), ("None", 0, 1));
         let deflate = stored(Compression::Deflate(Default::default()), &[(16, 0), (8, 1), (16, 4)]).unwrap();
@@ -6541,6 +6551,20 @@ mod tests {
         let many: Vec<(u32, u32)> = std::iter::once((16, 0)).chain(std::iter::repeat_n((8, 1), MAX_IFDS + 5)).collect();
         let many = stored(Compression::Uncompressed, &many).unwrap();
         assert_eq!((many.overviews, many.images, many.complete), (MAX_IFDS - 1, MAX_IFDS, false));
+        // An image whose NewSubfileType can't be read as a number: counted, and said to be unsure.
+        let unsure = {
+            let mut out = std::io::Cursor::new(Vec::new());
+            {
+                let mut enc = TiffEncoder::new(&mut out).unwrap();
+                enc.write_image::<colortype::Gray8>(16, 16, &[7u8; 256]).unwrap();
+                let mut image = enc.new_image::<colortype::Gray8>(8, 8).unwrap();
+                image.encoder().write_tag(Tag::NewSubfileType, "reduced").unwrap();
+                image.write_data(&[7u8; 64]).unwrap();
+            }
+            out.set_position(0);
+            stored_as(out).unwrap()
+        };
+        assert_eq!((unsure.overviews, unsure.images, unsure.complete), (0, 2, false));
         // Not a TIFF: nothing to say.
         assert_eq!(stored_as(std::io::Cursor::new(b"not a tiff at all".to_vec())), None);
         assert_eq!(stored_as(std::io::Cursor::new(Vec::new())), None);

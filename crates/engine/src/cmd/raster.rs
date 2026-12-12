@@ -3142,6 +3142,9 @@ fn format_name(ext: &str) -> String {
     }
 }
 
+/// Said of an overview count that stopped early or met an image it couldn't read.
+const INCOMPLETE_COUNT: &str = "the count may be off: the file holds more than 64 images, or one couldn't be read";
+
 /// An external `<path>.ovr` beside the source file, which isn't read (`read` says so), with its
 /// levels when its header reads. Null where there is none, and in the browser.
 fn external_overviews(path: &str) -> Value {
@@ -3153,6 +3156,9 @@ fn external_overviews(path: &str) -> Value {
         let mut out = json!({"path": name.to_string_lossy(), "read": false});
         if let Some(stored) = raster::geotiff::stored_at(ovr) {
             out["levels"] = json!(stored.images);
+            if !stored.complete {
+                out["note"] = json!(INCOMPLETE_COUNT);
+            }
         }
         out
     }
@@ -3216,13 +3222,17 @@ fn stored_file(rl: &RasterLayer, user: bool) -> Value {
         Some(stored) => {
             let mut overviews = json!({"internal": stored.overviews, "external": external});
             if !stored.complete {
-                overviews["note"] = json!("counted only up to the file's 64th image, or one that couldn't be read: it may hold more");
+                overviews["note"] = json!(INCOMPLETE_COUNT);
             }
-            json!({
-                "format": if stored.geo { "GeoTIFF" } else { "TIFF" },
+            let mut file = json!({
+                "format": if stored.geo == Some(true) { "GeoTIFF" } else { "TIFF" },
                 "compression": stored.compression,
                 "overviews": overviews,
-            })
+            });
+            if stored.geo.is_none() {
+                file["note"] = json!("its GeoTIFF keys couldn't be read: it may be a GeoTIFF");
+            }
+            file
         }
         None => json!({
             "format": format,

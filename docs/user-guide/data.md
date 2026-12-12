@@ -1801,8 +1801,8 @@ relief has no bands); `extentInCrs` (the extent in the raster's own system, with
 and `file` (`format`, `GeoTIFF` for a TIFF holding GeoTIFF keys and `TIFF` for one placed by a
 world file; `compression`; and `overviews` with the number held `internal`, the images marked as
 reduced-resolution, and an `external` `.ovr` beside the file, named with its levels when its header
-reads and `"read": false`, as its pixels aren't used; a `note` says when the count stopped before
-the file's last image). A GeoTIFF's compression and overviews are read from the header of a file on
+reads and `"read": false`, as its pixels aren't used; a `note` says when a count may be off, as
+past 64 images or at one that couldn't be read, or when the GeoTIFF keys couldn't be read). A GeoTIFF's compression and overviews are read from the header of a file on
 this computer, and only for the app's own commands: for the Assistant, MCP and plugins, as for a web
 address (its query left out) or a layer read in place, `file` gives the format alone with a `note`
 saying why, as it does when the header can't be read. A computed layer's `file` is `null` until the
