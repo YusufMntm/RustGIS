@@ -266,7 +266,7 @@ mod desktop {
             notes.extend(rustgis_analysis::rasterops::past_f32_note(past).map(|note| Note::loss(LossCode::DroppedValue, note)));
             // An index with no value anywhere (every cell 0 / 0, say) is no result: an error, not an empty layer.
             if !rustgis_analysis::rasterops::has_values(&band, stacked.width as usize)? {
-                return Err(no_value_error(&called, own_formula, left_why));
+                return Err(no_value_error(&called, own_formula, left_why, past));
             }
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let raster = rustgis_analysis::rasterops::derive(&stacked, &name, vec![band])?;
@@ -284,12 +284,13 @@ mod desktop {
 
     /// What an index with no value in any cell says: a formula can be undefined by itself (a division by
     /// `red - red`), so its bands aren't blamed; an index left without a value where it is undefined
-    /// says those cells (`why`, with their count); any other, that its bands are zero or empty.
-    pub(super) fn no_value_error(called: &str, own_formula: bool, why: Option<String>) -> String {
+    /// says those cells (`why`, with their count); one whose cells all came out past the range of 32-bit
+    /// floats (`past`) says that; any other, that its bands are zero or empty.
+    pub(super) fn no_value_error(called: &str, own_formula: bool, why: Option<String>, past: usize) -> String {
         if own_formula {
             return format!("{called} gives no finite value in any cell: check the formula, and that its bands have values here");
         }
-        match why {
+        match why.or_else(|| rustgis_analysis::rasterops::past_f32_note(past)) {
             Some(why) => format!("{called} has no value in any cell: {why}, so it can't be worked out"),
             None => format!("{called} has no value in any cell: its bands are zero or empty here, so it can't be worked out"),
         }
@@ -813,10 +814,27 @@ mod tests {
     #[test]
     fn an_index_with_every_cell_excluded_says_why_and_other_empty_results_keep_their_words() {
         let why = crate::cmd::imagery::index_undefined_note("gemi", 4).map(|n| n.text);
-        let e = no_value_error("the gemi index", false, why);
+        let e = no_value_error("the gemi index", false, why, 0);
         assert!(e.contains("4 cells where red is 1 or above") && !e.contains("zero or empty"), "{e}");
-        assert!(no_value_error("the ndvi index", false, None).contains("zero or empty"));
-        assert!(no_value_error("the formula", true, None).contains("check the formula"));
+        assert!(no_value_error("the ndvi index", false, None, 0).contains("zero or empty"));
+        assert!(no_value_error("the formula", true, None, 0).contains("check the formula"));
+    }
+
+    #[test]
+    fn an_index_whose_every_cell_is_past_the_range_of_32_bit_floats_says_so() {
+        // Near infrared 3e38 over green 0.001 (scale 1): every cell is finite but past the range of 32-bit floats, none is excluded.
+        let nir = grid(2, 2, 0.0001, vec![3.0e38; 4]);
+        let green = grid(2, 2, 0.0001, vec![0.001; 4]);
+        let names: Vec<String> = vec!["nir".into(), "green".into()];
+        let (stacked, _) = stack("s", &names, &[(&nir, &band(1.0, 0.0)), (&green, &band(1.0, 0.0))]).unwrap();
+        let expr = crate::cmd::imagery::index_expression("ci", 1, 2, 1, 1, 1).unwrap();
+        let undefined = crate::cmd::imagery::index_undefined("ci", 2, 1, 1);
+        let (cells, past, left) = rustgis_analysis::rasterops::band_math_guarded(&stacked, &expr, &undefined).unwrap();
+        assert_eq!((past, left), (4, 0));
+        assert!(!rustgis_analysis::rasterops::has_values(&cells, 2).unwrap());
+        let why = crate::cmd::imagery::index_undefined_note("ci", left).map(|n| n.text);
+        let e = no_value_error("the ci index", false, why, past);
+        assert!(e.contains("4 cells past the range of 32-bit floats") && !e.contains("zero or empty"), "{e}");
     }
 
     #[test]
