@@ -3238,7 +3238,13 @@ fn stored_file(rl: &RasterLayer, user: bool) -> Value {
 /// extension that isn't a short run of letters and digits is none.
 fn file_extension(name: &str) -> String {
     let remote = name.contains("://") || name.starts_with(rustgis_data::s3_address::PREFIX);
-    let name = if remote { name.split(['?', '#']).next().unwrap_or_default() } else { name };
+    // A web address's file name is in its path after the host: a bare host has none.
+    let name = if remote {
+        let address = name.split(['?', '#']).next().unwrap_or_default();
+        address.split_once("://").and_then(|(_, rest)| rest.split_once('/')).map_or("", |(_, path)| path)
+    } else {
+        name
+    };
     Path::new(name)
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
@@ -3818,6 +3824,9 @@ mod tests {
         assert_eq!(file_extension("https://example.org/dem.tif?X-Amz-Signature=abc.def"), "tif");
         assert_eq!(file_extension("https://example.org/dem?token=1234567890.secret"), "");
         assert_eq!(file_extension("rustgis-s3::0::s3://bucket/k.TIFF#frag"), "tiff");
+        assert_eq!(file_extension("https://example.org"), "");
+        assert_eq!(file_extension("https://dem.example.com/"), "");
+        assert_eq!(file_extension("https://dem.example.com/?f=x.tif"), "");
         assert_eq!(file_extension("/data/grid.asc"), "asc");
         assert_eq!(file_extension("/data/odd.t?f"), "");
         assert_eq!(file_extension("/data/no-extension"), "");
