@@ -117,8 +117,10 @@ no terrain is on, or `{"tiles": "https://…/{z}/{x}/{y}.png", "encoding": "terr
 `{"off": true}` flattens the map again. Terrain is saved with the project and shows in exported
 maps; a flat (untilted) view, the globe and other projections stay flat, extruded layers are
 not lifted onto the relief yet, and identify and selection still pick on the flat ground. Over elevation tiles, a
-view whose tiles could not be read (a server that fails or has none there, with no coarser tile to stand in) says
-so, and that ground is drawn at 0 m.
+view says how many of its tiles it could not read (a server that fails or has none there) and had no
+coarser tile to stand in for. Ground with no known height is drawn at 0 m; a lake with a level of its own keeps
+that level. The count is of the tiles read for the view's grid, so it can include
+tiles a block diagram cuts away, but not tiles read only for a lake's shore or a block's base.
 
 A **block diagram** cuts the relief to a box, as geomorphology and soil science figures do:
 `map.terrain` with `"block": {}` draws only the ground inside the DEM layer's extent (for a DEM

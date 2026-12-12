@@ -3460,15 +3460,16 @@ fn render_tilted(
                 return None;
             }
             tiles_pending |= g.pending();
-            // Elevation tiles that couldn't be read leave their ground at 0 m (see `approximations`).
-            if let Some(said) = g.failed_tiles_notice() {
-                approximations::terrain_tiles_failed(said);
-            }
         }
         None => warp.finish(pm.pixels()),
     }
     drop(kept);
     extrusions_tilted(map, view, pm.pixels(), full_res_rasters, env, failed_source)?;
+    // Elevation tiles that couldn't be read leave their ground at 0 m (see `approximations`); said once
+    // the frame is kept, not for one stopped.
+    if let Some((failed, said)) = ground.as_ref().and_then(terrain::Ground::failed_tiles_notice) {
+        approximations::terrain_tiles_failed(&failed, said);
+    }
     let markers = upright_markers_with(map, view, 0.0, env);
     markers_tilted(map, &markers, view, &mut pm);
     gathered.raised = upright_obstacles(map, view, &markers, gathered.obstacles.len());
@@ -17862,13 +17863,16 @@ mod tests {
     }
 
     /// A tilted view over elevation tiles says the ones it couldn't read, whose ground is drawn at
-    /// 0 m (#3282), once whatever their number; tiles that were read say nothing.
+    /// 0 m (#3282), as a loss; tiles that were read say nothing. The same failures are one notice
+    /// (its key) however many frames draw them, a later view's others are a notice of their own.
     #[test]
     fn a_tilted_view_says_the_elevation_tiles_it_couldnt_read() {
         crate::tiles::tests::serve();
-        let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, -0.6)), res: 600.0, bearing: 0.0, pitch: 65.0 };
-        let view = View { width: 200.0, height: 150.0, pixels_per_point: 1.0, camera, sky: false };
-        let said = |url: &str| {
+        let view_at = |lat: f64| {
+            let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, lat)), res: 600.0, bearing: 0.0, pitch: 65.0 };
+            View { width: 200.0, height: 150.0, pixels_per_point: 1.0, camera, sky: false }
+        };
+        let said = |url: &str, view: &View| {
             let mut m = Map::new("Map");
             m.basemap = rustgis_map::Basemap::Blank;
             m.view.terrain = Some(rustgis_map::view::Terrain {
@@ -17880,17 +17884,27 @@ mod tests {
                 block: None,
                 water: None,
             });
-            let (r, said) = shadows_said(|| render_complete(&mut m, &view));
+            let (r, said) = shadows_said(|| render_complete(&mut m, view));
             assert!(r.is_some());
-            said.notices.iter().filter(|n| n.text.contains("elevation tile")).map(|n| n.text.clone()).collect::<Vec<_>>()
+            said.keys.into_iter().zip(said.notices).filter(|(_, n)| n.text.contains("elevation tile")).collect::<Vec<_>>()
         };
-        let lost = said("https://tiles.test/gone/terrain/{z}/{x}/{y}.png");
+        let gone = "https://tiles.test/gone/terrain/{z}/{x}/{y}.png";
+        let lost = said(gone, &view_at(-0.6));
         assert_eq!(lost.len(), 1, "{lost:?}");
+        let (key, note) = &lost[0];
         assert!(
-            lost[0].starts_with("3D terrain: ") && lost[0].contains("couldn't be read") && lost[0].contains("drawn at 0 m"),
-            "{lost:?}"
+            note.text.starts_with("3D terrain: ") && note.text.contains("couldn't be read") && note.text.contains("drawn at 0 m"),
+            "{note:?}"
         );
-        let read = said("https://tiles.test/red/terrain/{z}/{x}/{y}.png");
+        // A loss, so `--strict`, Python and MCP see it.
+        assert_eq!(note.loss, Some(rustgis_data::loss::LossCode::ApproximatedTerrainTiles));
+        // The same failures again: the same notice, which the map view says once.
+        assert_eq!(&said(gone, &view_at(-0.6))[0].0, key);
+        // Another view, other tiles failing: a notice of its own, not swallowed by the first.
+        let later = said(gone, &view_at(-40.0));
+        assert_eq!(later.len(), 1, "{later:?}");
+        assert_ne!(&later[0].0, key);
+        let read = said("https://tiles.test/red/terrain/{z}/{x}/{y}.png", &view_at(-0.6));
         assert!(read.is_empty(), "{read:?}");
     }
 

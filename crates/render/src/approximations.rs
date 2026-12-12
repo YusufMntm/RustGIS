@@ -902,9 +902,12 @@ pub(crate) fn terrain_tiles_failed_text(n: usize) -> String {
     format!("3D terrain: {tiles} in view couldn't be read, so the ground they cover has no height and is drawn at 0 m")
 }
 
-/// Notes [`terrain_tiles_failed_text`]: one notice per view, whatever its count.
-pub(crate) fn terrain_tiles_failed(text: String) {
-    note("\0terrain tiles".to_string(), text);
+/// Notes [`terrain_tiles_failed_text`] as a loss (the ground is drawn at 0 m): one notice for each
+/// set of `failed` tiles, so the same failures are said once however many frames draw them, and
+/// another set (a later view's) is said too.
+pub(crate) fn terrain_tiles_failed(failed: &[rustgis_tiles::template::TileId], text: String) {
+    let tiles: Vec<String> = failed.iter().map(|t| format!("{}/{}/{}", t.z, t.x, t.y)).collect();
+    note_loss(format!("\0terrain tiles {}", tiles.join(",")), LossCode::ApproximatedTerrainTiles, text);
 }
 
 /// Notes [`ground_without_height_text`].
