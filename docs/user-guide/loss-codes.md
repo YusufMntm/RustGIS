@@ -533,7 +533,7 @@ A 3D terrain's elevation tiles couldn't be read, with no coarser tile to stand i
 
 **Where you see it:** a tilted view, export or layout map frame with 3D terrain on elevation tiles (`map.terrain` with `"tiles"`), when a tile its drawn ground reads heights from fails (a server that errors or has none there). A tile still on its way, or one with a coarser tile read to stand in, isn't counted. The notice gives how many tiles.
 
-**What to do:** Check the terrain's tile address and that its server has tiles there, then draw or export again; the notice comes back while the tiles can't be read.
+**What to do:** Check the terrain's tile address and that its server has tiles there, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is not asked for again at once: after fixing the server, wait for the tile cache's retry delay (60 seconds, or the delay the server asked for) before drawing again.
 
 ### `approximated.nodata-gap` { #approximated.nodata-gap }
 

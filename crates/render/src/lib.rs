@@ -3465,15 +3465,16 @@ fn render_tilted(
     }
     drop(kept);
     extrusions_tilted(map, view, pm.pixels(), full_res_rasters, env, failed_source)?;
-    // Elevation tiles that couldn't be read leave their ground at 0 m (see `approximations`); said once
-    // the frame is kept, not for one stopped.
-    if let Some((failed, said)) = ground.as_ref().and_then(terrain::Ground::failed_tiles_notice) {
-        approximations::terrain_tiles_failed(&failed, said);
-    }
     let markers = upright_markers_with(map, view, 0.0, env);
     markers_tilted(map, &markers, view, &mut pm);
     gathered.raised = upright_obstacles(map, view, &markers, gathered.obstacles.len());
     let placed = place_tilted_labels(map, view, gathered, ground.as_ref());
+    // Elevation tiles that couldn't be read leave their ground at 0 m (see `approximations`); said once
+    // the frame is kept, not for one stopped, and after every read of the ground (labels and
+    // obstacles are lifted onto it too, and can find a tile unheighted).
+    if let Some((_, said)) = ground.as_ref().and_then(terrain::Ground::failed_tiles_notice) {
+        approximations::terrain_tiles_failed(said);
+    }
     for l in &placed.labels {
         if let Some(icon) = &l.icon {
             draw_icon(&mut pm, icon, view.pixels_per_point as f32);
@@ -17863,8 +17864,8 @@ mod tests {
     }
 
     /// A tilted view over elevation tiles says the ones it couldn't read, whose ground is drawn at
-    /// 0 m (#3282), as a loss; tiles that were read say nothing. The same failures are one notice
-    /// (its key) however many frames draw them, a later view's others are a notice of their own.
+    /// 0 m (#3282), as a loss; tiles that were read say nothing. All views' failures are one notice
+    /// (its key, of the kind) with the first count, however many frames draw them.
     #[test]
     fn a_tilted_view_says_the_elevation_tiles_it_couldnt_read() {
         crate::tiles::tests::serve();
@@ -17900,10 +17901,10 @@ mod tests {
         assert_eq!(note.loss, Some(rustgis_data::loss::LossCode::ApproximatedTerrainTiles));
         // The same failures again: the same notice, which the map view says once.
         assert_eq!(&said(gone, &view_at(-0.6))[0].0, key);
-        // Another view, other tiles failing: a notice of its own, not swallowed by the first.
+        // Another view, other tiles failing: the same kind, so the same notice, not one per pan.
         let later = said(gone, &view_at(-40.0));
         assert_eq!(later.len(), 1, "{later:?}");
-        assert_ne!(&later[0].0, key);
+        assert_eq!(&later[0].0, key);
         let read = said("https://tiles.test/red/terrain/{z}/{x}/{y}.png", &view_at(-0.6));
         assert!(read.is_empty(), "{read:?}");
     }

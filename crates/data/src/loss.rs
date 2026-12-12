@@ -411,7 +411,7 @@ loss_codes! {
         "approximated.terrain-tiles",
         Approximated,
         "A 3D terrain's elevation tiles couldn't be read, with no coarser tile to stand in for them, so the ground they cover has no known height and was drawn at 0 m. A lake with a level of its own keeps it.",
-        "Check the terrain's tile address and that its server has tiles there, then draw or export again; the notice comes back while the tiles can't be read."
+        "Check the terrain's tile address and that its server has tiles there, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is not asked for again at once: after fixing the server, wait for the tile cache's retry delay (60 seconds, or the delay the server asked for) before drawing again."
     ),
     ApproximatedNoDataGap => (
         "approximated.nodata-gap",
