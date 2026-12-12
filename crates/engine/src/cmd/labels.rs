@@ -148,6 +148,10 @@ fn place(map: rustgis_map::Map, view_size: (f64, f64), l: &Layer, limit: usize) 
     Ok(Placed { too_many: false, sites: placed_sites(map, view_size, l)? })
 }
 
+/// A layer's rows as the frame drew them: its table (shared, so a reload of it is another) and the
+/// geometry revision.
+type DrawnRows = Option<(std::sync::Weak<rustgis_data::Table>, u64)>;
+
 /// What a label placement is made for: the map and the view it was prepared for. The conversion is
 /// applied only while they are the same, as drawing them again here would hold the window.
 struct Stamp {
@@ -156,7 +160,11 @@ struct Stamp {
     view: (f64, f64),
     camera: rustgis_map::Camera,
     display: rustgis_map::LabelDisplay,
-    lock: Option<Vec<(rustgis_map::symbology::LabelKey, rustgis_map::LockedPlace)>>,
+    /// A hash of the label lock's entries (`None`: no lock), not a copy of them.
+    lock: Option<u64>,
+    /// The project's system, which the annotation is held in when the labelled layer's is not one
+    /// tools work in.
+    project_crs: Option<rustgis_data::raster::Crs>,
     layers: Vec<Drawn>,
 }
 
@@ -167,9 +175,27 @@ struct Drawn {
     visible: bool,
     scales: (Option<f64>, Option<f64>),
     labels: Labeling,
+    definition_query: Option<String>,
     /// `None` for the layer converted when it is read in place: its features are those of its
     /// whole source, not the view's, which a read of the view may change meanwhile.
-    rows: Option<(std::sync::Weak<rustgis_data::Table>, u64)>,
+    rows: DrawnRows,
+    /// For the layer converted when it is read in place: the source it was read whole from, and
+    /// the fields it listed then. A reload installs another, whose features the placement isn't of.
+    opening: Option<(rustgis_map::source::SourceLayer, Vec<Field>)>,
+}
+
+/// A hash of the label lock's entries, made without copying them.
+fn lock_fingerprint(lock: Option<&[(rustgis_map::symbology::LabelKey, rustgis_map::LockedPlace)]>) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let lock = lock?;
+    let mut hasher = std::hash::DefaultHasher::new();
+    lock.len().hash(&mut hasher);
+    for (key, place) in lock {
+        key.hash(&mut hasher);
+        place.place.hash(&mut hasher);
+        place.callout.map(|[x, y]| (x.to_bits(), y.to_bits())).hash(&mut hasher);
+    }
+    Some(hasher.finish())
 }
 
 impl Stamp {
@@ -179,13 +205,18 @@ impl Stamp {
             .layers
             .iter()
             .filter(|l| l.id == id || (l.visible && l.raster.is_none()))
-            .map(|l| Drawn {
-                id: l.id,
-                instance: l.instance_id(),
-                visible: l.visible,
-                scales: (l.min_scale, l.max_scale),
-                labels: l.labels.clone(),
-                rows: (l.id != id || !l.is_streamed()).then(|| (l.dataset.features.allocation_key(), l.geometry_rev)),
+            .map(|l| {
+                let in_place = l.id == id && l.is_streamed();
+                Drawn {
+                    id: l.id,
+                    instance: l.instance_id(),
+                    visible: l.visible,
+                    scales: (l.min_scale, l.max_scale),
+                    labels: l.labels.clone(),
+                    definition_query: l.definition_query.clone(),
+                    rows: (!in_place).then(|| (l.dataset.features.allocation_key(), l.geometry_rev)),
+                    opening: in_place.then(|| l.source.clone().map(|src| (src, l.dataset.fields.clone()))).flatten(),
+                }
             })
             .collect();
         Stamp {
@@ -194,41 +225,104 @@ impl Stamp {
             view: s.view_size,
             camera: map.camera,
             display: map.label_display,
-            lock: map.label_lock.clone(),
+            lock: lock_fingerprint(map.label_lock.as_deref()),
+            project_crs: s.project.coordinate_system,
             layers,
         }
     }
 
     fn same(&self, now: &Stamp) -> bool {
-        let rows =
-            |a: &Option<(std::sync::Weak<rustgis_data::Table>, u64)>, b: &Option<(std::sync::Weak<rustgis_data::Table>, u64)>| match (a, b)
-            {
-                (Some((a, rev)), Some((b, now))) => a.ptr_eq(b) && rev == now,
+        let rows = |a: &DrawnRows, b: &DrawnRows| match (a, b) {
+            (Some((a, rev)), Some((b, at))) => a.ptr_eq(b) && rev == at,
+            (None, None) => true,
+            _ => false,
+        };
+        let opening = |a: &Option<(rustgis_map::source::SourceLayer, Vec<Field>)>,
+                       b: &Option<(rustgis_map::source::SourceLayer, Vec<Field>)>| {
+            match (a, b) {
+                (Some((a, fields)), Some((b, at))) => a.same_opening(b) && fields == at,
                 (None, None) => true,
                 _ => false,
-            };
+            }
+        };
         self.opened == now.opened
             && self.map == now.map
             && self.view == now.view
             && self.camera == now.camera
             && self.display == now.display
             && self.lock == now.lock
+            && self.project_crs == now.project_crs
             && self.layers.len() == now.layers.len()
             && self.layers.iter().zip(&now.layers).all(|(a, b)| {
                 (a.id, a.instance, a.visible, a.scales) == (b.id, b.instance, b.visible, b.scales)
                     && a.labels == b.labels
+                    && a.definition_query == b.definition_query
                     && rows(&a.rows, &b.rows)
+                    && opening(&a.opening, &b.opening)
             })
     }
 }
 
-/// What `labels.convert` prepares on a thread of its own: the features of a layer read in place
-/// (all of its source's), and where the map places the labels, for the command to take as it
-/// lands when the map and the view are still the ones it was prepared for.
+/// What the conversion is made from, taken when the command starts.
+struct Given {
+    /// The name asked for (trimmed; `None` for the layer's name and " Annotation").
+    name: Option<String>,
+    scale: f64,
+    view_size: (f64, f64),
+    paused: bool,
+    project_crs: Option<rustgis_data::raster::Crs>,
+    limit: usize,
+}
+
+impl Given {
+    fn of(s: &Session, p: &Value) -> Self {
+        Given {
+            name: ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(String::from),
+            scale: s.map().scale(),
+            view_size: s.view_size,
+            paused: s.map().label_display.paused,
+            project_crs: s.project.coordinate_system,
+            limit: place_limit(),
+        }
+    }
+}
+
+/// The annotation `labels.convert` makes, built (the features, their classes, the counts of what
+/// is said of them) without touching the session, so a thread of its own can build it: landing
+/// only adds the layer and says what there is to say.
+struct Built {
+    ds: Dataset,
+    labels: Labeling,
+    /// The labelled layer's name, scale range and system.
+    layer: String,
+    scales: (Option<f64>, Option<f64>),
+    system: (rustgis_data::raster::Crs, Option<rustgis_data::raster::Crs>),
+    paused: bool,
+    too_many: bool,
+    scale: f64,
+    view_size: (f64, f64),
+    cut: usize,
+    flattened: usize,
+    repeated: usize,
+    not_placed: usize,
+    astray: usize,
+    unplaced: usize,
+    unplaced_features: usize,
+    /// Why the annotation stayed in longitude/latitude, when it did.
+    held: Option<String>,
+    /// What a whole read of a layer read in place couldn't read.
+    unread: Option<super::whole::Unread>,
+}
+
+/// What `labels.convert` prepares on a thread of its own: the annotation built from the features
+/// of a layer read in place (all of its source's) and from where the map places the labels, for
+/// the command to take as it lands when the map and the view are still the ones it was prepared
+/// for.
 struct ConvertAhead {
     stamp: Stamp,
-    whole: Option<super::whole::ReadAhead>,
-    placed: Result<Placed, String>,
+    /// The name asked for, as the annotation is named by it.
+    asked: Option<String>,
+    built: Result<Built, String>,
 }
 
 /// The key the preparation of the conversion of `l` is taken by.
@@ -247,24 +341,24 @@ fn whole_copy(live: &Layer, mut ds: Dataset) -> Layer {
 }
 
 /// The conversion's preparation, made on a thread of its own with progress and Cancel: a layer
-/// read in place read whole, and its labels placed by drawing a frame of the map's vector layers
-/// (`map`, a copy made when the command started).
-fn prepare_placing(
-    map: rustgis_map::Map,
-    (id, view_size, limit): (u32, (f64, f64), usize),
-    pending: Option<super::whole::Pending>,
-    stamp: Stamp,
-) -> ConvertAhead {
+/// read in place read whole, its labels placed by drawing a frame of the map's vector layers
+/// (`map`, a copy made when the command started), and the annotation built from them.
+fn prepare_placing(map: rustgis_map::Map, (id, given): (u32, Given), pending: Option<super::whole::Pending>, stamp: Stamp) -> ConvertAhead {
     let whole = pending.map(super::whole::Pending::read);
-    let drawn = match (map.layer(id), &whole) {
+    let drawn = match (map.layer(id), whole) {
         (None, _) => Err("no such layer".to_string()),
-        // The command reads it again where it lands, and says why it failed.
-        (_, Some((_, _, Err(e)))) => Err(e.clone()),
-        (Some(live), Some((_, _, Ok((ds, _))))) => Ok(whole_copy(live, ds.clone())),
-        (Some(live), None) => Ok(live.clone()),
+        // The command says why it failed where it lands.
+        (_, Some((_, _, Err(e)))) => Err(e),
+        (Some(live), Some((_, _, Ok((ds, unread))))) => {
+            Ok((whole_copy(live, ds), Some(super::whole::Unread::of(live.name.clone(), unread))))
+        }
+        (Some(live), None) => Ok((live.clone(), None)),
     };
-    let placed = drawn.and_then(|l| place(map, view_size, &l, limit));
-    ConvertAhead { stamp, whole, placed }
+    let built = drawn.and_then(|(l, unread)| {
+        let placed = place(map, given.view_size, &l, given.limit)?;
+        build(&l, &given, placed, unread)
+    });
+    ConvertAhead { stamp, asked: given.name, built }
 }
 
 fn prepare_convert(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
@@ -274,8 +368,8 @@ fn prepare_convert(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -
     let reads = has_label_text(layer, s.map().scale()) && !refused_tilted(s);
     let work = reads.then(|| {
         let (stamp, map, pending) = (Stamp::of(s, id), s.map().detached(), super::whole::Pending::of(layer));
-        let given = (id, s.view_size, place_limit());
-        super::reads::ahead(ctx.name, convert_key(layer), move || prepare_placing(map, given, pending, stamp))
+        let given = Given::of(s, p);
+        super::reads::ahead(ctx.name, convert_key(layer), move || prepare_placing(map, (id, given), pending, stamp))
     });
     Ok(super::reads::Preparation { work, source: layer.source.clone(), ..Default::default() })
 }
@@ -1398,50 +1492,60 @@ fn placed_sites(
 /// own labels turn off. A layer read in place converts all of its source's features, not just
 /// those of the view, and says the rows it couldn't read; it stays read in place. The app reads
 /// them ahead on a thread of its own, as for Load All Features, whatever asks for the conversion
-/// there; a script or the command line reads them where the command runs. The conversion itself
-/// runs on the app's thread, as it adds the annotation layer and turns the layer's labels off in
-/// one undoable step.
+/// there; a script or the command line reads them where the command runs. Landing on the app's
+/// thread is only the one undoable step that adds the annotation layer and turns the layer's
+/// labels off.
 ///
 /// It places the labels first, drawing one frame of the map's vector layers on a copy (no rasters,
 /// tiles or terrain), at the command's view size and with the layer's labels on, unless they hold
 /// more than there is memory to draw, when each label is left at its feature's label point. Its
 /// cost grows with all those layers, not only this one, so the app does that on its thread of its
-/// own too, with the read and with progress and **Cancel** ([`prepare_convert`]), and the command
+/// own too, with the read, and builds the annotation there as well (its definition query, its
+/// features and their classes), with progress and **Cancel** ([`prepare_convert`]); the command
 /// takes it as it lands when the map and the view are still the ones it was prepared for;
 /// otherwise it says so and changes nothing, as drawing them again here would hold the window.
 /// A script or the command line places them where the command runs.
 fn convert(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let scale = s.map().scale();
-    let mut ahead = super::reads::take::<ConvertAhead>(s, &convert_key(s.map().layer(id).ok_or("no such layer")?));
+    let ahead = super::reads::take::<ConvertAhead>(s, &convert_key(s.map().layer(id).ok_or("no such layer")?));
     // Refused before a layer read in place is read whole for nothing.
     if !has_label_text(s.map().layer(id).ok_or("no such layer")?, scale) {
         return Err("the layer has no label field".into());
     }
-    let paused = s.map().label_display.paused;
     if refused_tilted(s) {
         return Err("the view is tilted; look straight down to convert labels, as they're placed as the map shows them".into());
     }
-    if let Some(made) = &ahead
-        && !made.stamp.same(&Stamp::of(s, id))
-    {
-        let name = &s.map().layer(id).ok_or("no such layer")?.name;
-        return Err(format!("{name}: the map or its view changed while the labels were placed: convert again"));
-    }
-    // Its features, all of them: a copy of a layer read in place holds those of its whole source.
-    let whole = if s.map().layer(id).ok_or("no such layer")?.is_streamed() {
-        let (ds, unread) = match &mut ahead {
-            Some(made) => super::whole::resolve(s.map().layer(id).ok_or("no such layer")?, made.whole.take())?,
-            None => super::whole::take_or_read(s, id)?,
-        };
-        Some((whole_copy(s.map().layer(id).ok_or("no such layer")?, ds), unread))
-    } else {
-        None
+    let given = Given::of(s, p);
+    let built = match ahead {
+        Some(made) => {
+            if !made.stamp.same(&Stamp::of(s, id)) || made.asked != given.name {
+                let name = &s.map().layer(id).ok_or("no such layer")?.name;
+                return Err(format!("{name}: the map or its view changed while the labels were placed: convert again"));
+            }
+            made.built?
+        }
+        None => {
+            // Its features, all of them: a copy of a layer read in place holds those of its whole source.
+            let live = s.map().layer(id).ok_or("no such layer")?;
+            let (l, unread) = if live.is_streamed() {
+                let (ds, unread) = super::whole::take_or_read(s, id)?;
+                (whole_copy(s.map().layer(id).ok_or("no such layer")?, ds), Some(unread))
+            } else {
+                (live.clone(), None)
+            };
+            let placed = place(s.map().detached(), given.view_size, &l, given.limit)?;
+            build(&l, &given, placed, unread)?
+        }
     };
-    let l = match &whole {
-        Some((copy, _)) => copy,
-        None => s.map().layer(id).ok_or("no such layer")?,
-    };
+    land(s, id, built)
+}
+
+/// The annotation for layer `l` (its features all of its source's when it is read in place), its
+/// labels as `placed` has them: built from nothing but what it is given, so it can be made on a
+/// thread of its own, looking at Cancel as it goes.
+fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unread>) -> Result<Built, String> {
+    let (scale, paused) = (g.scale, g.paused);
     let fields: Vec<Option<usize>> = l.labels.in_order().map(|c| l.dataset.field_index(&c.field)).collect();
     // Its classes' expressions, as the map draws them now (at its scale).
     let exprs: Vec<Option<rustgis_map::label_by::LabelExprs>> =
@@ -1456,10 +1560,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     }
     let classes = !l.labels.classes.is_empty();
     // Not placed paused, or with more to draw than there is memory for: then at label points.
-    let Placed { too_many, sites } = match ahead {
-        Some(made) => made.placed?,
-        None => place(s.map().detached(), s.view_size, l, place_limit())?,
-    };
+    let Placed { too_many, sites } = placed;
     let placing = !paused && !too_many;
     // Labels the view didn't place, left at their feature's label point.
     let mut not_placed = 0usize;
@@ -1488,11 +1589,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
             out_fields.push(Field::new(name, kind));
         }
     }
-    let mut ds = Dataset::new(
-        ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(String::from).unwrap_or_else(|| format!("{} Annotation", l.name)),
-        GeometryType::Point,
-        out_fields,
-    );
+    let mut ds = Dataset::new(g.name.clone().unwrap_or_else(|| format!("{} Annotation", l.name)), GeometryType::Point, out_fields);
     // Made in the labelled layer's own coordinates when it holds them in a projected system, as
     // the analysis tools work in it (rustgis_analysis::works_in): a label point found there, as a
     // map in that system draws it (#2032 C2e-5). Else made in longitude/latitude, then held as the
@@ -1558,7 +1655,12 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
             }
         }
     };
+    let total = l.dataset.features.len();
+    rustgis_data::progress::begin(total);
     for (row, ft) in l.dataset.features.rows().enumerate() {
+        if row % 1024 == 0 {
+            rustgis_data::progress::step((total - row).min(1024)).map_err(|e| e.to_string())?;
+        }
         if rows.get(row) != Some(&true) {
             continue;
         }
@@ -1636,72 +1738,6 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         }
         return Err("the layer has no labels to convert".into());
     }
-    let n = ds.features.len();
-    let unplaced_features_note = (unplaced_features > 0).then(|| {
-        NoticeText::format(
-            "{name}: {n} feature(s) of {layer} have a place that can't be given in longitude/latitude, so their labels aren't converted",
-            [("name", ds.name.clone().into()), ("n", unplaced_features.to_string().into()), ("layer", l.name.clone().into())],
-        )
-    });
-    let flattened_note = (flattened > 0).then(|| {
-        NoticeText::format(
-            "{name}: {n} label(s) along lines made upright points at their lines' middle vertex, no longer laid along the line",
-            [("name", ds.name.clone().into()), ("n", flattened.to_string().into())],
-        )
-    });
-    let repeated_note = (repeated > 0).then(|| {
-        NoticeText::format(
-            "{name}: {n} label(s) whose class repeats along lines converted once each",
-            [("name", ds.name.clone().into()), ("n", repeated.to_string().into())],
-        )
-    });
-    let astray_note = (astray.get() > 0).then(|| {
-        NoticeText::format(
-            "{name}: {n} label(s) the map's own conversion doesn't reach put through WGS 84, which may be some decimetres from where they were drawn",
-            [("name", ds.name.clone().into()), ("n", astray.get().to_string().into())],
-        )
-    });
-    let unplaced_note = (unplaced.get() > 0).then(|| {
-        NoticeText::format(
-            "{name}: {n} label(s) whose place can't be given in {system} became annotation at their feature's label point",
-            [("name", ds.name.clone().into()), ("n", unplaced.get().to_string().into()), ("system", system.0.label().into())],
-        )
-    });
-    let cut_note = (cut > 0).then(|| {
-        format!(
-            "{}: {cut} label text{} cut to {} characters",
-            ds.name,
-            if cut == 1 { "" } else { "s" },
-            rustgis_map::label_by::MAX_LABEL_TEXT
-        )
-    });
-    let placed_note = if paused {
-        NoticeText::format(
-            "{name}: the map's labels are paused, so each label not moved by hand is at its feature's label point and the classes keep their offset and guide",
-            [("name", ds.name.clone().into())],
-        )
-    } else if too_many {
-        NoticeText::format(
-            "{name}: too many features to place their labels in the free memory, so each label not moved by hand is at its feature's label point and the classes keep their offset and guide; to place them, hide other layers, or export the features you need to a new layer and convert that with the others hidden",
-            [("name", ds.name.clone().into())],
-        )
-    } else {
-        NoticeText::format(
-            "{name}: labels placed at 1:{scale}, as in a {w} × {h} view",
-            [
-                ("name", ds.name.clone().into()),
-                ("scale", format!("{scale:.0}").into()),
-                ("w", format!("{:.0}", s.view_size.0).into()),
-                ("h", format!("{:.0}", s.view_size.1).into()),
-            ],
-        )
-    };
-    let not_placed_note = (not_placed > 0).then(|| {
-        NoticeText::format(
-            "{name}: {n} label(s) weren't placed in that view (outside it, hidden, out of scale range, with no room, not held by the label lock or past the 20,000 labels a view considers) and are at their feature's label point",
-            [("name", ds.name.clone().into()), ("n", not_placed.to_string().into())],
-        )
-    });
     let mut labels = l.labels.clone();
     labels.enabled = true;
     // The classes that count, as for the layer's own labels.
@@ -1740,12 +1776,127 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     for (class, id, at) in moved {
         labels.classes.get_mut(class).unwrap_or(&mut labels.default).move_label(id, Some(at));
     }
-    let (min_scale, max_scale) = (l.min_scale, l.max_scale);
+    let scales = (l.min_scale, l.max_scale);
     // Before the labelled layer changes, so a cancel leaves it as it was.
-    if own {
+    let held = if own {
         (ds.held_in, ds.crs) = system;
+        None
     } else {
-        super::workflows::hold_as(s, &mut ds, system)?;
+        super::workflows::hold_as_in(g.project_crs, &mut ds, system)?
+    };
+    Ok(Built {
+        ds,
+        labels,
+        layer: l.name.clone(),
+        scales,
+        system,
+        paused,
+        too_many,
+        scale,
+        view_size: g.view_size,
+        cut,
+        flattened,
+        repeated,
+        not_placed,
+        astray: astray.get(),
+        unplaced: unplaced.get(),
+        unplaced_features,
+        held,
+        unread,
+    })
+}
+
+/// Adds the annotation `built` to the map, turns the labelled layer `id`'s own labels off, and says
+/// what there is to say: the one undoable step, made on the app's thread.
+fn land(s: &mut Session, id: u32, built: Built) -> CmdResult {
+    let Built {
+        ds,
+        labels,
+        layer,
+        scales: (min_scale, max_scale),
+        system,
+        paused,
+        too_many,
+        scale,
+        view_size,
+        cut,
+        flattened,
+        repeated,
+        not_placed,
+        astray,
+        unplaced,
+        unplaced_features,
+        held,
+        unread,
+    } = built;
+    let n = ds.features.len();
+    let unplaced_features_note = (unplaced_features > 0).then(|| {
+        NoticeText::format(
+            "{name}: {n} feature(s) of {layer} have a place that can't be given in longitude/latitude, so their labels aren't converted",
+            [("name", ds.name.clone().into()), ("n", unplaced_features.to_string().into()), ("layer", layer.clone().into())],
+        )
+    });
+    let flattened_note = (flattened > 0).then(|| {
+        NoticeText::format(
+            "{name}: {n} label(s) along lines made upright points at their lines' middle vertex, no longer laid along the line",
+            [("name", ds.name.clone().into()), ("n", flattened.to_string().into())],
+        )
+    });
+    let repeated_note = (repeated > 0).then(|| {
+        NoticeText::format(
+            "{name}: {n} label(s) whose class repeats along lines converted once each",
+            [("name", ds.name.clone().into()), ("n", repeated.to_string().into())],
+        )
+    });
+    let astray_note = (astray > 0).then(|| {
+        NoticeText::format(
+            "{name}: {n} label(s) the map's own conversion doesn't reach put through WGS 84, which may be some decimetres from where they were drawn",
+            [("name", ds.name.clone().into()), ("n", astray.to_string().into())],
+        )
+    });
+    let unplaced_note = (unplaced > 0).then(|| {
+        NoticeText::format(
+            "{name}: {n} label(s) whose place can't be given in {system} became annotation at their feature's label point",
+            [("name", ds.name.clone().into()), ("n", unplaced.to_string().into()), ("system", system.0.label().into())],
+        )
+    });
+    let cut_note = (cut > 0).then(|| {
+        format!(
+            "{}: {cut} label text{} cut to {} characters",
+            ds.name,
+            if cut == 1 { "" } else { "s" },
+            rustgis_map::label_by::MAX_LABEL_TEXT
+        )
+    });
+    let placed_note = if paused {
+        NoticeText::format(
+            "{name}: the map's labels are paused, so each label not moved by hand is at its feature's label point and the classes keep their offset and guide",
+            [("name", ds.name.clone().into())],
+        )
+    } else if too_many {
+        NoticeText::format(
+            "{name}: too many features to place their labels in the free memory, so each label not moved by hand is at its feature's label point and the classes keep their offset and guide; to place them, hide other layers, or export the features you need to a new layer and convert that with the others hidden",
+            [("name", ds.name.clone().into())],
+        )
+    } else {
+        NoticeText::format(
+            "{name}: labels placed at 1:{scale}, as in a {w} × {h} view",
+            [
+                ("name", ds.name.clone().into()),
+                ("scale", format!("{scale:.0}").into()),
+                ("w", format!("{:.0}", view_size.0).into()),
+                ("h", format!("{:.0}", view_size.1).into()),
+            ],
+        )
+    };
+    let not_placed_note = (not_placed > 0).then(|| {
+        NoticeText::format(
+            "{name}: {n} label(s) weren't placed in that view (outside it, hidden, out of scale range, with no room, not held by the label lock or past the 20,000 labels a view considers) and are at their feature's label point",
+            [("name", ds.name.clone().into()), ("n", not_placed.to_string().into())],
+        )
+    });
+    if let Some(held) = held {
+        s.notify(held, false);
     }
     if let Some(src) = s.map_mut().layer_mut(id) {
         src.labels.enabled = false;
@@ -1790,7 +1941,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(note) = unplaced_features_note {
         s.notify_loss(rustgis_data::loss::LossCode::DroppedFeature, note);
     }
-    if let Some((_, unread)) = &whole {
+    if let Some(unread) = &unread {
         unread.say(s);
     }
     Ok(json!({"layer": new_id, "annotations": n}))

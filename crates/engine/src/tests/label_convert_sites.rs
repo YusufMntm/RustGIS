@@ -472,3 +472,89 @@ fn a_map_or_view_changed_while_the_labels_were_placed_is_refused() {
     crate::cmd::reads::read_land(&mut s, read).unwrap();
     assert!(s.map().layer_by_name("Cities Annotation").is_some());
 }
+
+/// What the prepared conversion of `Cities` says when it lands after `change`, or `None` if it landed.
+fn landed_after(change: impl FnOnce(&mut Session)) -> Option<String> {
+    let mut s = world();
+    let read = prepared_convert(&mut s, &json!({"layer": "Cities"}), &rustgis_analysis::control::Control::new()).unwrap();
+    change(&mut s);
+    let depth = s.undo_depth();
+    match crate::cmd::reads::read_land(&mut s, read) {
+        Ok(_) => {
+            assert!(s.map().layer_by_name("Cities Annotation").is_some());
+            None
+        }
+        Err(e) => {
+            assert!(s.map().layer_by_name("Cities Annotation").is_none(), "made the annotation");
+            assert_eq!(s.undo_depth(), depth, "left a step in Undo");
+            Some(e.to_string())
+        }
+    }
+}
+
+#[test]
+fn a_label_locked_or_unlocked_while_the_labels_were_placed_is_refused() {
+    let place = rustgis_map::LockedPlace::default();
+    let locked = |s: &mut Session| {
+        let id = s.map().layer_by_name("Cities").unwrap().id;
+        s.map_mut().label_lock = Some(vec![((id, 1, 0, 0), place)]);
+    };
+    // Locked after, unlocked after, and another label locked after.
+    let error = landed_after(locked).expect("refused");
+    assert!(error.contains("changed while the labels were placed"), "{error}");
+    let mut s = world();
+    locked(&mut s);
+    let read = prepared_convert(&mut s, &json!({"layer": "Cities"}), &rustgis_analysis::control::Control::new()).unwrap();
+    s.map_mut().label_lock = None;
+    let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err().to_string();
+    assert!(error.contains("changed while the labels were placed"), "{error}");
+    let mut s = world();
+    locked(&mut s);
+    let read = prepared_convert(&mut s, &json!({"layer": "Cities"}), &rustgis_analysis::control::Control::new()).unwrap();
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    s.map_mut().label_lock.as_mut().unwrap().push(((id, 2, 0, 0), place));
+    let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err().to_string();
+    assert!(error.contains("changed while the labels were placed"), "{error}");
+}
+
+#[test]
+fn a_definition_query_changed_while_the_labels_were_placed_is_refused() {
+    let error = landed_after(|s| {
+        s.run("layer.definitionQuery", &json!({"layer": "Cities", "where": "name <> 'Elsewhere'"})).unwrap();
+    })
+    .expect("refused");
+    assert!(error.contains("changed while the labels were placed"), "{error}");
+    // Set before and left as it was, it lands.
+    let mut s = world();
+    s.run("layer.definitionQuery", &json!({"layer": "Cities", "where": "name <> 'Elsewhere'"})).unwrap();
+    let read = prepared_convert(&mut s, &json!({"layer": "Cities"}), &rustgis_analysis::control::Control::new()).unwrap();
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert!(s.map().layer_by_name("Cities Annotation").is_some());
+}
+
+#[test]
+fn a_layer_read_in_place_reloaded_while_the_labels_were_placed_is_refused() {
+    let dir = std::env::temp_dir().join(format!("rustgis-4299-{}-{}", std::process::id(), line!()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("places.geojson");
+    let lima = json!({"type": "Feature", "properties": {"name": "Lima"}, "geometry": {"type": "Point", "coordinates": [-77.0, -12.0]}});
+    std::fs::write(&path, json!({"type": "FeatureCollection", "features": [lima]}).to_string()).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "places"})).unwrap();
+    s.run("labels.enable", &json!({"layer": "places", "on": true})).unwrap();
+    let params = json!({"layer": "places"});
+    let read = prepared_convert(&mut s, &params, &rustgis_analysis::control::Control::new()).unwrap();
+    s.run("layer.reloadData", &params).unwrap();
+    assert!(s.map().layer_by_name("places").unwrap().is_streamed());
+    let depth = s.undo_depth();
+    let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err().to_string();
+    // The read's own check of the live source refuses it first; the stamp holds the same line.
+    assert!(error.contains("changed while the labels were placed") || error.contains("live source changed"), "{error}");
+    assert!(s.map().layer_by_name("places Annotation").is_none());
+    assert_eq!(s.undo_depth(), depth);
+    // Not reloaded, it lands.
+    let read = prepared_convert(&mut s, &params, &rustgis_analysis::control::Control::new()).unwrap();
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert!(s.map().layer_by_name("places Annotation").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
