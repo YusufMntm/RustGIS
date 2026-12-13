@@ -19274,7 +19274,7 @@ fn geopackage_attribute_tables_are_not_silently_omitted() {
         let notes = skipped(&s);
         assert_eq!(notes.len(), 1, "bytes={bytes}: {notes:?}");
         assert!(notes[0].contains("2 attribute-only table(s)") && notes[0].contains("mixed.gpkg"), "{notes:?}");
-        assert!(s.notices.iter().any(|n| n.text.contains("raster table 'imagery' not added")), "bytes={bytes}: {:?}", s.notices);
+        assert!(s.notices.iter().any(|n| n.text.contains("1 raster table(s) not added: 'imagery'")), "bytes={bytes}: {:?}", s.notices);
     }
     // Selecting one feature table deliberately does not claim to add the whole file.
     let mut selected = Session::new(Project::default());
@@ -19517,6 +19517,48 @@ fn geopackage_raster_add_list_mixed_raster_only_and_reopen() {
     let err = s_mix.run("layer.addData", &json!({"path": mixed, "layer": "nope", "qgisStyle": false})).unwrap_err().to_string();
     assert!(err.contains("cities") && err.contains("relevo"), "error should list both tables: {err}");
 
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn geopackage_rasters_are_read_ahead_and_unreadable_ones_said_once() {
+    if isolate_process_test("tests::geopackage_rasters_are_read_ahead_and_unreadable_ones_said_once") {
+        return;
+    }
+    use rustgis_analysis::control::Control;
+    let dir = std::env::temp_dir().join(format!("rustgis-gpkg-raster-ahead-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("dem.gpkg");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        add_relevo_coverage_table(&conn);
+        // Two raster tables listed in the catalog with no tiles or tile matrix set to read.
+        conn.execute_batch("INSERT INTO gpkg_contents (table_name, data_type) VALUES ('b1', 'tiles'), ('b2', 'tiles');").unwrap();
+    }
+    let p = json!({"path": path.display().to_string(), "zoom": false, "qgisStyle": false});
+
+    // Whole file: the readable table is added, the two others said in one notice with a count.
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    let out = s.run("layer.addData", &p).unwrap();
+    assert_eq!(out["layers"].as_array().map(Vec::len), Some(1), "{out}");
+    let said: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("raster table(s) not added")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].text.contains("2 raster table(s)") && said[0].loss() == Some(rustgis_data::loss::LossCode::DroppedFeature), "{said:?}");
+
+    // Read ahead on the read thread, and taken by the command (which still looks at the file's
+    // catalog to tell a feature table from a raster table).
+    let mut s = Session::new(Project::default());
+    let selected = json!({"path": path.display().to_string(), "layer": "relevo", "zoom": false, "qgisStyle": false});
+    let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addData", &selected).unwrap();
+    assert!(ahead.reads(), "a GeoPackage's raster table is read ahead");
+    let read = ahead.run(&Control::new()).unwrap();
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert!(s.read_ahead.is_none(), "the read was taken");
+    let r = s.map().layers[0].raster.as_ref().and_then(|rl| rl.data.as_ref()).unwrap();
+    assert_eq!(r.value(0, 0, 0), Some(512.25));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

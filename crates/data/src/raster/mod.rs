@@ -2045,6 +2045,13 @@ pub fn read_tiff_with_sidecar(file_name: &str, bytes: &[u8], pam: Option<&pam::P
 
 /// [`read_path`], applying a picture's world file when `world` is true.
 fn read_path_placing(path: &Path, world: bool, crs: Option<&str>) -> Result<Raster> {
+    // A GeoPackage: its first raster table, as `read_path_with` reads one by name.
+    if is_gpkg_name(&path.to_string_lossy()) {
+        #[cfg(not(target_arch = "wasm32"))]
+        return gpkg::read_path(path, None);
+        #[cfg(target_arch = "wasm32")]
+        return Err(DataError::Unsupported(GPKG_RASTER_DESKTOP_ONLY.into()));
+    }
     // A Zarr store is a folder: its first variable.
     #[cfg(not(target_arch = "wasm32"))]
     if zarr::is_store(path) {
@@ -2874,7 +2881,8 @@ fn ascii_crs(text: &str) -> Result<(Crs, Option<crate::loss::Note>)> {
 
 /// Reads a raster from a file's name and bytes (a browser upload); a PDF's first page.
 pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<Raster> {
-    if is_pdf_name(file_name) {
+    // A GeoPackage's first raster table; `read_bytes_page` reads it without coming back here.
+    if is_pdf_name(file_name) || is_gpkg_name(file_name) {
         return read_bytes_page(file_name, bytes, None, true);
     }
     let p = Path::new(file_name);

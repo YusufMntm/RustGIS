@@ -3495,7 +3495,8 @@ fn in_place_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
 /// whole, opened as a desktop preview (`pending`, when `preview` is true) or converted by GDAL, a
 /// GeoJSON read whole, delimited text, a spreadsheet or a city model (CityJSON or CityGML) or DXF
 /// drawing read into its layers, a Shapefile read whole, a large Shapefile or GeoJSON file opened
-/// in place ([`in_place_ahead`]), or a standalone dBASE table. `None` for any other file, which
+/// in place ([`in_place_ahead`]), a standalone dBASE table, or a GeoPackage's raster tables
+/// ([`gpkg_rasters_ahead`]). `None` for any other file, which
 /// [`add_data`] reads as it adds it. Each is picked only where `add_data` takes that read, so a
 /// read made is never wasted; a few it makes whole are left to it (a possible CityJSON `.json`
 /// with a coordinate system or layer given, or a large GeoJSON that isn't a FeatureCollection).
@@ -3532,6 +3533,9 @@ pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::R
         let crs = super::raster::ascii_crs(p, &path).ok()?.map(str::to_string);
         let key = super::raster::read_key(&path, page.as_deref(), scan, physical, preview, crs.as_deref());
         return Some(ahead(NAME, key, move || super::raster::read_raster(&path, page.as_deref(), scan, physical, preview, crs.as_deref())));
+    }
+    if rustgis_data::raster::is_gpkg_name(&path) {
+        return gpkg_rasters_ahead(p, &path);
     }
     if rustgis_data::raster::zarr::is_store(Path::new(&path)) {
         return None;
@@ -4277,6 +4281,68 @@ pub(crate) enum Origin<'a> {
 /// Most GeoPackage tables added at once.
 const MAX_TABLES: usize = 32;
 
+/// The raster tables of a GeoPackage on disk read ahead of Add Data on the read thread
+/// ([`gpkg_rasters_ahead`]), each with its read, by table name.
+#[cfg(not(target_arch = "wasm32"))]
+type GpkgRasters = Vec<(String, rustgis_data::Result<rustgis_data::raster::Raster>)>;
+
+/// The key of a GeoPackage's raster tables read ahead: its path and the table `"layer"` names.
+#[cfg(not(target_arch = "wasm32"))]
+fn gpkg_rasters_key(path: &str, selected: Option<&str>) -> String {
+    format!("gpkg-rasters:{path}\u{0}{}", selected.unwrap_or(""))
+}
+
+/// The raster tables Add Data adds from a GeoPackage on disk, as [`add_source_read`] picks them:
+/// the one `selected` names when no feature table has that name, or, with none selected, those
+/// that fit beside the feature tables within [`MAX_TABLES`].
+#[cfg(not(target_arch = "wasm32"))]
+fn gpkg_raster_plan(path: &str, selected: Option<&str>) -> rustgis_data::Result<Vec<String>> {
+    let features = rustgis_data::source::layers(Path::new(path))?;
+    if let Some(wanted) = selected {
+        if features.iter().any(|t| t.eq_ignore_ascii_case(wanted)) {
+            return Ok(Vec::new());
+        }
+        let rasters = rustgis_data::raster::gpkg::list_tables(Path::new(path))?;
+        return Ok(rasters.into_iter().find(|t| t.table_name.eq_ignore_ascii_case(wanted)).map(|t| t.table_name).into_iter().collect());
+    }
+    let room = MAX_TABLES.saturating_sub(features.len());
+    Ok(rustgis_data::raster::gpkg::list_tables(Path::new(path))?.into_iter().take(room).map(|t| t.table_name).collect())
+}
+
+/// Add Data's read of a GeoPackage's raster tables, made on the read thread so decoding their
+/// tiles doesn't hold the window; it looks at Cancel between tiles. Which tables it reads is
+/// looked up here, from the file's catalog. `None` for a GeoPackage with no raster table to add
+/// (or a catalog that can't be read), which [`add_source_read`] opens as it runs.
+#[cfg(not(target_arch = "wasm32"))]
+fn gpkg_rasters_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
+    let selected = ps(p, "layer").map(str::trim).filter(|t| !t.is_empty());
+    let names = gpkg_raster_plan(path, selected).ok().filter(|names| !names.is_empty())?;
+    let key = gpkg_rasters_key(path, selected);
+    let path = path.to_string();
+    Some(super::reads::ahead("Add Data", key, move || -> GpkgRasters {
+        let mut reads = Vec::with_capacity(names.len());
+        for name in names {
+            let read = rustgis_data::raster::gpkg::read_path(Path::new(&path), Some(&name));
+            let cancelled = matches!(read, Err(rustgis_data::DataError::Cancelled));
+            reads.push((name, read));
+            if cancelled {
+                break;
+            }
+        }
+        reads
+    }))
+}
+
+/// One raster table of the GeoPackage at `path`: the read made ahead on the read thread when
+/// `ahead` holds it ([`gpkg_rasters_ahead`]), else read here.
+#[cfg(not(target_arch = "wasm32"))]
+fn gpkg_raster_read(ahead: &mut GpkgRasters, path: &str, table: &str) -> rustgis_data::Result<rustgis_data::raster::Raster> {
+    if let Some(i) = ahead.iter().position(|(name, _)| name == table) {
+        return ahead.swap_remove(i).1;
+    }
+    rustgis_data::raster::gpkg::read_path(Path::new(path), Some(table))
+}
+
 /// Most skipped tables named in `layer.addData`'s result (`skippedCount` counts them all, and
 /// `info.fileLayers` lists them).
 const MAX_SKIPPED_NAMED: usize = 100;
@@ -4336,26 +4402,37 @@ pub(crate) fn add_source_read(
         }
         _ => None,
     };
+    // A GeoPackage's raster tables read ahead on the read thread ([`gpkg_rasters_ahead`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut gpkg_ahead: GpkgRasters = match &origin {
+        Origin::Path(path) if is_gpkg => super::reads::take::<GpkgRasters>(s, &gpkg_rasters_key(path, selected)).unwrap_or_default(),
+        _ => Vec::new(),
+    };
     // On desktop, when "layer" explicitly selects a GeoPackage raster table (or names neither a
     // feature nor a raster table), handle it directly before opening a feature source.
     #[cfg(not(target_arch = "wasm32"))]
     if is_gpkg && let Some(wanted) = selected {
-        let (feature_tables, raster_tables) = match (&origin, &upload) {
-            (Origin::Path(path), _) => {
-                (source::layers(Path::new(path)).map_err(err)?, rustgis_data::raster::gpkg::list_tables(Path::new(path)).map_err(err)?)
-            }
-            (Origin::Bytes(_, _), Some(upload)) => (upload.feature_tables().map_err(err)?, upload.raster_tables().map_err(err)?),
+        // The feature tables first: a feature table named is opened as before, without the raster
+        // catalog being looked at.
+        let feature_tables = match (&origin, &upload) {
+            (Origin::Path(path), _) => source::layers(Path::new(path)).map_err(err)?,
+            (Origin::Bytes(_, _), Some(upload)) => upload.feature_tables().map_err(err)?,
             (Origin::Bytes(_, bytes), None) => {
-                let u = source::gpkg::GpkgUpload::new(bytes.as_slice()).map_err(err)?;
-                (u.feature_tables().map_err(err)?, u.raster_tables().map_err(err)?)
+                source::gpkg::GpkgUpload::new(bytes.as_slice()).map_err(err)?.feature_tables().map_err(err)?
             }
-            _ => (Vec::new(), Vec::new()),
+            _ => Vec::new(),
         };
         if !feature_tables.iter().any(|t| t.eq_ignore_ascii_case(wanted)) {
+            let raster_tables = match (&origin, &upload) {
+                (Origin::Path(path), _) => rustgis_data::raster::gpkg::list_tables(Path::new(path)).map_err(err)?,
+                (Origin::Bytes(_, _), Some(upload)) => upload.raster_tables().map_err(err)?,
+                (Origin::Bytes(_, bytes), None) => rustgis_data::raster::gpkg::list_tables_bytes(bytes.as_slice()).map_err(err)?,
+                _ => Vec::new(),
+            };
             if let Some(rt) = raster_tables.iter().find(|t| t.table_name.eq_ignore_ascii_case(wanted)) {
                 let (title, mut rl) = match (&origin, &upload) {
                     (Origin::Path(path), _) => {
-                        let r = rustgis_data::raster::gpkg::read_path(Path::new(path), Some(&rt.table_name)).map_err(err)?;
+                        let r = gpkg_raster_read(&mut gpkg_ahead, path, &rt.table_name).map_err(err)?;
                         let title =
                             ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| r.name.clone());
                         let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| (*path).to_string());
@@ -4390,7 +4467,8 @@ pub(crate) fn add_source_read(
         && let Some(wanted) = selected
         && let Origin::Bytes(_, bytes) = &origin
     {
-        let raster_tables = source::gpkg_mem::raster_tables(source::Shared(bytes.clone())).map_err(err)?;
+        // Only for a clearer refusal: a catalog it can't read leaves the feature reader to answer.
+        let raster_tables = source::gpkg_mem::raster_tables(source::Shared(bytes.clone())).unwrap_or_default();
         if raster_tables.iter().any(|t| t.eq_ignore_ascii_case(wanted)) {
             return Err(format!("{label}: '{wanted}': {}", rustgis_data::raster::GPKG_RASTER_DESKTOP_ONLY));
         }
@@ -4623,51 +4701,62 @@ pub(crate) fn add_source_read(
     #[cfg(not(target_arch = "wasm32"))]
     if has_rasters {
         let mut raster_failures: Vec<String> = Vec::new();
-        let mut add_one_raster = |table_name: String, read: rustgis_data::Result<rustgis_data::raster::Raster>| -> Result<(), String> {
-            match read {
-                Ok(r) => {
-                    let title = match ps(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
-                        Some(n) if ids.is_empty() => n.to_string(),
-                        _ => r.name.clone(),
-                    };
-                    let mut rl = match &origin {
-                        Origin::Path(path) => {
-                            let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| (*path).to_string());
-                            rustgis_map::RasterLayer::from_path(r, full)
+        let mut add_one_raster =
+            |s: &mut Session, table_name: String, read: rustgis_data::Result<rustgis_data::raster::Raster>| -> Result<(), String> {
+                match read {
+                    Ok(r) => {
+                        let title = match ps(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
+                            Some(n) if ids.is_empty() => n.to_string(),
+                            _ => r.name.clone(),
+                        };
+                        let mut rl = match &origin {
+                            Origin::Path(path) => {
+                                let full =
+                                    std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| (*path).to_string());
+                                rustgis_map::RasterLayer::from_path(r, full)
+                            }
+                            Origin::Bytes(file_name, bytes) => {
+                                rustgis_map::RasterLayer::from_shared(r, (*file_name).to_string(), bytes.clone())
+                            }
+                            _ => return Ok(()),
+                        };
+                        rl.subdataset = Some(table_name);
+                        let added = super::raster::add_file_raster(s, &title, rl, Some(false), None)?;
+                        if let Some(id) = added["layer"].as_u64().and_then(|v| u32::try_from(v).ok()) {
+                            ids.push(id);
                         }
-                        Origin::Bytes(file_name, bytes) => {
-                            rustgis_map::RasterLayer::from_shared(r, (*file_name).to_string(), bytes.clone())
-                        }
-                        _ => return Ok(()),
-                    };
-                    rl.subdataset = Some(table_name);
-                    let added = super::raster::add_file_raster(s, &title, rl, Some(false), None)?;
-                    if let Some(id) = added["layer"].as_u64().and_then(|v| u32::try_from(v).ok()) {
-                        ids.push(id);
                     }
+                    // Cancel stops the whole add, as it does between feature tables.
+                    Err(e @ rustgis_data::DataError::Cancelled) => return Err(err(e)),
+                    Err(e) => raster_failures.push(format!("'{table_name}' ({e})")),
                 }
-                Err(e) => raster_failures.push(format!("raster table '{table_name}' not added: {e}")),
-            }
-            Ok(())
-        };
+                Ok(())
+            };
         if let Origin::Path(path) = &origin {
             for table_name in gpkg_raster_paths {
-                let read = rustgis_data::raster::gpkg::read_path(Path::new(path), Some(&table_name));
-                add_one_raster(table_name, read)?;
+                let read = gpkg_raster_read(&mut gpkg_ahead, path, &table_name);
+                add_one_raster(s, table_name, read)?;
             }
         }
         for (table_name, read) in gpkg_raster_uploads {
-            add_one_raster(table_name, read)?;
+            add_one_raster(s, table_name, read)?;
         }
-        if ids.is_empty() && !raster_failures.is_empty() {
-            let reason = raster_failures.join("; ");
-            return Err(match &attribute_note {
-                Some(note) => format!("{label}: {reason}; {note}"),
-                None => format!("{label}: {reason}"),
-            });
-        }
-        for failure in raster_failures {
-            s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedFeature, format!("{label}: {failure}")));
+        if !raster_failures.is_empty() {
+            // One notice for them all, naming the first few.
+            const NAMED: usize = 5;
+            let count = raster_failures.len();
+            let more = if count > NAMED { format!("; and {} more", count - NAMED) } else { String::new() };
+            let reason = format!(
+                "{count} raster table(s) not added: {}{more}",
+                raster_failures.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join("; ")
+            );
+            if ids.is_empty() {
+                return Err(match &attribute_note {
+                    Some(note) => format!("{label}: {reason}; {note}"),
+                    None => format!("{label}: {reason}"),
+                });
+            }
+            s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedFeature, format!("{label}: {reason}")));
         }
     }
     if zoom.unwrap_or(empty_before) {
@@ -4680,10 +4769,11 @@ pub(crate) fn add_source_read(
     let mut out = json!({"layer": first, "layers": ids, "features": features, "streamed": streamed});
     // Said once the tables are in: a failure above is the error instead.
     if let Some(total) = total {
+        // Fewer than the cap when some of the first tables couldn't be read (said above).
+        let added =
+            if ids.len() < MAX_TABLES { format!("{} of the first {MAX_TABLES}", ids.len()) } else { format!("the first {MAX_TABLES}") };
         s.notify(
-            format!(
-                "{label}: added the first {MAX_TABLES} of {total} tables; add others by name with \"layer\" (info.fileLayers lists them)"
-            ),
+            format!("{label}: added {added} of {total} tables; add others by name with \"layer\" (info.fileLayers lists them)"),
             false,
         );
         out["tables"] = json!(total);
