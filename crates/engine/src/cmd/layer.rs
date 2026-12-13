@@ -4121,7 +4121,11 @@ fn listed_layers(s: &mut Session, p: &Value) -> CmdResult {
         let layers = {
             let mut layers = rustgis_data::source::layers(Path::new(path)).map_err(err)?;
             if rustgis_data::raster::is_gpkg_name(path) {
-                let rasters = rustgis_data::raster::gpkg::list_tables(Path::new(path)).map_err(err)?;
+                // A raster catalog that can't be read leaves the feature tables listed, and says so.
+                let rasters = rustgis_data::raster::gpkg::list_tables(Path::new(path)).unwrap_or_else(|e| {
+                    s.notify(format!("{path}: its raster tables couldn't be listed: {e}"), false);
+                    Vec::new()
+                });
                 for rt in rasters {
                     if !layers.iter().any(|existing| existing.eq_ignore_ascii_case(&rt.table_name)) {
                         layers.push(rt.table_name);
@@ -4521,7 +4525,8 @@ pub(crate) fn add_source_read(
             let used = usize::from(gpkg_bytes_has_features);
             let room = MAX_TABLES.saturating_sub(used);
             if raster_tables.len() > room {
-                total = Some(used + raster_tables.len());
+                // Every table the file holds, though an upload adds only its first feature table.
+                total = Some(feature_tables.len() + raster_tables.len());
                 skipped.extend(raster_tables.iter().skip(room).map(|r| r.table_name.clone()));
             }
             for rt in raster_tables.into_iter().take(room) {

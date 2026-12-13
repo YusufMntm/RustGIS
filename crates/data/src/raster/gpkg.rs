@@ -325,6 +325,18 @@ pub(crate) fn read_conn_limited(conn: &Connection, table: Option<&str>, max_samp
     let out_h = u32::try_from(win.height).map_err(|_| DataError::Format("GeoPackage: raster height too large".into()))?;
     let name = contents.identifier.clone().unwrap_or_else(|| contents.table_name.clone());
 
+    // Tiles of the matrix the gpkg_contents extent leaves out aren't read: counted.
+    let outside = tiles_outside(conn, &contents.table_name, matrix, win)?;
+    if outside > 0 {
+        notes.push(Note::loss(
+            LossCode::DroppedValue,
+            format!(
+                "{outside} tile(s) of '{}' at zoom {} lie outside the extent gpkg_contents gives and weren't read",
+                contents.table_name, matrix.zoom_level
+            ),
+        ));
+    }
+
     let mut raster = match coverage {
         None => mosaic_tiles(conn, &contents.table_name, matrix, win, out_w, out_h, name, transform, crs, &mut notes)?,
         Some(cov) => mosaic_coverage(conn, &contents.table_name, &cov, matrix, win, out_w, out_h, name, transform, crs, &mut notes)?,
@@ -449,6 +461,9 @@ fn mosaic_tiles(
         }
     }
 
+    if decoded == 0 && webp == 0 && broken == 0 {
+        return Err(no_tile_in_area(table_name, matrix));
+    }
     if decoded == 0 && webp > 0 && broken == 0 {
         return Err(DataError::Unsupported("GeoPackage: WebP tile format isn't read".into()));
     }
@@ -489,9 +504,17 @@ fn mosaic_coverage(
     let tile_anc = read_tile_ancillary(conn, table_name)?;
     let has_id = !tile_anc.is_empty() && table_has_column(conn, table_name, "id")?;
     let any_tile_scaled = tile_anc.values().any(|&(s, o)| s != 1.0 || o != 0.0);
+    // A float coverage's samples are its values: OGC 17-066r1 has its scale and offset be 1 and
+    // 0, and GDAL applies them to integer coverages only. Any others a file gives are said.
+    let float = cov.datatype == CoverageDatatype::Float;
+    if float && (cov.scale != 1.0 || cov.offset != 0.0 || any_tile_scaled) {
+        notes.push(Note::plain(format!(
+            "the scale and offset given for '{table_name}' weren't applied: a float coverage's values are stored as they are (OGC 17-066r1)"
+        )));
+    }
     // Tile ancillary rows are matched to tiles by the tile table's `id`: without one, a tile's
     // own scale and offset can't be applied, said rather than read as applied.
-    let unmatched_tile_scaling = any_tile_scaled && !has_id;
+    let unmatched_tile_scaling = !float && any_tile_scaled && !has_id;
     if unmatched_tile_scaling {
         notes.push(Note::loss(
             LossCode::DroppedValue,
@@ -501,7 +524,7 @@ fn mosaic_coverage(
         ));
     }
     let any_tile_scaled = any_tile_scaled && has_id;
-    let any_scaled = cov.scale != 1.0 || cov.offset != 0.0 || any_tile_scaled;
+    let any_scaled = !float && (cov.scale != 1.0 || cov.offset != 0.0 || any_tile_scaled);
 
     // When scaling transforms stored values into physical units, `data_null` is in the stored domain
     // and may collide with a valid physical value: use NaN as the missing sentinel and leave
@@ -567,7 +590,7 @@ fn mosaic_coverage(
             continue;
         }
         let (tile_scale, tile_offset) = tile_id.and_then(|id| tile_anc.get(&id).copied()).unwrap_or((1.0, 0.0));
-        if !tile_scale.is_finite() || tile_scale == 0.0 || !tile_offset.is_finite() {
+        if !float && (!tile_scale.is_finite() || tile_scale == 0.0 || !tile_offset.is_finite()) {
             broken += 1;
             continue;
         }
@@ -618,7 +641,6 @@ fn mosaic_coverage(
                     continue;
                 };
                 decoded += 1;
-                let identity = tile_scale == 1.0 && tile_offset == 0.0 && cov.scale == 1.0 && cov.offset == 0.0;
                 for py in py0..py1 {
                     let dst_y = (gy0 + py - win.row0) as usize;
                     let dst_row_off = dst_y * w;
@@ -636,7 +658,7 @@ fn mosaic_coverage(
                             *slot = fill_val;
                             continue;
                         }
-                        let value = if identity { raw } else { (raw * tile_scale + tile_offset) * cov.scale + cov.offset };
+                        let value = raw;
                         let f = value as f32;
                         if !f.is_finite() {
                             overflowed += 1;
@@ -651,6 +673,9 @@ fn mosaic_coverage(
         }
     }
 
+    if decoded == 0 && broken == 0 {
+        return Err(no_tile_in_area(table_name, matrix));
+    }
     if decoded == 0 && broken > 0 {
         return Err(DataError::Format(format!(
             "GeoPackage: none of the {broken} tile(s) of '{table_name}' at zoom {} could be read",
@@ -809,8 +834,9 @@ fn populated_zoom_levels(conn: &Connection, table_name: &str) -> Result<HashSet<
     let mut st = conn.prepare(&sql).map_err(err)?;
     let rows = st.query_map([], |r| r.get::<_, i64>(0)).map_err(err)?;
     let mut zooms = HashSet::new();
-    for z in rows.flatten() {
-        zooms.insert(z);
+    // A zoom level that isn't a whole number fails the read, rather than its tiles being left out.
+    for z in rows {
+        zooms.insert(z.map_err(err)?);
     }
     Ok(zooms)
 }
@@ -885,7 +911,9 @@ fn read_tile_ancillary(conn: &Connection, table_name: &str) -> Result<HashMap<i6
         })
         .map_err(err)?;
     let mut map = HashMap::new();
-    for (id, pair) in rows.flatten() {
+    // A row that can't be read fails the read, rather than its tile being left unscaled.
+    for row in rows {
+        let (id, pair) = row.map_err(err)?;
         map.insert(id, pair);
     }
     Ok(map)
@@ -918,6 +946,28 @@ fn pixel_window(matrix: TileMatrix, tms: Bounds, target: Bounds) -> Result<Pixel
         return Err(DataError::Format("GeoPackage: empty mosaic bounds".into()));
     }
     Ok(PixelWindow { col0, row0, width, height })
+}
+
+/// The error for a table with no tile in the area read: an empty raster isn't a result.
+fn no_tile_in_area(table_name: &str, matrix: TileMatrix) -> DataError {
+    DataError::Format(format!("GeoPackage: no tile of '{table_name}' lies in the area read at zoom {}", matrix.zoom_level))
+}
+
+/// How many tiles at `matrix`'s zoom lie within the matrix but outside the tiles `win` reads.
+fn tiles_outside(conn: &Connection, table_name: &str, matrix: TileMatrix, win: PixelWindow) -> Result<u64> {
+    let (c0, c1, r0, r1) = tile_range(matrix, win);
+    let last = |n: u64| n.saturating_sub(1).min(i64::MAX as u64) as i64;
+    let sql = format!(
+        "SELECT count(*) FROM {} WHERE zoom_level = ?1 AND tile_column BETWEEN 0 AND ?2 AND tile_row BETWEEN 0 AND ?3 \
+         AND NOT (tile_column BETWEEN ?4 AND ?5 AND tile_row BETWEEN ?6 AND ?7)",
+        quote(table_name)
+    );
+    let n: i64 = conn
+        .query_row(&sql, rusqlite::params![matrix.zoom_level, last(matrix.matrix_width), last(matrix.matrix_height), c0, c1, r0, r1], |r| {
+            r.get(0)
+        })
+        .map_err(err)?;
+    Ok(u64::try_from(n).unwrap_or(0))
 }
 
 fn tile_range(matrix: TileMatrix, win: PixelWindow) -> (i64, i64, i64, i64) {
@@ -1498,6 +1548,45 @@ mod tests {
             (r.value(0, 0, 0), r.value(1, 0, 0), r.value(2, 0, 0), r.value(3, 0, 0)),
             (Some(0.0), Some(255.0), Some(0.0), Some(255.0))
         );
-        assert!(r.lost.is_empty(), "{:?}", r.lost);
+        // The two other stored tiles at zoom 1 lie outside the extent: counted.
+        let texts: Vec<&str> = r.lost.texts().collect();
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].contains("2 tile(s)") && r.lost.iter().all(|n| n.loss == Some(LossCode::DroppedValue)), "{texts:?}");
+    }
+
+    #[test]
+    fn a_table_with_no_tile_in_the_area_read_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty_corner.gpkg");
+        write_tiles_gpkg(&path);
+        let conn = Connection::open(&path).unwrap();
+        // The bottom-right quadrant, where zoom 1 has no tile.
+        conn.execute("UPDATE gpkg_contents SET min_x = 400.0, min_y = 0.0, max_x = 800.0, max_y = 400.0", []).unwrap();
+        drop(conn);
+        assert!(read_path(&path, Some("imagery")).is_err_and(|e| e.to_string().contains("no tile")));
+    }
+
+    #[test]
+    fn a_float_coverage_is_read_unscaled_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("float_scaled.gpkg");
+        let conn = Connection::open(&path).unwrap();
+        create_gpkg_schema(&conn);
+        conn.execute_batch(
+            "CREATE TABLE gpkg_2d_gridded_coverage_ancillary (id INTEGER PRIMARY KEY, tile_matrix_set_name TEXT, datatype TEXT,
+                scale REAL, offset REAL, data_null REAL, grid_cell_encoding TEXT);
+             INSERT INTO gpkg_contents (table_name, data_type, srs_id) VALUES ('f', '2d-gridded-coverage', 3857);
+             INSERT INTO gpkg_tile_matrix_set VALUES ('f', 3857, 0.0, 0.0, 40.0, 40.0);
+             INSERT INTO gpkg_tile_matrix VALUES ('f', 0, 1, 1, 4, 4, 10.0, 10.0);
+             INSERT INTO gpkg_2d_gridded_coverage_ancillary (tile_matrix_set_name, datatype, scale, offset, data_null) VALUES ('f', 'float', 2.0, 0.0, -9999.0);
+             CREATE TABLE f (id INTEGER PRIMARY KEY, zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO f (zoom_level, tile_column, tile_row, tile_data) VALUES (0, 0, 0, ?1)", [tiff_f32(4, 4, &[1.5; 16])])
+            .unwrap();
+        drop(conn);
+        let r = read_path(&path, Some("f")).unwrap();
+        assert_eq!((r.value(0, 0, 0), r.nodata, r.in_physical_units), (Some(1.5), Some(-9999.0), false));
+        assert!(r.lost.texts().any(|t| t.contains("weren't applied")), "{:?}", r.lost);
     }
 }

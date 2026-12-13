@@ -19562,6 +19562,19 @@ fn geopackage_rasters_are_read_ahead_and_unreadable_ones_said_once() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A saved project's GeoPackage raster layer (an upload kept in the project, its table as the
+/// subdataset) reopens through the GeoPackage reader.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn geopackage_raster_fixture_reopens() {
+    let mut project = Project::from_json(include_str!("../../../schema/fixtures/geopackage_raster.rgis")).unwrap();
+    let rl = project.maps[0].layers[0].raster.as_mut().unwrap();
+    assert_eq!(rl.subdataset.as_deref(), Some("relevo"));
+    rl.reload().unwrap();
+    let r = rl.data.as_ref().unwrap();
+    assert_eq!((r.width, r.height, r.value(0, 0, 0), r.value(0, 1, 0)), (4, 4, Some(512.25), None));
+}
+
 fn area_review_fixture() -> (Session, u32) {
     use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
     let c = Coord::new;
