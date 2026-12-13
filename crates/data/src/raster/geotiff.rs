@@ -2986,33 +2986,7 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
     // a hole its alpha hides is fine (the cell is see-through), but one under an opaque alpha
     // would be written as an opaque 0. A pass over the bands, listening for Cancel: the byte
     // branch asks it once the bands fit bytes, before it copies them.
-    let byte_holes = || -> Result<bool> {
-        let counted =
-            || written_bands(r, band).iter().any(|b| r.bands.get(*b).is_some_and(|b| b.stats.count < (w as usize) * (h as usize)));
-        if r.nodata.is_some() {
-            return Ok(false);
-        }
-        Ok(match (&r.color, r.color.alpha(r.bands.len())) {
-            (ColorHint::Rgb { alpha: false }, _) => counted(),
-            (ColorHint::Rgb { alpha: true }, Some((_, colour))) => {
-                for b in colour {
-                    let (Some(band), Some(hidden)) = (r.bands.get(b), r.see_through_cells(b)) else { continue };
-                    for (i, v) in band.data.iter().enumerate() {
-                        if i % (1 << 20) == 0 {
-                            crate::progress::check()?;
-                        }
-                        if !v.is_finite() && !hidden(i) {
-                            return Ok(true);
-                        }
-                    }
-                }
-                false
-            }
-            // No alpha band to hide a hole (alpha declared on three bands).
-            (ColorHint::Rgb { alpha: true }, None) => counted(),
-            _ => false,
-        })
-    };
+    let byte_holes = || colour_byte_holes(r, band);
     let all: Vec<usize> = (0..r.bands.len()).collect();
     if every && written_bands(r, band).len() < all.len() {
         // More bands than colour (or one grey band) takes: each a 32-bit float sample, the first
@@ -3126,14 +3100,45 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
     Ok(())
 }
 
+/// Whether [`encode`] keeps `r`'s colour bands (with `band` asked for) as floats for holes nothing
+/// can mark: no no-data value, and an empty colour cell no alpha hides. Shared with
+/// [`default_plain_type`], so the two decisions can't drift apart. Listens for Cancel.
+fn colour_byte_holes(r: &Raster, band: usize) -> Result<bool> {
+    let counted =
+        || written_bands(r, band).iter().any(|b| r.bands.get(*b).is_some_and(|b| b.stats.count < (r.width as usize) * (r.height as usize)));
+    if r.nodata.is_some() {
+        return Ok(false);
+    }
+    Ok(match (&r.color, r.color.alpha(r.bands.len())) {
+        (ColorHint::Rgb { alpha: false }, _) => counted(),
+        (ColorHint::Rgb { alpha: true }, Some((_, colour))) => {
+            for b in colour {
+                let (Some(band), Some(hidden)) = (r.bands.get(b), r.see_through_cells(b)) else { continue };
+                for (i, v) in band.data.iter().enumerate() {
+                    if i % (1 << 20) == 0 {
+                        crate::progress::check()?;
+                    }
+                    if !v.is_finite() && !hidden(i) {
+                        return Ok(true);
+                    }
+                }
+            }
+            false
+        }
+        // No alpha band to hide a hole (alpha declared on three bands).
+        (ColorHint::Rgb { alpha: true }, None) => counted(),
+        _ => false,
+    })
+}
+
 /// The default untiled pixel type for `written` bands of `r` when `noData` is given without
 /// `dataType`, as [`encode`] decides it: `UInt8` when the raster is `UInt8` (or a byte-valued RGB
 /// raster) whose valid cells are all whole numbers in 0–255 and whose empty cells its own no-data
 /// value marks, else `Float32`.
-fn default_plain_type(r: &Raster, written: &[usize], rgb: bool, every: bool) -> Result<super::PixelType> {
-    // Colour bands: bytes when they fit bytes, as [`encode`]'s colour branch decides.
+fn default_plain_type(r: &Raster, band: usize, written: &[usize], rgb: bool, every: bool) -> Result<super::PixelType> {
+    // Colour bands: bytes as [`encode`]'s colour branch decides.
     if rgb && !every {
-        let bytes = written.iter().all(|&b| fits_bytes(r, b));
+        let bytes = (!written.contains(&3) || fits_bytes(r, 3)) && (0..3).all(|b| fits_bytes(r, b)) && !colour_byte_holes(r, band)?;
         return Ok(if bytes { super::PixelType::UInt8 } else { super::PixelType::Float32 });
     }
     let byte_type = r.data_type == "UInt8";
@@ -3197,7 +3202,7 @@ fn encode_as(
     };
     let target = match options.data_type {
         Some(dt) => dt,
-        None => default_plain_type(r, &written, rgb, all_bands)?,
+        None => default_plain_type(r, band, &written, rgb, all_bands)?,
     };
     if alpha_pos.is_some() && target.is_signed_int() {
         return Err(err(format!(

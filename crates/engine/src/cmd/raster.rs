@@ -3798,6 +3798,18 @@ fn export_notes(path: &str, r: &Raster, note: &str, summary: Option<&raster::Exp
     };
     let note = format!("{asked}{note}");
     let note = note.as_str();
+    if s.nodata_as_colour > 0
+        && let Some(nd) = s.original_nodata
+    {
+        notes.push(Note::loss(
+            LossCode::ChangedRepaired,
+            format!(
+                "{path}: {} colour cell(s) equal to NoData {} are written as colours: alpha marks the empty pixels, so no NoData value is written",
+                grouped_u64(s.nodata_as_colour),
+                nodata_text(nd)
+            ),
+        ));
+    }
     if s.nodata_collisions > 0
         && let Some(nd) = s.written_nodata
     {

@@ -281,6 +281,9 @@ pub struct ExportSummary {
     pub nodata_collisions: u64,
     /// Whether any written cell has no value (so the file marks empty cells, with NoData or NaN).
     pub empty_cells: bool,
+    /// Colour cells equal to the layer's NoData written as colours, because alpha marks the empty
+    /// pixels instead (no NoData value is written then).
+    pub nodata_as_colour: u64,
 }
 
 /// Priority fallback candidates for Int32 NoData (all exact in `f32` except `i32::MAX`, checked in order).
@@ -336,11 +339,18 @@ pub(super) fn plan_export(
     let mut has_invalid = false;
     let mut nodata_collisions = 0u64;
     let mut seen = 0usize;
+    let mut nodata_as_colour = 0u64;
+    // The colour (or grey) bands alpha marks: a pixel with one of them empty is written see-through.
+    let colour: Vec<&[f32]> = if alpha_replaces_nodata {
+        bands.iter().filter(|&&b| alpha_band != Some(b)).filter_map(|&b| r.bands.get(b)).map(|b| b.data.as_slice()).collect()
+    } else {
+        Vec::new()
+    };
 
     for &bi in bands {
         let band = r.bands.get(bi).ok_or_else(|| wrap_err(format!("the raster has no band {}", bi + 1)))?;
         let is_alpha = alpha_band == Some(bi);
-        for &v in &band.data {
+        for (i, &v) in band.data.iter().enumerate() {
             if seen.is_multiple_of(1 << 20) {
                 crate::progress::check()?;
             }
@@ -348,6 +358,15 @@ pub(super) fn plan_export(
             let valid = if alpha_replaces_nodata && !is_alpha { v.is_finite() } else { r.is_valid(v) };
             if !valid {
                 has_invalid = true;
+                continue;
+            }
+            if alpha_replaces_nodata && !is_alpha && !r.is_valid(v) {
+                nodata_as_colour += 1;
+            }
+            // Alpha over an empty colour cell is written 0 (see-through), as the writers do: nothing
+            // of it is rounded or clipped.
+            if is_alpha && colour.iter().any(|c| c.get(i).is_some_and(|x| !x.is_finite())) {
+                valid_cells += 1;
                 continue;
             }
             valid_cells += 1;
@@ -518,6 +537,7 @@ pub(super) fn plan_export(
         nodata_explicit: explicit_nodata.is_some(),
         nodata_collisions,
         empty_cells: has_invalid,
+        nodata_as_colour,
     })
 }
 
@@ -749,7 +769,16 @@ fn plan_with(r: &Raster, band: usize, options: ExportOptions) -> Result<(Plan, E
         // As [`plan`]: an index past 255 (a 16-bit palette's) or of 1.5 has no place in a byte's
         // table. A raster not measured yet (no statistics) has its cells looked at instead.
         let byte_index = |v: &f32| !r.is_valid(*v) || (v.fract() == 0.0 && (0.0..=255.0).contains(v));
-        let whole = b.stats.categories.is_some() || (b.stats.count == 0 && b.data.iter().all(byte_index));
+        let measured_whole = || -> Result<bool> {
+            for chunk in b.data.chunks(1 << 20) {
+                crate::progress::check()?;
+                if !chunk.iter().all(byte_index) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        let whole = b.stats.categories.is_some() || (b.stats.count == 0 && measured_whole()?);
         if band != 0 || !fits_bytes(r, 0) || !whole {
             return Err(err("a palette raster's indexes must be whole numbers from 0 to 255 to keep its colour table"));
         }
@@ -940,6 +969,13 @@ fn tile_samples(r: &Raster, plan: &Plan, lv: &Level, tx: u32, ty: u32) -> Vec<u8
                             };
                             let up = step(1.0);
                             if up <= hi && !reads_equal(up, nd) { up } else { step(-1.0) }
+                        }
+                        // A float mean equal to NoData takes the next float up that reads back as another.
+                        (Some(nd), None)
+                            if plan.scale_alpha && !plan.categorical && plan.alpha.is_none() && lv.factor > 1 && reads_equal(out, nd) =>
+                        {
+                            let up = (nd as f32).next_up();
+                            f64::from(if up.is_finite() { up } else { (nd as f32).next_down() })
                         }
                         _ => out,
                     }
@@ -3287,6 +3323,33 @@ mod tests {
         assert_eq!(summary.written_nodata, Some(254.0));
         let level = geotiff::read_limited(geotiff::reader(Cursor::new(&bytes)).unwrap(), "o", 257, None).unwrap();
         assert_eq!((level.width, level.nodata, level.value(0, 50, 0)), (257, Some(254.0), Some(255.0)));
+        // Float32 with NoData 0: a block of 1 and -1 averages to 0, and takes the next float up.
+        let mut data: Vec<f32> = (0..w * h).map(|i| 2.0 + (i % w) as f32).collect();
+        for (i, v) in [(100, 1.0), (101, -1.0), (w as usize + 100, -1.0), (w as usize + 101, 1.0)] {
+            data[i] = v;
+        }
+        data[0] = 0.0;
+        let r = utm(w, h, vec![data], ColorHint::Gray, "Float32", Some(0.0));
+        let (bytes, summary) = write_as(&r, 0, ExportOptions { data_type: Some(PixelType::Float32), nodata: None }).unwrap();
+        assert_eq!(summary.written_nodata, Some(0.0));
+        let level = geotiff::read_limited(geotiff::reader(Cursor::new(&bytes)).unwrap(), "o", 257, None).unwrap();
+        assert_eq!(level.value(0, 50, 0), Some(0.0f32.next_up()));
+    }
+
+    /// With alpha marking the empty pixels: alpha over an empty colour cell is written 0 and not
+    /// counted as rounded, and colour cells equal to the layer's NoData are counted as kept.
+    #[test]
+    fn typed_alpha_counts_what_the_writers_write() {
+        let r = utm(
+            2,
+            1,
+            vec![vec![f32::NAN, 10.0], vec![5.0, 0.0], vec![5.0, 5.0], vec![0.5, 1.0]],
+            ColorHint::Rgb { alpha: true },
+            "Float32",
+            Some(0.0),
+        );
+        let (_, summary) = write_as(&r, 0, ExportOptions { data_type: Some(PixelType::UInt8), nodata: None }).unwrap();
+        assert_eq!((summary.rounded_cells, summary.clipped_cells, summary.nodata_as_colour), (0, 0, 1));
     }
 
     /// A typed COG of a palette raster refuses an index a byte can't hold rather than clipping it;
