@@ -662,8 +662,8 @@ filters, which follow the map's time and scale, don't change what a tool reads. 
 refuses a layer whose definition query hides every feature it would read. Selection tools instead
 replace the input's selection with features the map draws, leaving out the ones its definition
 query, time window or display filters hide and saying how many (none, if they hide every match);
-Select Layer By Location honours the selecting layer's selection. Summarize Within counts the
-selected points against **all** input polygons, and Calculate Geometry Attributes updates **all**
+Select Layer By Location honours the selecting layer's selection. Summarize Within summarizes the
+selected points, lines or polygons against **all** input polygons, and Calculate Geometry Attributes updates **all**
 rows, including the ones a definition query hides: the run says how many. For tools that create a map layer, `output` is the layer name; `vectorToPmtiles`
 uses it as a file destination.
 
@@ -1249,13 +1249,24 @@ each value, or all of them into one without a field. Each feature has the value 
 polygons merged; records with no value form a feature of their own. A feature with no polygon (no
 geometry, or a point or line in the polygon layer) is left out, with its values, and the tool says
 how many; if none has a polygon, it is an error. **Summarize Within**
-(`countPoints`) copies the polygons and adds `point_count`, the points inside each polygon or on
-its edge; a point where polygons overlap counts in each of them. It takes a polygon layer and a
-point layer, and refuses others (a layer with no geometry at all is taken, and meets nothing): to
-share numeric fields' sums out to zones by area, use Tabulate Intersection. A line or polygon in
-the point layer (read from a file of mixed geometries), or a feature with no geometry, is left
-out, with its values, and the tool says how many. A zone with no geometry, or a point or line,
-holds no point: it keeps a `point_count` of 0, and the tool says how many such zones there are.
+(`countPoints`) summarizes points, lines or polygons (`points`) inside each polygon of `polygons`
+(non-polygon zone layers are refused; a layer with no geometry at all is taken and meets nothing):
+
+- **Points** add `point_count`, the points inside each polygon or on its edge; a point where
+  polygons overlap counts in each of them.
+- **Lines** add `line_count` and geodesic length inside each polygon in `length_<unit>` (`lengthUnit`:
+  `m`, `km`, `ft` or `mi`; default `km`).
+- **Polygons** add `polygon_count` and geodesic area inside each polygon in `area_<unit>` (`areaUnit`:
+  `m2`, `km2`, `ha`, `ac`, `ft2` or `mi2`; default `km2`).
+
+A feature in the summary layer with no geometry, non-finite or zero-area/zero-length geometry, or a
+geometry of another kind (read from a file of mixed geometries) is left out, with its values, and
+the tool says how many. A zone with no geometry, or a point or line, holds no feature: with
+`keepAll: true` (the default) it keeps a count of 0 and area/length of 0, and the tool says how
+many such zones there are; `keepAll: false` drops zones that meet no summary feature. Give
+`groupField` (a field or list of fields of the summary features) to also produce a standalone table
+`<output>_Groups` with one row per `(zone_row, group value)` pair holding its count and, for lines
+or polygons, its geodesic length or area.
 
 Both tools take `statistics` to add summary fields: the list Summary Statistics takes, with the
 same statistics, rules for text fields, empty values and output types (above), and `separator`
@@ -1264,18 +1275,25 @@ for `CONCATENATE`. Each pair adds a field `<STAT>_<field>` after the tool's own 
 ```text
 gp.run={"tool":"dissolve","params":{"input":"parcels","field":"county","statistics":[{"field":"pop","statistic":"SUM"},{"field":"owner","statistic":"FIRST"}]}}
 gp.run={"tool":"countPoints","params":{"polygons":"districts","points":"schools","statistics":[{"field":"pupils","statistic":"MEAN"}]}}
+gp.run={"tool":"countPoints","params":{"polygons":"zones","points":"lakes","areaUnit":"km2","statistics":[{"field":"capacity","statistic":"SUM"}],"groupField":"kind"}}
 ```
 
 The first adds `SUM_pop` and `FIRST_owner` after `county` and `count`; the second adds
-`MEAN_pupils` after the districts' fields and `point_count`. Dissolve's statistics are of the
-input's fields, over exactly the records merged into each feature: a record without a polygon is
-left out of them, as it is of `count`. Summarize Within's are of the point layer's fields, over
-the points `point_count` counts; a polygon with no points (or no geometry) gets a `COUNT`,
-`UNIQUE` and `NULLS` of 0 and empty other statistics. Both use only the selected records or
-points when there is a selection, taken in record order for `FIRST`, `LAST` and `CONCATENATE`. A
-summary field can't share a name, in any case, with another output field: Dissolve's dissolve
-field, a field of Summarize Within's polygons, or another summary field. In the Tools pane, use
-**Add statistic** as in Summary Statistics. Without `statistics`, neither tool adds fields.
+`MEAN_pupils` after the districts' fields and `point_count`; the third adds `polygon_count`,
+`area_km2` and `SUM_capacity`, plus a `zones_Summarize_Groups` table grouped by `kind`. Dissolve's
+statistics are of the input's fields, over exactly the records merged into each feature: a record
+without a polygon is left out of them, as it is of `count`. Summarize Within's are of the summary
+layer's fields, over the features counted in each zone; for line and polygon summary features,
+`weighted` (default `true`) shares `SUM` by the fraction of each feature's length or area inside the
+zone and weights `MEAN` by the length or area inside, while other statistics stay unweighted. Set
+`weighted: false` to use each feature's whole value in every zone it meets (the tool emits a notice
+saying so); for point input, `weighted: false` is ignored with a notice. A polygon with no features
+(or no geometry) gets a `COUNT`, `UNIQUE` and `NULLS` of 0 and empty other statistics. Both use
+only the selected records or summary features when there is a selection, taken in record order for
+`FIRST`, `LAST` and `CONCATENATE`. A summary field can't share a name, in any case, with another
+output field: Dissolve's dissolve field, a field of Summarize Within's polygons (or its count and
+area/length fields), or another summary field. In the Tools pane, use **Add statistic** as in
+Summary Statistics. Without `statistics`, neither tool adds summary fields.
 
 **Pivot Table** (`pivotTable`) turns the values of one field into fields of their own. It makes a
 standalone table with a row for each combination of values of the row `fields` (one field, or
