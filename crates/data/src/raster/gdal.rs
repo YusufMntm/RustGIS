@@ -107,6 +107,24 @@ pub(crate) fn check_filegdb_version_text(text: &str) -> std::result::Result<(), 
     }
 }
 
+/// Checks `gdalinfo --version`'s exit status and output against [`FILEGDB_MIN_VERSION`] (3.7+).
+/// A non-zero exit is an error (`gdalinfo --version failed: <stderr first line>`) rather than
+/// [`FileGdbStatus::TooOld`], even when a version line was printed.
+pub(crate) fn check_filegdb_version_output(success: bool, stdout: &str, stderr: &str) -> Result<FileGdbStatus> {
+    fn first(s: &str) -> Option<&str> {
+        s.lines().map(str::trim).find(|l| !l.is_empty())
+    }
+    if !success {
+        let detail = first(stderr).or_else(|| first(stdout)).unwrap_or("non-zero exit");
+        return Err(DataError::Format(format!("gdalinfo --version failed: {detail}")));
+    }
+    let text = if stdout.trim().is_empty() { stderr } else { stdout };
+    match check_filegdb_version_text(text) {
+        Ok(()) => Ok(FileGdbStatus::Ready),
+        Err(found) => Ok(FileGdbStatus::TooOld(found)),
+    }
+}
+
 /// Checks whether GDAL 3.7+ (`gdal_translate` and `gdalinfo`) is available to read File
 /// Geodatabase raster datasets.
 pub fn filegdb_status() -> Result<FileGdbStatus> {
@@ -124,12 +142,8 @@ fn filegdb_status_with_budget(workspace: Option<(&Path, u64)>) -> Result<FileGdb
     c.arg("--version");
     let out = output_with_budget(c, LIST_TIMEOUT, "GDAL", workspace)?;
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let text = if stdout.trim().is_empty() { String::from_utf8_lossy(&out.stderr) } else { stdout };
-    match check_filegdb_version_text(&text) {
-        Ok(()) if out.status.success() => Ok(FileGdbStatus::Ready),
-        Ok(()) => Ok(FileGdbStatus::TooOld(text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no version").to_string())),
-        Err(found) => Ok(FileGdbStatus::TooOld(found)),
-    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    check_filegdb_version_output(out.status.success(), &stdout, &stderr)
 }
 
 /// Why File Geodatabase rasters cannot be read under `status`, or `None` when
@@ -406,6 +420,16 @@ fn gdb_subdataset(full: &Path, raster_name: &str) -> Result<String> {
     Ok(format!("OpenFileGDB:\"{path_str}\":{raster_name}"))
 }
 
+/// Formats a file's modification time for a cache stamp, returning an error if the OS cannot
+/// supply it (never collapsing unreadable mtimes to a shared sentinel).
+fn format_mtime(res: std::io::Result<std::time::SystemTime>) -> Result<String> {
+    let t = res?;
+    Ok(match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos().to_string(),
+        Err(e) => format!("-{}", e.duration().as_nanos()),
+    })
+}
+
 /// Stamp for a File Geodatabase raster dataset: size and mtime of each `a*.gdbtable` /
 /// `a*.gdbtablx` file belonging to that raster (its own table and its `fras_*` storage tables).
 fn gdb_cache_stamp(full: &Path, files: &[String]) -> Result<String> {
@@ -415,8 +439,7 @@ fn gdb_cache_stamp(full: &Path, files: &[String]) -> Result<String> {
         match std::fs::metadata(&path) {
             Ok(m) if m.is_file() => {
                 crate::provenance::path(&path);
-                let modified =
-                    m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+                let modified = format_mtime(m.modified())?;
                 out.push_str(&format!("{file}:{}:{modified}\n", m.len()));
             }
             Ok(_) => return Err(DataError::Format(format!("{}: not a file", path.display()))),
@@ -749,11 +772,15 @@ fn convert_in(dir: &Path, src: &Path, layer: Option<&str>, crs: Option<&str>, bu
     {
         touch(&out);
         touch(&keyfile);
-        let others = found.get("others").and_then(|o| o.as_array()).into_iter().flatten().filter_map(|o| o.as_str().map(str::to_string));
+        let others: Vec<String> = if let Some(ref rf) = gdb_raster {
+            if layer.is_none() { rf.others.clone() } else { Vec::new() }
+        } else {
+            found.get("others").and_then(|o| o.as_array()).into_iter().flatten().filter_map(|o| o.as_str().map(str::to_string)).collect()
+        };
         return Ok(Converted {
             path: out,
             subdataset: found.get("subdataset").and_then(|s| s.as_str()).map(str::to_string),
-            others: others.collect(),
+            others,
             assumed_lonlat: found.get("assumedLonLat").and_then(|a| a.as_bool()).unwrap_or(false),
         });
     }
@@ -767,7 +794,8 @@ fn convert_in(dir: &Path, src: &Path, layer: Option<&str>, crs: Option<&str>, bu
         if !subdataset_file(&sub).is_some_and(|f| same_file(Path::new(f), &full)) {
             return Err(DataError::Format(format!("subdataset '{sub}' isn't in this File Geodatabase")));
         }
-        (drivers, std::ffi::OsString::from(sub), Some(rf.name), Vec::new())
+        let others = if layer.is_none() { rf.others } else { Vec::new() };
+        (drivers, std::ffi::OsString::from(sub), Some(rf.name), others)
     } else {
         let drivers = drivers(&full)?;
         let subs = subdatasets_with_budget(&full, workspace, ers.take())?;
@@ -1275,6 +1303,30 @@ mod tests {
         );
         let phone = filegdb_unavailable_message("int8", &FileGdbStatus::NoPrograms("a phone")).unwrap();
         assert!(phone.contains("a phone can't run") && !phone.contains("gdal_translate") && !phone.contains("gdalinfo"), "{phone}");
+
+        // Non-zero exit is its own error, not TooOld, even when a 3.7+ version was printed.
+        let err = check_filegdb_version_output(false, "GDAL 3.8.5, released 2024/04/02\n", "missing libproj.so\nsecond line\n")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "gdalinfo --version failed: missing libproj.so");
+        let err_stdout = check_filegdb_version_output(false, "GDAL 3.8.5, released 2024/04/02\n", "").unwrap_err().to_string();
+        assert_eq!(err_stdout, "gdalinfo --version failed: GDAL 3.8.5, released 2024/04/02");
+        let err_empty = check_filegdb_version_output(false, "", "").unwrap_err().to_string();
+        assert_eq!(err_empty, "gdalinfo --version failed: non-zero exit");
+        assert_eq!(check_filegdb_version_output(true, "GDAL 3.8.5, released 2024/04/02\n", "").unwrap(), FileGdbStatus::Ready);
+        assert_eq!(
+            check_filegdb_version_output(true, "GDAL 3.6.4, released 2023/04/17\n", "").unwrap(),
+            FileGdbStatus::TooOld("GDAL 3.6.4, released 2023/04/17".into())
+        );
+
+        // Unreadable mtime propagates an error instead of collapsing to 0.
+        let mtime_err = format_mtime(Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no mtime")));
+        assert!(mtime_err.is_err());
+        let after_epoch = format_mtime(Ok(std::time::UNIX_EPOCH + std::time::Duration::from_secs(5))).unwrap();
+        let before_epoch = format_mtime(Ok(std::time::UNIX_EPOCH - std::time::Duration::from_secs(5))).unwrap();
+        assert_ne!(after_epoch, before_epoch);
+        assert_ne!(after_epoch, "0");
+        assert_ne!(before_epoch, "0");
     }
 
     #[test]
@@ -1340,6 +1392,20 @@ mod tests {
         let read = crate::raster::read_converted(&gdb, &converted).unwrap();
         assert_eq!(read.name, "int8");
         assert_eq!((read.width, read.height), (2, 2));
+        assert!(read.lost.texts().all(|t| !t.contains("more variables")), "{:?}", read.lost);
+
+        // Without `"layer"`, convert_in picks the first raster and reports the other rasters in
+        // `others` so `read_converted` notes them.
+        let unpicked = convert_in(&cache, &gdb, None, None, None).unwrap();
+        assert_eq!(unpicked.path, tif_path);
+        assert_eq!(unpicked.subdataset.as_deref(), Some("int8"));
+        assert_eq!(unpicked.others, vec!["dem"]);
+        let read_unpicked = crate::raster::read_converted(&gdb, &unpicked).unwrap();
+        assert!(
+            read_unpicked.lost.texts().any(|t| t == "it has 1 more variables (dem): add one with \"layer\""),
+            "{:?}",
+            read_unpicked.lost
+        );
 
         // Changing one of `int8`'s own `fras_*` storage files (`fras_blk_int8` = row 6) MUST change
         // the cache key and miss the cache.

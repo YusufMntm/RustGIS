@@ -63,13 +63,14 @@ pub struct LayerEntry {
     pub raster: bool,
 }
 
-/// A raster dataset in a File Geodatabase: its catalog name and the table file names
+/// A raster dataset in a File Geodatabase: its catalog name, the table file names
 /// (`aXXXXXXXX.gdbtable` and `aXXXXXXXX.gdbtablx`, sorted) belonging to it (its own table and
-/// its `fras_*` storage tables).
+/// its `fras_*` storage tables), and the other raster datasets in the catalog (in catalog order).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RasterFiles {
     pub name: String,
     pub files: Vec<String>,
+    pub others: Vec<String>,
 }
 
 /// Reads the feature classes and tables of a geodatabase folder; `layer` picks one by name
@@ -132,6 +133,7 @@ pub fn raster_files(dir: &Path, layer: Option<&str>) -> Result<RasterFiles> {
             })?,
         None => rasters.first().copied().ok_or_else(|| DataError::Format("no raster datasets in this File Geodatabase".into()))?,
     };
+    let others: Vec<String> = rasters.iter().filter(|r| r.row != chosen.row).map(|r| r.name.clone()).collect();
     let mut rows: Vec<u64> = listed
         .into_iter()
         .filter(|(_, n, format, _)| {
@@ -149,7 +151,7 @@ pub fn raster_files(dir: &Path, layer: Option<&str>) -> Result<RasterFiles> {
         files.push(format!("a{row:08x}.gdbtable"));
         files.push(format!("a{row:08x}.gdbtablx"));
     }
-    Ok(RasterFiles { name: chosen.name.clone(), files })
+    Ok(RasterFiles { name: chosen.name.clone(), files, others })
 }
 
 /// One file of a geodatabase folder, `None` when it isn't there; one past [`MAX_TABLE_BYTES`] is

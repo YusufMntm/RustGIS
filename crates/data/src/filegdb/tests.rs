@@ -1578,10 +1578,13 @@ fn raster_dataset_hides_fras_tables_and_reports_rasters() {
             LayerEntry { name: "solo_raster_field".into(), raster: false },
         ]
     );
-    // `raster_files` resolves canonical names (case-insensitively and via `fras_*` companions)
-    // and returns only the raster's own table and its `fras_*` storage files (never unrelated tables).
+    // `raster_files` resolves canonical names (case-insensitively and via `fras_*` companions),
+    // returns only the raster's own table and its `fras_*` storage files (never unrelated tables),
+    // and lists the other raster datasets in catalog order.
+    assert!(raster_files(&raster_only, None).unwrap().others.is_empty());
     let int8_files = raster_files(&mixed, Some("INT8")).unwrap();
     assert_eq!(int8_files.name, "int8");
+    assert_eq!(int8_files.others, vec!["dem"]);
     // Catalog rows: 2=Roads, 3=int8, 4=FRAS_RAS_INT8, 5=Fras_Aux_int8, 6=fras_blk_Int8, 7=fras_bnd_int8.
     assert_eq!(
         int8_files.files,
@@ -1602,6 +1605,7 @@ fn raster_dataset_hides_fras_tables_and_reports_rasters() {
     assert_eq!(raster_files(&mixed, None).unwrap(), int8_files);
     let dem_files = raster_files(&mixed, Some("dem")).unwrap();
     assert_eq!(dem_files.name, "dem");
+    assert_eq!(dem_files.others, vec!["int8"]);
     assert_eq!(dem_files.files, vec!["a00000008.gdbtable", "a00000008.gdbtablx", "a00000009.gdbtable", "a00000009.gdbtablx"]);
     assert!(raster_files(&mixed, Some("Roads")).is_err());
 }
