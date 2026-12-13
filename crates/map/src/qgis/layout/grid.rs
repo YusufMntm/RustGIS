@@ -484,13 +484,13 @@ fn older_font(g: Node, grid: &mut Grid, counts: &mut Counts) {
 }
 
 /// A coordinate system element's (`<spatialrefsys>`, or one holding it) system as a grid reads
-/// it: its code when that reads, else its PROJ string when that does (a custom system's code,
-/// `USER:…`, doesn't), else its code as written, to be said as unread.
+/// it: its code when that reads, else its WKT or PROJ string when that does (a custom system's
+/// code, `USER:…`, doesn't), else its code as written, to be said as unread.
 pub(super) fn readable_crs(node: Node) -> Option<String> {
     use rustgis_data::raster::Crs;
     let srs = if node.has_tag_name("spatialrefsys") { Some(node) } else { node.descendants().find(|d| d.has_tag_name("spatialrefsys")) }?;
     let text = |tag: &str| child(srs, tag).and_then(|n| n.text()).map(str::trim).filter(|t| !t.is_empty());
-    let named: Vec<&str> = [text("authid").filter(|a| a.contains(':')), text("proj4")].into_iter().flatten().collect();
+    let named: Vec<&str> = [text("authid").filter(|a| a.contains(':')), text("wkt"), text("proj4")].into_iter().flatten().collect();
     named.iter().find(|c| c.chars().count() <= MAX_GRID_CRS && Crs::parse(c).is_ok()).or(named.first()).map(|c| c.to_string())
 }
 

@@ -75,6 +75,18 @@ impl Projection {
         if s.starts_with("local:") {
             return Ok(Projection::Custom(s.to_string()));
         }
+        // An embedded custom projected CRS (`crs:<WKT|PROJ>`): canonicalise recognized codes,
+        // otherwise keep the normalised definition text.
+        if let Some(rest) = s.strip_prefix("crs:") {
+            let crs = rustgis_data::raster::Crs::parse(rest.trim())?;
+            return match crs {
+                rustgis_data::raster::Crs::WebMercator => Ok(Projection::WebMercator),
+                rustgis_data::raster::Crs::Epsg(n) => Ok(Projection::Custom(format!("EPSG:{n}"))),
+                rustgis_data::raster::Crs::Custom(_) if crs.label().starts_with("ESRI:") => Ok(Projection::Custom(crs.label())),
+                rustgis_data::raster::Crs::Custom(_) => Ok(Projection::Custom(format!("crs:{}", crs.definition_text()))),
+                rustgis_data::raster::Crs::LonLat => Err("EPSG:4326 is in degrees: pick a projected coordinate system".into()),
+            };
+        }
         // Canonical form: the preset id, or the code as `lookup` names it (`EPSG:<n>`, `ESRI:<n>`,
         // whatever the spacing and leading zeros typed).
         let canonical = match crate::projection::parse_preset(s)? {

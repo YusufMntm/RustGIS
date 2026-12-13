@@ -252,23 +252,31 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
     // the saved view's coordinates are in no known system, so it isn't read.
     let mut projected = project.crs.is_some();
     if let Some(crs) = &project.crs {
+        let shown = crs_display(project.crs_authid.as_deref(), crs);
         let code = match crs.as_str() {
-            "EPSG:3857" | "EPSG:900913" => "mercator",
+            "EPSG:3857" | "EPSG:900913" => "mercator".to_string(),
             // QGIS draws a project in degrees as plate carrée: longitude and latitude as x and y.
-            _ if degrees.is_some() => "equirectangular",
-            other => other,
+            _ if degrees.is_some() => "equirectangular".to_string(),
+            other if other.contains('[') || other.trim_start().starts_with('+') => format!("crs:{other}"),
+            other => other.to_string(),
         };
         match s.run_part("map.projection", &json!({"type": code})) {
             Err(e) => {
                 projected = false;
-                report.approximated("", format!("the project's coordinate system {crs} ({e}), drawn in Web Mercator"));
+                report.approximated("", format!("the project's coordinate system {shown} ({e}), drawn in Web Mercator"));
             }
             Ok(_) if degrees.is_some_and(|g| !g.wgs84 || !g.greenwich) => {
                 let meridian = if degrees.is_some_and(|g| !g.greenwich) { ", its longitudes taken as from Greenwich" } else { "" };
-                report.approximated("", format!("the project's coordinate system {crs}, drawn in Equirectangular on WGS 84{meridian}"));
+                report.approximated("", format!("the project's coordinate system {shown}, drawn in Equirectangular on WGS 84{meridian}"));
+                report_crs_note(&mut report, "", "the project's coordinate system", project.crs_note.as_ref());
             }
-            Ok(_) => {}
+            Ok(_) => {
+                report_crs_note(&mut report, "", "the project's coordinate system", project.crs_note.as_ref());
+            }
         }
+    } else if let Some(err) = &project.crs_error {
+        let shown = project.crs_authid.as_deref().map_or_else(String::new, |a| format!(" {a}"));
+        report.approximated("", format!("the project's coordinate system{shown} ({err}), drawn in Web Mercator"));
     }
     // Bottom first, so each is added on top of the ones below it; the main annotation layer
     // over them all, as QGIS draws it.
@@ -281,11 +289,14 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
     let mut connections = 0usize;
     // The coordinates the map draws in, where QGIS fits a picture whose aspect is locked (on its
     // canvas): the map's projection as set above (Web Mercator where none was taken).
-    let canvas_def = match &s.map().projection {
-        rustgis_map::Projection::Custom(code) => rustgis_map::projection::lookup(code).ok().map(|(def, _)| def),
-        _ => Some("EPSG:3857".to_string()),
+    let canvas = match &s.map().projection {
+        rustgis_map::Projection::Custom(code) => rustgis_map::projection::crs_of(code).and_then(|c| c.transformer().ok()).or_else(|| {
+            rustgis_map::projection::lookup(code)
+                .ok()
+                .and_then(|(def, _)| rustgis_data::raster::crs::Crs::parse(&def).and_then(|c| c.transformer()).ok())
+        }),
+        _ => rustgis_data::raster::Crs::WebMercator.transformer().ok(),
     };
-    let canvas = canvas_def.and_then(|d| rustgis_data::raster::crs::Crs::parse(&d).and_then(|c| c.transformer()).ok());
     // Each layer added, bottom first: whether it is drawn, and, for an annotation layer, its
     // texts over all its other graphics and whether it has any such.
     let mut drawn: Vec<(String, bool, Option<Drawn>)> = Vec::new();
@@ -613,14 +624,67 @@ fn add_styled_layer(
             if let Some(t) = table {
                 q["layer"] = json!(t);
             }
+            // For sources that have no CRS of their own (an ASCII grid or Shapefile with no `.prj`
+            // beside it, or a DXF), use the layer's embedded CRS from `maplayer/srs/spatialrefsys`.
+            // Never override a real `.prj` sidecar.
+            let file_path = std::path::Path::new(path);
+            let is_ascii = rustgis_data::raster::is_ascii_name(path);
+            let is_shp = path.to_ascii_lowercase().ends_with(".shp");
+            let is_dxf = rustgis_data::dxf::is_dxf_name(path);
+            let needs_crs = is_dxf || ((is_ascii || is_shp) && !rustgis_data::raster::has_prj(file_path));
+            if needs_crs {
+                if let Some(layer_crs) = layer.crs.as_deref() {
+                    q["crs"] = json!(layer_crs);
+                    // `read_ascii` already reports datum losses from `crs` via `r.lost`; `parse_crs`
+                    // reports WKT notes for Shapefile/DXF, but not missing datum shifts on PROJ.
+                    if !is_ascii && !layer_crs.contains('[') {
+                        report_crs_note(report, name, "its coordinate system", layer.crs_note.as_ref());
+                    }
+                } else if let Some(err) = layer.crs_error.as_deref()
+                    && file_path.is_file()
+                {
+                    let shown = layer.crs_authid.as_deref().map_or_else(String::new, |a| format!(" {a}"));
+                    report.lost(
+                        name,
+                        NoteKind::Skipped,
+                        LossCode::DroppedFeature,
+                        format!("the layer: its coordinate system{shown} could not be used ({err})"),
+                    );
+                    return Ok(None);
+                }
+            }
             s.run_part("layer.addData", &q)?;
         }
         Source::Csv { path, x, y, wkt, crs } => {
             let mut q = json!({"path": path, "name": name, "qgisStyle": false});
-            for (k, v) in [("x", x), ("y", y), ("wkt", wkt), ("crs", crs)] {
+            for (k, v) in [("x", x), ("y", y), ("wkt", wkt)] {
                 if let Some(v) = v {
                     q[k] = json!(v);
                 }
+            }
+            // Prefer a resolvable CRS from the datasource URI; otherwise fall back to the layer's
+            // embedded `<srs>` definition (e.g. when QGIS wrote `crs=USER:100001`).
+            let uri_crs = crs.as_deref().filter(|c| rustgis_data::raster::Crs::parse(c).is_ok());
+            if let Some(c) = uri_crs {
+                q["crs"] = json!(c);
+            } else if let Some(layer_crs) = layer.crs.as_deref() {
+                q["crs"] = json!(layer_crs);
+                if !layer_crs.contains('[') {
+                    report_crs_note(report, name, "its coordinate system", layer.crs_note.as_ref());
+                }
+            } else if let Some(err) = layer.crs_error.as_deref()
+                && std::path::Path::new(path).is_file()
+            {
+                let shown = layer.crs_authid.as_deref().or(crs.as_deref()).map_or_else(String::new, |a| format!(" {a}"));
+                report.lost(
+                    name,
+                    NoteKind::Skipped,
+                    LossCode::DroppedFeature,
+                    format!("the layer: its coordinate system{shown} could not be used ({err})"),
+                );
+                return Ok(None);
+            } else if let Some(c) = crs.as_deref() {
+                q["crs"] = json!(c);
             }
             s.run_part("layer.addData", &q)?;
         }
@@ -751,14 +815,19 @@ fn add_styled_layer(
                 match rustgis_data::raster::crs::Crs::parse(c) {
                     // Empty, so held in its system at no cost: features drawn into it are kept
                     // there, as in a layer read from a file in it.
-                    Ok(c) => {
+                    Ok(parsed) => {
                         // Refused, it stays in longitude/latitude with no system of its own.
-                        if let Err(e) = ds.hold_as(c, Some(c)) {
-                            report.approximated(name, format!("held in longitude/latitude, not in {} ({e})", c.label()));
+                        if let Err(e) = ds.hold_as(parsed, Some(parsed)) {
+                            report.approximated(name, format!("held in longitude/latitude, not in {} ({e})", parsed.label()));
+                        } else if layer.crs.is_some() {
+                            report_crs_note(report, name, "its coordinate system", layer.crs_note.as_ref());
                         }
                     }
                     Err(e) => report.skipped(name, format!("its coordinate system {c}, which RustGIS can't read ({e})")),
                 }
+            } else if let Some(err) = layer.crs_error.as_deref() {
+                let shown = layer.crs_authid.as_deref().map_or_else(String::new, |a| format!(" {a}"));
+                report.skipped(name, format!("its coordinate system{shown}, which RustGIS can't read ({err})"));
             }
             super::layer::add_dataset(s, ds);
             if *texts > 0 {
@@ -1183,7 +1252,10 @@ fn add_annotations(
             } else {
                 format!("its {} annotations", layer.annotations.len())
             };
-            report.skipped(name, format!("{what}, in a coordinate system neither the layer nor the project names"));
+            match layer.crs_error.as_deref() {
+                Some(err) => report.skipped(name, format!("{what}, in a coordinate system RustGIS can't read ({err})")),
+                None => report.skipped(name, format!("{what}, in a coordinate system neither the layer nor the project names")),
+            }
             None
         }
     };
@@ -2753,6 +2825,31 @@ fn add_bookmarks(s: &mut Session, project: &qgis::Project, report: &mut Report) 
     }
 }
 
+/// Short label for a resolved CRS in import notes: the original `<authid>` when present, else
+/// the parsed CRS's label (avoiding dumping full WKT strings into notes).
+fn crs_display(authid: Option<&str>, crs: &str) -> String {
+    if let Some(a) = authid {
+        return a.to_string();
+    }
+    if crs.contains('[')
+        && let Ok(parsed) = rustgis_data::raster::Crs::parse(crs)
+    {
+        return parsed.label();
+    }
+    crs.to_string()
+}
+
+/// Records a datum/transformation note from resolving an embedded `<spatialrefsys>` definition
+/// into `report`, preserving its [`LossCode`] when present.
+fn report_crs_note(report: &mut Report, layer: &str, what: &str, note: Option<&rustgis_data::loss::Note>) {
+    let Some(note) = note else { return };
+    let text = format!("{what}: {}", note.as_str());
+    match note.loss {
+        Some(code) => report.lost(layer, NoteKind::Approximated, code, text),
+        None => report.approximated(layer, text),
+    }
+}
+
 /// A coordinate system in degrees (EPSG:4326, ETRS89, NAD83, …), which QGIS draws as plate carrée.
 #[derive(Clone, Copy, Debug)]
 struct Geographic {
@@ -2764,10 +2861,27 @@ struct Geographic {
 
 impl Geographic {
     /// `None` for a coordinate system that isn't in degrees, or isn't known: an `EPSG:` code,
-    /// `OGC:CRS84`, or a PROJ string (a project QGIS saved without an authority code).
+    /// `OGC:CRS84`, WKT, or a PROJ string (a project QGIS saved without a known authority code).
     fn of(crs: &str) -> Option<Geographic> {
         if crs.eq_ignore_ascii_case("OGC:CRS84") {
             return Some(Geographic { wgs84: true, greenwich: true });
+        }
+        if crs.contains('[') {
+            let parsed = rustgis_data::raster::Crs::parse(crs).ok()?;
+            if !parsed.is_geographic() {
+                return None;
+            }
+            if parsed == rustgis_data::raster::Crs::LonLat {
+                return Some(Geographic { wgs84: true, greenwich: true });
+            }
+            let pm = parsed.transformer().ok().and_then(|t| t.params().map(|p| p.prime_meridian)).unwrap_or(0.0);
+            let greenwich = pm.abs() < 1e-12;
+            let wgs84 = !parsed.lacks_datum_shift()
+                && parsed.custom_def().is_some_and(|d| {
+                    let has = |p: &str| d.proj4.split_whitespace().any(|t| t == p);
+                    has("+datum=WGS84") || has("+datum=NAD83") || has("+towgs84=0,0,0,0,0,0,0") || has("+towgs84=0,0,0")
+                });
+            return Some(Geographic { wgs84, greenwich });
         }
         let def = if crs.trim_start().starts_with('+') {
             crs
@@ -3587,6 +3701,9 @@ mod tests {
                 provider: "wms".into(),
                 source: qgis::Source::Xyz { url: url.into(), zmin: Some(zmin), zmax, vector, style: None },
                 crs: None,
+                crs_authid: None,
+                crs_error: None,
+                crs_note: None,
                 kind: if vector { "vector" } else { "raster" }.into(),
                 vector: false,
                 visible: true,
@@ -3623,6 +3740,9 @@ mod tests {
             provider: "wms".into(),
             source: qgis::Source::Xyz { url: "https://e.org/{z}/{x}/{y}.png".into(), zmin: None, zmax: None, vector: false, style: None },
             crs: None,
+            crs_authid: None,
+            crs_error: None,
+            crs_note: None,
             kind: "raster".into(),
             vector: false,
             visible: true,
@@ -3812,6 +3932,9 @@ mod tests {
             group: None,
             definition_query: None,
             crs: Some("EPSG:4326".into()),
+            crs_authid: None,
+            crs_error: None,
+            crs_note: None,
             source: qgis::Source::Other { provider: String::new() },
             style: qgis::Style::default(),
             annotations: vec![
@@ -3907,6 +4030,198 @@ mod tests {
             .unwrap();
         let added = s_rel.map().layer_by_name("UncPics").unwrap();
         assert_eq!(added.dataset.features.len(), 1, "{:?}", rel_report.notes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #3527: QGIS projects with QGIS-local (`USER:…`) or blank authority codes resolve
+    /// embedded `<wkt>` (preferred) or `<proj4>` definitions for the map and for layers without a
+    /// standalone `.prj`, preserving `TOWGS84`/`+towgs84` datum shifts and reporting unusable
+    /// definitions or missing datum shifts without ever overriding a real `.prj`.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn qgis_import_uses_embedded_custom_crs_for_map_and_ascii_grids() {
+        use base64::Engine;
+
+        const PULKOVO_WKT: &str = r#"PROJCS["Pulkovo 1942 / Custom GK7",GEOGCS["Pulkovo 1942",DATUM["Pulkovo_1942",SPHEROID["Krassowsky 1940",6378245,298.3],TOWGS84[23.57,-140.95,-79.8,0,0.35,0.79,-0.22]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",39],PARAMETER["scale_factor",1],PARAMETER["false_easting",7500000],PARAMETER["false_northing",-1000000],UNIT["metre",1]]"#;
+        const PULKOVO_PROJ4: &str = "+proj=tmerc +lat_0=0 +lon_0=39 +k=1 +x_0=7500000 +y_0=-1000000 +ellps=krass +towgs84=23.57,-140.95,-79.8,0,0.35,0.79,-0.22 +units=m +no_defs";
+        const UNSHIFTED_PROJ4: &str = "+proj=tmerc +lat_0=0 +lon_0=39 +k=1 +x_0=7500000 +y_0=-1000000 +ellps=krass +units=m +no_defs";
+        const UNSHIFTED_WKT: &str = r#"PROJCS["Custom Krass Unshifted",GEOGCS["Custom",DATUM["Custom_Unshifted",SPHEROID["Krassowsky 1940",6378245,298.3]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",39],PARAMETER["scale_factor",1],PARAMETER["false_easting",7500000],PARAMETER["false_northing",-1000000],UNIT["metre",1]]"#;
+
+        let dir = std::env::temp_dir().join(format!("rustgis-qgis-embedded-crs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Grid 1: no .prj sidecar, coordinates in custom Pulkovo 1942 / GK7 metres near 39°E, 55°N.
+        let asc_no_prj = dir.join("dem_custom.asc");
+        std::fs::write(
+            &asc_no_prj,
+            "ncols 3\nnrows 2\nxllcorner 7500000\nyllcorner 5096000\ncellsize 100\nNODATA_value -9999\n10 20 30\n40 -9999 60\n",
+        )
+        .unwrap();
+
+        // Grid 2: has its own real .prj (EPSG:32637, UTM 37N) near 39°E, 55°N.
+        let asc_with_prj = dir.join("dem_utm.asc");
+        std::fs::write(&asc_with_prj, "ncols 2\nnrows 2\nxllcorner 500000\nyllcorner 6095000\ncellsize 100\n1 2\n3 4\n").unwrap();
+        let utm37_wkt = rustgis_data::raster::wkt::to_wkt(rustgis_data::raster::Crs::Epsg(32637)).unwrap();
+        std::fs::write(dir.join("dem_utm.prj"), &utm37_wkt).unwrap();
+
+        let srs_both = format!(
+            "<spatialrefsys nativeFormat=\"Wkt\"><wkt>{PULKOVO_WKT}</wkt><proj4>{PULKOVO_PROJ4}</proj4><authid>USER:100001</authid></spatialrefsys>"
+        );
+        let srs_proj_only = format!(
+            "<spatialrefsys nativeFormat=\"Proj4\"><wkt></wkt><proj4>{PULKOVO_PROJ4}</proj4><authid>USER:100001</authid></spatialrefsys>"
+        );
+
+        let build_qgs = |project_srs: &str, layer_srs: &str, grid_rel: &str| {
+            format!(
+                r#"<qgis version="3.40.0"><title>Custom CRS</title>
+                <projectCrs>{project_srs}</projectCrs>
+                <projectlayers>
+                  <maplayer type="raster">
+                    <id>g1</id>
+                    <layername>CustomGrid</layername>
+                    <provider>gdal</provider>
+                    <datasource>{grid_rel}</datasource>
+                    <srs>{layer_srs}</srs>
+                  </maplayer>
+                </projectlayers></qgis>"#
+            )
+        };
+
+        // 1. Both <wkt> and <proj4> present with USER:100001 -> map uses custom CRS, datum shift
+        //    is preserved, and the ASCII grid without .prj loads in place with values intact.
+        let qgs_both = build_qgs(&srs_both, &srs_both, "./dem_custom.asc");
+        let qgs_path = dir.join("custom_both.qgs");
+        std::fs::write(&qgs_path, &qgs_both).unwrap();
+        let mut s = Session::new(crate::Project::default());
+        let out = s.run("project.importQgis", &json!({"path": qgs_path.display().to_string()})).unwrap();
+        assert_eq!(out["layers"], json!(["CustomGrid"]), "{out}");
+        assert!(out["notes"].as_array().unwrap().is_empty(), "clean custom CRS should have no notes: {out}");
+        assert!(
+            !s.losses_given().iter().any(|(code, _)| *code == LossCode::ApproximatedDatum),
+            "TOWGS84 present must not report ApproximatedDatum: {:?}",
+            s.losses_given()
+        );
+        assert!(
+            !matches!(s.map().projection, rustgis_map::Projection::WebMercator),
+            "map must use embedded custom CRS, not Web Mercator: {:?}",
+            s.map().projection
+        );
+        // Numerical coordinate round-trip against expected Transverse Mercator + TOWGS84 parameters.
+        let test_ll = Coord::new(39.0, 55.0);
+        let projected_wkt = s.map().to_map(test_ll).expect("39E 55N projects in GK7");
+        let back_wkt = s.map().to_lonlat(projected_wkt).expect("inverse succeeds");
+        assert!(
+            (back_wkt.x - test_ll.x).abs() < 1e-6 && (back_wkt.y - test_ll.y).abs() < 1e-6,
+            "round-trip failed: {back_wkt:?} vs {test_ll:?}"
+        );
+        // False easting is 7,500,000 m and false northing is -1,000,000 m; 55°N meridional arc is
+        // ~6,096 km -> y ≈ 5,096 km. Crucially, the Pulkovo 1942 -> WGS 84 TOWGS84 shift moves
+        // lon=39° off x=7,500,000 by >50 m (without TOWGS84, x would be 7,500,000.0 exactly).
+        assert!(
+            (projected_wkt.x - 7_500_000.0).abs() > 50.0 && (projected_wkt.x - 7_500_000.0).abs() < 500.0,
+            "TOWGS84 shift should be applied at central meridian: {projected_wkt:?}"
+        );
+        assert!(
+            (projected_wkt.y - 5_096_000.0).abs() < 5_000.0,
+            "custom false northing (-1,000,000) expected near 5,096 km: {projected_wkt:?}"
+        );
+        // Check loaded ASCII grid dimensions, values, nodata, and geographic position.
+        let layer = s.map().layer_by_name("CustomGrid").expect("CustomGrid loaded");
+        let raster = layer.raster.as_ref().unwrap().data.as_ref().unwrap();
+        assert_eq!((raster.width, raster.height), (3, 2));
+        assert_eq!(raster.value(0, 0, 0), Some(10.0));
+        assert_eq!(raster.value(0, 1, 0), Some(20.0));
+        assert_eq!(raster.value(0, 2, 0), Some(30.0));
+        assert_eq!(raster.value(0, 0, 1), Some(40.0));
+        assert_eq!(raster.value(0, 1, 1), None);
+        assert_eq!(raster.value(0, 2, 1), Some(60.0));
+        assert!(!raster.crs_assumed);
+        let ext = layer.extent();
+        assert!((ext.min_x - 39.0).abs() < 0.05 && (ext.min_y - 55.0).abs() < 0.05, "grid extent should land near (39E, 55N): {ext:?}");
+
+        // 2. Twin route: .qgz zip archive (both via path and via base64 `data` + `dir`) behaves identically.
+        let qgz_bytes = rustgis_data::zip::write(&[("custom_both.qgs".to_string(), qgs_both.as_bytes().to_vec())]).unwrap();
+        let qgz_path = dir.join("custom_both.qgz");
+        std::fs::write(&qgz_path, &qgz_bytes).unwrap();
+        let mut s_qgz = Session::new(crate::Project::default());
+        let out_qgz = s_qgz.run("project.importQgis", &json!({"path": qgz_path.display().to_string()})).unwrap();
+        assert_eq!(out_qgz["layers"], json!(["CustomGrid"]), "{out_qgz}");
+        assert_eq!(s_qgz.map().projection, s.map().projection);
+        let qgz_b64 = base64::engine::general_purpose::STANDARD.encode(&qgz_bytes);
+        let mut s_data = Session::new(crate::Project::default());
+        let out_data = s_data.run("project.importQgis", &json!({"data": qgz_b64, "dir": dir.display().to_string()})).unwrap();
+        assert_eq!(out_data["layers"], json!(["CustomGrid"]), "{out_data}");
+        assert_eq!(s_data.map().projection, s.map().projection);
+
+        // 3. Only <proj4> present (no <wkt>) -> map uses the same CRS and matches WKT projection.
+        let qgs_proj = build_qgs(&srs_proj_only, &srs_proj_only, "./dem_custom.asc");
+        let mut s_proj = Session::new(crate::Project::default());
+        let out_proj = s_proj.run("project.importQgis", &json!({"text": qgs_proj, "dir": dir.display().to_string()})).unwrap();
+        assert_eq!(out_proj["layers"], json!(["CustomGrid"]), "{out_proj}");
+        assert!(out_proj["notes"].as_array().unwrap().is_empty(), "{out_proj}");
+        assert!(!s_proj.losses_given().iter().any(|(code, _)| *code == LossCode::ApproximatedDatum), "{:?}", s_proj.losses_given());
+        let projected_proj4 = s_proj.map().to_map(test_ll).expect("projects with proj4 only");
+        assert!(
+            (projected_proj4.x - projected_wkt.x).abs() < 1e-3 && (projected_proj4.y - projected_wkt.y).abs() < 1e-3,
+            "proj4 and WKT should agree: {projected_proj4:?} vs {projected_wkt:?}"
+        );
+        let back_proj4 = s_proj.map().to_lonlat(projected_proj4).unwrap();
+        assert!((back_proj4.x - test_ll.x).abs() < 1e-6 && (back_proj4.y - test_ll.y).abs() < 1e-6);
+
+        // 4. ASCII grid WITH its own .prj keeps the .prj's CRS even when maplayer/srs disagrees,
+        //    with no extra mismatch noise.
+        let qgs_keep_prj = build_qgs(&srs_both, &srs_both, "./dem_utm.asc");
+        let mut s_prj = Session::new(crate::Project::default());
+        let out_prj = s_prj.run("project.importQgis", &json!({"text": qgs_keep_prj, "dir": dir.display().to_string()})).unwrap();
+        assert_eq!(out_prj["layers"], json!(["CustomGrid"]), "{out_prj}");
+        assert!(out_prj["notes"].as_array().unwrap().is_empty(), "no extra mismatch noise: {out_prj}");
+        let utm_layer = s_prj.map().layer_by_name("CustomGrid").unwrap();
+        let utm_raster = utm_layer.raster.as_ref().unwrap().data.as_ref().unwrap();
+        assert_eq!(utm_raster.crs, rustgis_data::raster::Crs::Epsg(32637));
+
+        // 5. Unusable definition (garbage WKT and proj4) -> map falls back to Web Mercator with
+        //    reason naming both definition kinds and parser errors; ASCII grid without .prj is
+        //    skipped with reason and DroppedFeature loss code; no panic.
+        let srs_bad = "<spatialrefsys><authid>USER:100009</authid><wkt>not valid wkt</wkt><proj4>not valid proj</proj4></spatialrefsys>";
+        let qgs_bad = build_qgs(srs_bad, srs_bad, "./dem_custom.asc");
+        let mut s_bad = Session::new(crate::Project::default());
+        let out_bad = s_bad.run("project.importQgis", &json!({"text": qgs_bad, "dir": dir.display().to_string()})).unwrap();
+        assert_eq!(s_bad.map().projection, rustgis_map::Projection::WebMercator);
+        assert!(out_bad["layers"].as_array().unwrap().is_empty(), "layer should be skipped: {out_bad}");
+        let notes = out_bad["notes"].as_array().unwrap();
+        let proj_note = notes.iter().find(|n| n["layer"] == "").expect("project CRS fallback note");
+        let proj_text = proj_note["text"].as_str().unwrap();
+        assert!(
+            proj_text.contains("USER:100009") && proj_text.contains("WKT:") && proj_text.contains("PROJ:"),
+            "project note must name definition kinds and parser errors: {proj_text}"
+        );
+        let layer_note = notes.iter().find(|n| n["layer"] == "CustomGrid").expect("layer skip note");
+        let layer_text = layer_note["text"].as_str().unwrap();
+        assert!(
+            layer_text.contains("WKT:") && layer_text.contains("PROJ:"),
+            "layer note must name definition kinds and parser errors: {layer_text}"
+        );
+        assert_eq!(layer_note["kind"], "skipped");
+        assert_eq!(layer_note["loss"], LossCode::DroppedFeature.spec().id);
+
+        // 6. Never silent on missing datum shift: unshifted Krassowsky WKT and PROJ both emit
+        //    LossCode::ApproximatedDatum notices.
+        for (label, srs_unshifted) in [
+            ("wkt", format!("<spatialrefsys><wkt>{UNSHIFTED_WKT}</wkt><authid>USER:100010</authid></spatialrefsys>")),
+            ("proj4", format!("<spatialrefsys><proj4>{UNSHIFTED_PROJ4}</proj4><authid>USER:100011</authid></spatialrefsys>")),
+        ] {
+            let qgs_lossy = build_qgs(&srs_unshifted, &srs_unshifted, "./dem_custom.asc");
+            let mut s_lossy = Session::new(crate::Project::default());
+            let out_lossy = s_lossy.run("project.importQgis", &json!({"text": qgs_lossy, "dir": dir.display().to_string()})).unwrap();
+            assert_eq!(out_lossy["layers"], json!(["CustomGrid"]), "{label}: {out_lossy}");
+            assert!(
+                s_lossy.losses_given().iter().any(|(code, _)| *code == LossCode::ApproximatedDatum),
+                "{label}: unshifted custom ellipsoid must emit ApproximatedDatum: {:?}",
+                s_lossy.losses_given()
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
