@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.12"
 # dependencies = ["shapely==2.1.2", "pyproj==3.7.2", "numpy==2.5.4"]
 # [tool.uv]
 # exclude-newer = "2026-10-25T00:00:00Z"

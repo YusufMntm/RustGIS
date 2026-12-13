@@ -151,6 +151,7 @@ fn check_zonal(case: &Json, raster: &Raster, tolerance: f64) -> Vec<String> {
                 if out_ds.features.len() != zones.features.len() {
                     problems.push(format!("zonalStats: output row count {} != {}", out_ds.features.len(), zones.features.len()));
                 }
+                let mut matched = std::collections::HashSet::new();
                 for row in 0..out_ds.features.len() {
                     let id = out_ds
                         .field_index("id")
@@ -159,7 +160,13 @@ fn check_zonal(case: &Json, raster: &Raster, tolerance: f64) -> Vec<String> {
                             _ => None,
                         })
                         .unwrap_or_else(|| format!("row_{row}"));
-                    let Some(direct) = seen.get(&id) else { continue };
+                    let Some(direct) = seen.get(&id) else {
+                        problems.push(format!("zonalStats {id}: no direct result to compare with"));
+                        continue;
+                    };
+                    if !matched.insert(id.clone()) {
+                        problems.push(format!("zonalStats {id}: zone appears more than once in the output"));
+                    }
                     let count_val = out_ds.field_index("z_count").and_then(|fi| match out_ds.value(row, fi) {
                         Value::Int(n) => Some(*n as usize),
                         _ => None,
