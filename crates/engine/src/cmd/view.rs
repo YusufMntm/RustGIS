@@ -626,11 +626,16 @@ fn terrain(s: &mut Session, p: &Value) -> CmdResult {
         Some(Value::Object(w)) => Some(Some(terrain_water(s, w)?)),
         Some(_) => return Err(format!("water is an object ({}), or false to take it off", WATER_KEYS.join(", "))),
     };
-    let exaggeration = match p.get("exaggeration").filter(|v| !v.is_null()) {
+    let (exaggeration, clamped_exaggeration) = match p.get("exaggeration").filter(|v| !v.is_null()) {
         Some(_) => {
-            Some(f(p, "exaggeration").filter(|v| v.is_finite()).ok_or("exaggeration must be a number")?.clamp(0.0, MAX_EXAGGERATION))
+            let given = f(p, "exaggeration").filter(|v| v.is_finite()).ok_or("exaggeration must be a number")?;
+            let clamped = given.clamp(0.0, MAX_EXAGGERATION);
+            // Normalize -0.0 to 0.0; IEEE 754 -0.0 == 0.0, so neither triggers a clamp notice.
+            let kept = if clamped == 0.0 { 0.0 } else { clamped };
+            let clamped_note = (kept != given).then_some((given, kept));
+            (Some(kept), clamped_note)
         }
-        None => None,
+        None => (None, None),
     };
     let source = match (super::given_layer_name(s.map(), p, "layer")?, ps(p, "tiles")) {
         (Some(_), Some(_)) => return Err("give a layer or tiles, not both".into()),
@@ -948,6 +953,10 @@ fn terrain(s: &mut Session, p: &Value) -> CmdResult {
     let water_layer = t.water.as_ref().filter(|_| water.is_some()).map(|w| w.layer.clone());
     let t_bed = t.block.as_ref().and_then(|b| b.water.as_ref()).and_then(|w| w.bed.clone());
     m.view.terrain = Some(t);
+    if let Some((given, kept)) = clamped_exaggeration {
+        let how = if given > MAX_EXAGGERATION { "above the most" } else { "below the least" };
+        s.notify(format!("Terrain: exaggeration {given} is {how} the terrain takes (0 to {MAX_EXAGGERATION}): drawn at {kept}"), false);
+    }
     // A polygon block's outline simplified past a third of the finest mesh cell, or short of its
     // smallest rings, to stay under 65 535 sides: said, with how far.
     for said in outline.iter().flat_map(|(layer, o)| outline_simplified(layer, o, "block")) {
