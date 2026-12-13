@@ -3683,6 +3683,7 @@ fn export_notes(path: &str, r: &Raster, note: &str, summary: Option<&raster::Exp
         Some(match (s.original_nodata, s.written_nodata) {
             (Some(old), Some(new)) => format!("NoData {} → {}", nodata_text(old), nodata_text(new)),
             (None, Some(new)) => format!("NoData NaN → {}", nodata_text(new)),
+            (Some(old), None) if s.empty_cells => format!("NoData {} → NaN (the values tried are all used)", nodata_text(old)),
             (Some(old), None) => format!("NoData {} dropped (no empty cells)", nodata_text(old)),
             (None, None) => String::new(),
         })
@@ -3690,6 +3691,15 @@ fn export_notes(path: &str, r: &Raster, note: &str, summary: Option<&raster::Exp
     } else {
         None
     };
+    // A `noData` given by hand that replaces the layer's: said, not a loss (it was asked for).
+    let asked = match (s.nodata_explicit, s.original_nodata, s.written_nodata) {
+        (true, old, Some(new)) if old != Some(new) => {
+            format!(" (NoData {} → {}, as asked)", old.map_or_else(|| "NaN".to_string(), nodata_text), nodata_text(new))
+        }
+        _ => String::new(),
+    };
+    let note = format!("{asked}{note}");
+    let note = note.as_str();
     if s.nodata_collisions > 0
         && let Some(nd) = s.written_nodata
     {

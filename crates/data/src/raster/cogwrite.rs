@@ -202,7 +202,11 @@ impl PixelType {
     /// Converts a valid finite `f32` cell to this type's numeric value (rounded to nearest and
     /// clipped to range for integer types; widened for Float64).
     pub(super) fn convert_valid(self, v: f32) -> f64 {
-        let d = f64::from(v);
+        self.convert_value(f64::from(v))
+    }
+
+    /// [`Self::convert_valid`] of a value already widened to `f64` (a rescaled alpha).
+    pub(super) fn convert_value(self, d: f64) -> f64 {
         match self.int_range() {
             Some((lo, hi)) => d.round().clamp(lo, hi),
             None => d,
@@ -235,6 +239,14 @@ impl PixelType {
 
 pub(super) type Sample = PixelType;
 
+/// Alpha `v` on the source's 0..=`src` scale moved to an integer target's 0..=`dst` scale, in
+/// `f64` so the planner and the writers convert it alike, and whether it lay outside 0..=`src`
+/// (clamped, so counted as clipped).
+pub(super) fn rescale_alpha(v: f64, src: f32, dst: f32) -> (f64, bool) {
+    let unit = v / f64::from(src);
+    (unit.clamp(0.0, 1.0) * f64::from(dst), !(0.0..=1.0).contains(&unit))
+}
+
 /// Explicit pixel-type and NoData choices when exporting a GeoTIFF or COG.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ExportOptions {
@@ -264,16 +276,25 @@ pub struct ExportSummary {
     pub nodata_fitted: bool,
     /// Whether the caller passed `noData` explicitly.
     pub nodata_explicit: bool,
-    /// Valid converted cells equal to `written_nodata` (possible only with explicit `noData`).
+    /// Valid converted cells that read back (as RustGIS reads, in 32-bit floats) equal to
+    /// `written_nodata` (possible only with explicit `noData`).
     pub nodata_collisions: u64,
+    /// Whether any written cell has no value (so the file marks empty cells, with NoData or NaN).
+    pub empty_cells: bool,
 }
 
 /// Priority fallback candidates for Int32 NoData (all exact in `f32` except `i32::MAX`, checked in order).
 const INT32_CANDIDATES: [i32; 7] = [i32::MIN, i32::MAX, -9999, -99999, -999999, -16_777_216, 0];
 /// Start of a 65,536-value Int32 fallback window whose values are all exact in `f32`.
 const INT32_FALLBACK_BASE: i32 = -16_777_216;
-/// Priority fallback candidates for Float32 NoData when the layer's NoData overflows `f32`.
+/// Priority fallback candidates for Float32 and Float64 NoData when the layer's NoData can't be kept.
 const FLOAT32_CANDIDATES: [f32; 4] = [-3.4e38, -9999.0, -1e38, 0.0];
+
+/// Whether two output samples read back as the same value: RustGIS reads every pixel type into
+/// 32-bit floats, so an Int32 above 2^24 or a Float64 can alias a different neighbour.
+fn reads_equal(a: f64, b: f64) -> bool {
+    (a as f32) == (b as f32)
+}
 
 /// Scans `bands` of `r` once (with Cancel checks and at most 8 KiB of occupancy state) to count
 /// rounded and clipped cells and pick or validate the NoData value for `target`.
@@ -288,7 +309,7 @@ pub(super) fn plan_export(
 ) -> Result<ExportSummary> {
     if let Some(nd) = explicit_nodata {
         if alpha_replaces_nodata {
-            return Err(wrap_err("a cloud-optimised GeoTIFF with an alpha channel uses alpha for empty pixels, not noData".into()));
+            return Err(wrap_err("a GeoTIFF with an alpha channel uses alpha for empty pixels, not noData".into()));
         }
         if !target.holds_nodata(nd) {
             return Err(wrap_err(target.nodata_refusal(nd)));
@@ -297,6 +318,7 @@ pub(super) fn plan_export(
     let src_opaque = super::alpha_max(&r.data_type);
     let dst_opaque = target.alpha_max();
     let scale_alpha = alpha_band.is_some() && src_opaque != dst_opaque;
+    let float_target = target.is_float();
     let track_auto = !alpha_replaces_nodata && explicit_nodata.is_none();
 
     let mut used_u8 = [0u64; 4];
@@ -329,15 +351,17 @@ pub(super) fn plan_export(
                 continue;
             }
             valid_cells += 1;
-            let d = if is_alpha && scale_alpha {
-                ((f64::from(v) / f64::from(src_opaque)).clamp(0.0, 1.0)) * f64::from(dst_opaque)
+            // As the writers convert it: a float file's alpha divided in `f32` (unclamped, as
+            // before), an integer file's rescaled by [`rescale_alpha`].
+            let (d, alpha_clipped) = if is_alpha && scale_alpha {
+                if float_target { (f64::from(v / src_opaque), false) } else { rescale_alpha(f64::from(v), src_opaque, dst_opaque) }
             } else {
-                f64::from(v)
+                (f64::from(v), false)
             };
             let out_val = if let Some((lo, hi)) = target.int_range() {
                 let rounded = d.round();
                 let clamped = rounded.clamp(lo, hi);
-                if clamped != rounded {
+                if alpha_clipped || clamped != rounded {
                     clipped_cells += 1;
                 } else if rounded != d {
                     rounded_cells += 1;
@@ -351,11 +375,7 @@ pub(super) fn plan_export(
                 d
             };
             if let Some(nd) = explicit_nodata {
-                let hits = match target {
-                    PixelType::Float32 => (out_val as f32) == (nd as f32),
-                    _ => out_val == nd,
-                };
-                if hits {
+                if reads_equal(out_val, nd) {
                     nodata_collisions += 1;
                 }
             } else if track_auto {
@@ -380,11 +400,11 @@ pub(super) fn plan_export(
                     }
                     PixelType::Int32 => {
                         let iv = out_val as i32;
-                        if orig_fits.is_some_and(|o| o as i32 == iv) {
+                        if orig_fits.is_some_and(|o| reads_equal(o, out_val)) {
                             orig_hit = true;
                         }
                         for (hit, &cand) in i32_cand_hit.iter_mut().zip(&INT32_CANDIDATES) {
-                            if iv == cand {
+                            if reads_equal(f64::from(cand), out_val) {
                                 *hit = true;
                             }
                         }
@@ -395,20 +415,14 @@ pub(super) fn plan_export(
                             }
                         }
                     }
-                    PixelType::Float32 => {
-                        let fv = out_val as f32;
-                        if orig_fits.is_some_and(|o| o as f32 == fv) {
+                    PixelType::Float32 | PixelType::Float64 => {
+                        if orig_fits.is_some_and(|o| reads_equal(o, out_val)) {
                             orig_hit = true;
                         }
                         for (hit, &cand) in f32_cand_hit.iter_mut().zip(&FLOAT32_CANDIDATES) {
-                            if fv == cand {
+                            if reads_equal(f64::from(cand), out_val) {
                                 *hit = true;
                             }
-                        }
-                    }
-                    PixelType::Float64 => {
-                        if orig_fits.is_some_and(|o| o == out_val) {
-                            orig_hit = true;
                         }
                     }
                 }
@@ -471,17 +485,22 @@ pub(super) fn plan_export(
                 .find(|&(_, &hit)| !hit)
                 .map(|(&c, _)| f64::from(c))
                 .or_else(|| (0..65_536usize).find(|&i| !bit_used(&used_16, i)).map(|i| f64::from(INT32_FALLBACK_BASE + i as i32))),
-            PixelType::Float32 => FLOAT32_CANDIDATES.iter().zip(&f32_cand_hit).find(|&(_, &hit)| !hit).map(|(&c, _)| f64::from(c)),
-            PixelType::Float64 => Some(f64::from(-3.4e38_f32)),
+            // Every candidate used: empty cells are NaN (below).
+            PixelType::Float32 | PixelType::Float64 => {
+                FLOAT32_CANDIDATES.iter().zip(&f32_cand_hit).find(|&(_, &hit)| !hit).map(|(&c, _)| f64::from(c))
+            }
         };
         match chosen {
             Some(c) => (Some(c), true),
             None if target.is_float() || !has_invalid => (None, true),
             None => {
-                return Err(wrap_err(format!(
-                    "all {} values are used by valid cells, so none is left for NoData; pass \"noData\" to choose one or export a wider dataType",
-                    target.name()
-                )));
+                // Int32 looks only at a few candidates and a window of 65,536 values, not all 2^32.
+                let what = if target == PixelType::Int32 {
+                    "the Int32 values tried for NoData are all used by valid cells".to_string()
+                } else {
+                    format!("all {} values are used by valid cells, so none is left for NoData", target.name())
+                };
+                return Err(wrap_err(format!("{what}; pass \"noData\" to choose one or export a wider dataType")));
             }
         }
     };
@@ -498,6 +517,7 @@ pub(super) fn plan_export(
         nodata_fitted,
         nodata_explicit: explicit_nodata.is_some(),
         nodata_collisions,
+        empty_cells: has_invalid,
     })
 }
 
@@ -522,6 +542,9 @@ struct Plan {
     categorical: bool,
     /// Grey with 0 as white ([`Raster::white_is_zero`]).
     white_is_zero: bool,
+    /// Rescale alpha to an integer sample's opaque value: only for an explicit `dataType` or
+    /// `noData` ([`plan_with`]); the default keeps alpha as it was written before.
+    scale_alpha: bool,
 }
 
 /// Whether band `b` holds whole numbers of a 16-bit type, and its no-data value (if any) is one.
@@ -575,6 +598,7 @@ fn plan(r: &Raster, band: usize) -> Result<Plan> {
                     palette: None,
                     categorical: false,
                     white_is_zero: false,
+                    scale_alpha: false,
                 });
             }
         }
@@ -589,6 +613,7 @@ fn plan(r: &Raster, band: usize) -> Result<Plan> {
             palette: None,
             categorical: false,
             white_is_zero: false,
+            scale_alpha: false,
         });
     }
     if matches!(r.color, ColorHint::GrayAlpha) && r.bands.len() >= 2 {
@@ -604,6 +629,7 @@ fn plan(r: &Raster, band: usize) -> Result<Plan> {
             palette: None,
             categorical: false,
             white_is_zero: r.white_is_zero,
+            scale_alpha: false,
         });
     }
     let b = r.bands.get(band).ok_or_else(|| err(format!("the raster has no band {}", band + 1)))?;
@@ -630,6 +656,7 @@ fn plan(r: &Raster, band: usize) -> Result<Plan> {
             palette: Some(colors.clone()),
             categorical: true,
             white_is_zero: false,
+            scale_alpha: false,
         });
     }
     let all_valid = b.stats.count == r.width as usize * r.height as usize;
@@ -650,6 +677,7 @@ fn plan(r: &Raster, band: usize) -> Result<Plan> {
         palette: None,
         categorical,
         white_is_zero: r.white_is_zero,
+        scale_alpha: false,
     })
 }
 
@@ -683,6 +711,7 @@ fn plan_with(r: &Raster, band: usize, options: ExportOptions) -> Result<(Plan, E
                 palette: None,
                 categorical: false,
                 white_is_zero: false,
+                scale_alpha: true,
             },
             summary,
         ));
@@ -710,13 +739,16 @@ fn plan_with(r: &Raster, band: usize, options: ExportOptions) -> Result<(Plan, E
                 palette: None,
                 categorical: false,
                 white_is_zero: r.white_is_zero,
+                scale_alpha: true,
             },
             summary,
         ));
     }
     let b = r.bands.get(band).ok_or_else(|| err(format!("the raster has no band {}", band + 1)))?;
     if let ColorHint::Palette(colors) = &r.color {
-        if band != 0 {
+        // As [`plan`]: an index past 255 (a 16-bit palette's) or of 1.5 has no place in a byte's table.
+        let whole = b.stats.categories.is_some() || b.stats.count == 0;
+        if band != 0 || !fits_bytes(r, 0) || !whole {
             return Err(err("a palette raster's indexes must be whole numbers from 0 to 255 to keep its colour table"));
         }
         let target = options.data_type.unwrap_or(PixelType::UInt8);
@@ -738,6 +770,7 @@ fn plan_with(r: &Raster, band: usize, options: ExportOptions) -> Result<(Plan, E
                 palette: Some(colors.clone()),
                 categorical: true,
                 white_is_zero: false,
+                scale_alpha: true,
             },
             summary,
         ));
@@ -759,6 +792,7 @@ fn plan_with(r: &Raster, band: usize, options: ExportOptions) -> Result<(Plan, E
             palette: None,
             categorical,
             white_is_zero: r.white_is_zero,
+            scale_alpha: true,
         },
         summary,
     ))
@@ -852,6 +886,7 @@ fn tile_samples(r: &Raster, plan: &Plan, lv: &Level, tx: u32, ty: u32) -> Vec<u8
     let pad = plan.nodata.unwrap_or(if plan.sample.is_float() { f64::NAN } else { 0.0 });
     let src_opaque = super::alpha_max(&r.data_type);
     let dst_opaque = plan.sample.alpha_max();
+    let rescale = plan.scale_alpha && !plan.sample.is_float() && src_opaque != dst_opaque;
     let mut px = vec![f32::NAN; spp];
     for y in 0..t {
         let oy = ty as usize * t + y;
@@ -870,19 +905,35 @@ fn tile_samples(r: &Raster, plan: &Plan, lv: &Level, tx: u32, ty: u32) -> Vec<u8
             {
                 *alpha = 0.0;
             }
-            // Rescale alpha when the target pixel type's opaque value differs from the source's
-            // (a float file's alpha is opaque at 1; UInt8 at 255; UInt16 at 65535).
-            if src_opaque != dst_opaque
+            // A float file's alpha is opaque at 1: an integer raster's is divided by its opaque value.
+            if plan.sample.is_float()
+                && src_opaque != dst_opaque
                 && let Some(alpha) = plan.alpha.and_then(|a| px.get_mut(a))
             {
-                if plan.sample.is_float() {
-                    *alpha /= src_opaque;
-                } else {
-                    *alpha = ((*alpha / src_opaque).clamp(0.0, 1.0)) * dst_opaque;
-                }
+                *alpha /= src_opaque;
             }
-            for v in &px {
-                let out_val = if v.is_nan() { pad } else { plan.sample.convert_valid(*v) };
+            for (s, v) in px.iter().enumerate() {
+                let out_val = if v.is_nan() {
+                    pad
+                } else if rescale && plan.alpha == Some(s) {
+                    // An explicit integer type: alpha moved to its opaque value, as `plan_export` counts it.
+                    plan.sample.convert_value(rescale_alpha(f64::from(*v), src_opaque, dst_opaque).0)
+                } else {
+                    let out = plan.sample.convert_valid(*v);
+                    // An overview's mean can come to the no-data value the full image doesn't use:
+                    // it takes the next value instead, so the overview doesn't read as empty there.
+                    // (With alpha, alpha marks the empty pixels.)
+                    match (plan.nodata, plan.sample.int_range()) {
+                        (Some(nd), Some((_, hi))) if lv.factor > 1 && plan.alpha.is_none() && out == nd => {
+                            if nd < hi {
+                                nd + 1.0
+                            } else {
+                                nd - 1.0
+                            }
+                        }
+                        _ => out,
+                    }
+                };
                 plan.sample.write_sample(out_val, &mut raw);
             }
         }
@@ -2192,7 +2243,7 @@ fn stream_plan(bytes: bool, nodata: Option<f64>, n: usize, color: &ColorHint, wh
         ColorHint::GrayAlpha if n >= 2 => (false, Some(1)),
         _ => (false, None),
     };
-    Plan { bands: (0..n).collect(), sample, rgb, alpha, nodata, palette: None, categorical: false, white_is_zero }
+    Plan { bands: (0..n).collect(), sample, rgb, alpha, nodata, palette: None, categorical: false, white_is_zero, scale_alpha: false }
 }
 
 /// How a [`TileStream`] holds a pixel's value in its file: `given` (the template's no-data, or
@@ -3205,6 +3256,45 @@ mod tests {
             Ok(())
         });
         assert!(matches!(res, Err(DataError::Cancelled)));
+    }
+
+    /// An overview's mean that comes to the NoData value fitted from the full image takes the next
+    /// value, so the overview doesn't read as empty where the full image has values.
+    #[test]
+    fn typed_cog_overview_mean_never_reads_as_nodata() {
+        let (w, h) = (514u32, 2u32);
+        let mut data: Vec<f32> = (0..w * h).map(|i| ((i % w) % 254) as f32).collect();
+        for y in 0..h as usize {
+            data[y * w as usize] = f32::NAN;
+        }
+        data[w as usize + 513] = 255.0;
+        // A 2 × 2 block rounding to 253 and 255, whose mean is 254.
+        for (i, v) in [(100, 253.25), (101, 254.75), (w as usize + 100, 254.75), (w as usize + 101, 253.25)] {
+            data[i] = v;
+        }
+        let r = utm(w, h, vec![data], ColorHint::Gray, "Float32", None);
+        let (bytes, summary) = write_as(&r, 0, ExportOptions { data_type: Some(PixelType::UInt8), nodata: None }).unwrap();
+        assert_eq!(summary.written_nodata, Some(254.0));
+        let level = geotiff::read_limited(geotiff::reader(Cursor::new(&bytes)).unwrap(), "o", 257, None).unwrap();
+        assert_eq!((level.width, level.nodata, level.value(0, 50, 0)), (257, Some(254.0), Some(255.0)));
+    }
+
+    /// A typed COG of a palette raster refuses an index a byte can't hold rather than clipping it;
+    /// a float NoData with every candidate used falls back to NaN and says the cells are empty.
+    #[test]
+    fn typed_cog_palette_indexes_and_float64_nodata_fit() {
+        let colors = vec![[0, 0, 0, 255]; 301];
+        let r = utm(2, 1, vec![vec![300.0, 255.0]], ColorHint::Palette(colors), "UInt16", None);
+        let e = write_as(&r, 0, ExportOptions { data_type: Some(PixelType::UInt8), nodata: None }).unwrap_err();
+        assert!(e.to_string().contains("whole numbers from 0 to 255"), "{e}");
+        // NoData 1e300 doesn't fit Float32, and the values tried instead are all used.
+        let r = utm(5, 1, vec![vec![-3.4e38, -9999.0, -1e38, 0.0, f32::NAN]], ColorHint::Gray, "Float32", Some(1e300));
+        let (_, summary) = write_as(&r, 0, ExportOptions { data_type: Some(PixelType::Float32), nodata: None }).unwrap();
+        assert_eq!((summary.written_nodata, summary.nodata_fitted, summary.empty_cells), (None, true, true));
+        // An explicit Int32 noData a valid cell reads back as is counted.
+        let r = utm(2, 1, vec![vec![16_777_216.0, f32::NAN]], ColorHint::Gray, "Float32", None);
+        let (_, summary) = write_as(&r, 0, ExportOptions { data_type: Some(PixelType::Int32), nodata: Some(16_777_217.0) }).unwrap();
+        assert_eq!(summary.nodata_collisions, 1);
     }
 
     /// Every export pixel type (UInt8, Int16, UInt16, Int32, Float32, Float64) round-trips through

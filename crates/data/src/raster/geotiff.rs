@@ -3127,12 +3127,13 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
 }
 
 /// The default untiled pixel type for `written` bands of `r` when `noData` is given without
-/// `dataType`: `UInt8` when the raster is `UInt8` (or a byte-valued RGB raster) whose valid cells
-/// are all whole numbers in 0–255, else `Float32`.
+/// `dataType`, as [`encode`] decides it: `UInt8` when the raster is `UInt8` (or a byte-valued RGB
+/// raster) whose valid cells are all whole numbers in 0–255 and whose empty cells its own no-data
+/// value marks, else `Float32`.
 fn default_plain_type(r: &Raster, written: &[usize], rgb: bool, every: bool) -> Result<super::PixelType> {
     let byte_type =
         r.data_type == "UInt8" || (rgb && !every && written.iter().all(|b| r.bands.get(*b).is_some_and(|b| b.stats.categories.is_some())));
-    if !byte_type {
+    if !byte_type || !written.iter().all(|&b| fits_bytes(r, b)) {
         return Ok(super::PixelType::Float32);
     }
     let mut seen = 0usize;
@@ -3143,7 +3144,8 @@ fn default_plain_type(r: &Raster, written: &[usize], rgb: bool, every: bool) -> 
                 crate::progress::check()?;
             }
             seen += 1;
-            if r.is_valid(v) && (v.fract() != 0.0 || !(0.0..=255.0).contains(&v)) {
+            let byte = if r.is_valid(v) { v.fract() == 0.0 && (0.0..=255.0).contains(&v) } else { r.nodata.is_some() };
+            if !byte {
                 return Ok(super::PixelType::Float32);
             }
         }
@@ -3160,7 +3162,7 @@ fn encode_as(
     options: super::ExportOptions,
     out: &mut (impl std::io::Write + std::io::Seek),
 ) -> Result<super::ExportSummary> {
-    use super::cogwrite::{Strips, few_classes, geo_entries, plan_export};
+    use super::cogwrite::{Strips, few_classes, geo_entries, plan_export, rescale_alpha};
     r.require_coordinates().map_err(err)?;
     let gt = r.transform;
     if gt.pixel_height > 0.0 || gt.pixel_width < 0.0 {
@@ -3200,7 +3202,9 @@ fn encode_as(
         )));
     }
     let alpha_band = alpha_pos.and_then(|pos| written.get(pos).copied());
-    let summary = plan_export(r, &written, alpha_band, false, target, options.nodata, err)?;
+    // With alpha, alpha marks the empty pixels (no GDAL_NODATA tag, as [`encode`] writes none):
+    // a colour cell is valid when it is a number, a black one black.
+    let summary = plan_export(r, &written, alpha_band, alpha_pos.is_some(), target, options.nodata, err)?;
     let nodata_tag = match summary.written_nodata {
         Some(d) => Some(target.format_nodata_tag(d)),
         None if target.is_float() && summary.nodata_fitted => Some("nan".to_string()),
@@ -3221,16 +3225,28 @@ fn encode_as(
     let dst_opaque = target.alpha_max();
     let scale_alpha = alpha_pos.is_some() && src_opaque != dst_opaque;
     let fill = summary.written_nodata.unwrap_or(if target.is_float() { f64::NAN } else { 0.0 });
+    let cell = |bi: usize, i: usize| r.bands.get(bi).and_then(|b| b.data.get(i)).copied().unwrap_or(f32::NAN);
     super::cogwrite::write_strips(strips, out, |rows, buf| {
         let width = w as usize;
         for i in rows.start * width..rows.end * width {
+            // A colour with no value is see-through (alpha 0), never a pixel that reads as real.
+            let hole =
+                alpha_pos.is_some() && written.iter().enumerate().any(|(pos, &bi)| alpha_pos != Some(pos) && !cell(bi, i).is_finite());
             for (pos, &bi) in written.iter().enumerate() {
-                let v = r.bands.get(bi).and_then(|b| b.data.get(i)).copied().unwrap_or(f32::NAN);
-                let out_val = if !r.is_valid(v) {
-                    if alpha_pos == Some(pos) && !target.is_float() { 0.0 } else { fill }
-                } else if alpha_pos == Some(pos) && scale_alpha {
-                    let scaled = ((f64::from(v) / f64::from(src_opaque)).clamp(0.0, 1.0)) * f64::from(dst_opaque);
-                    if let Some((lo, hi)) = target.int_range() { scaled.round().clamp(lo, hi) } else { scaled }
+                let v = cell(bi, i);
+                let is_alpha = alpha_pos == Some(pos);
+                let valid = if alpha_pos.is_some() && !is_alpha { v.is_finite() } else { r.is_valid(v) };
+                let out_val = if is_alpha && (hole || !valid) {
+                    0.0
+                } else if !valid {
+                    fill
+                } else if is_alpha && scale_alpha {
+                    // As `plan_export` converts it.
+                    if target.is_float() {
+                        f64::from(v / src_opaque)
+                    } else {
+                        target.convert_value(rescale_alpha(f64::from(v), src_opaque, dst_opaque).0)
+                    }
                 } else {
                     target.convert_valid(v)
                 };
