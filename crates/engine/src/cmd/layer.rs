@@ -2220,17 +2220,23 @@ fn gdb_path(path: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Notice and error text for a File Geodatabase raster dataset, which RustGIS doesn't read.
-/// On phones (`runs_programs` false), don't suggest running a program.
+/// Notice and error text for a File Geodatabase's raster datasets, which RustGIS doesn't read:
+/// one for them all, naming the first 12, or None when there are none. On phones
+/// (`runs_programs` false), it doesn't suggest running a program.
 #[cfg(not(target_arch = "wasm32"))]
-fn gdb_raster_notice(path: &str, name: &str, runs_programs: bool) -> String {
-    if runs_programs {
-        format!(
-            "{path}: {name} is a raster dataset; RustGIS doesn't read File Geodatabase rasters yet (export it to GeoTIFF, e.g. with gdal_translate or ArcGIS Copy Raster)"
-        )
-    } else {
-        format!("{path}: {name} is a raster dataset; RustGIS doesn't read File Geodatabase rasters yet (export it to GeoTIFF)")
-    }
+fn gdb_raster_notice(path: &str, names: &[String], runs_programs: bool) -> Option<String> {
+    let (first, more) = (names.first()?, names.len().saturating_sub(12));
+    let what = match names.len() {
+        1 => format!("{first} is a raster dataset"),
+        n => {
+            let listed = names.iter().take(12).map(String::as_str).collect::<Vec<_>>().join(", ");
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            format!("{n} raster datasets ({listed}{more}) weren't read")
+        }
+    };
+    let it = if names.len() == 1 { "it" } else { "them" };
+    let how = if runs_programs { ", e.g. with gdal_translate or ArcGIS Copy Raster" } else { "" };
+    Some(format!("{path}: {what}; RustGIS doesn't read File Geodatabase rasters yet (export {it} to GeoTIFF{how})"))
 }
 
 /// Adds a File Geodatabase's feature classes and tables (`"layer"` picks one), read without GDAL;
@@ -2278,16 +2284,18 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
                 .push(format!("{path}: {table} not read: {why} (GDAL reads it, a program {} can't run)", rustgis_data::no_programs_here())),
         }
     }
-    for name in read.rasters {
-        failed.push(gdb_raster_notice(path, &name, rustgis_data::RUNS_PROGRAMS));
-    }
+    let rasters = gdb_raster_notice(path, &read.rasters, rustgis_data::RUNS_PROGRAMS);
     if results.is_empty() {
+        failed.extend(rasters);
         return Err(if failed.is_empty() { format!("{path}: nothing could be added") } else { failed.join("; ") });
     }
-    // Something was added: the layers read natively that couldn't be, unread tables and raster
-    // datasets are still said.
+    // Something was added: the layers read natively that couldn't be and unread tables are still
+    // said, and the raster datasets left out as a loss, in one notice.
     for e in failed {
         s.notify(e, true);
+    }
+    if let Some(text) = rasters {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedFeature, text.into());
     }
     // One result, as adding a single file gives it: every layer, the first, and the features.
     let layers: Vec<Value> = results.iter().filter_map(|r| r.get("layers").and_then(Value::as_array)).flatten().cloned().collect();
@@ -11953,15 +11961,23 @@ mod geodatabase_tests {
         assert_eq!(listed["layers"], json!(["int8"]), "{listed}");
 
         let err = s.run("layer.addData", &json!({"path": path})).unwrap_err();
-        let expected = super::gdb_raster_notice(&path, "int8", rustgis_data::RUNS_PROGRAMS);
+        let expected = super::gdb_raster_notice(&path, &["int8".into()], rustgis_data::RUNS_PROGRAMS).unwrap();
         assert_eq!(err, expected);
         assert!(!err.contains("through GDAL") && !err.contains("GDAL 3.8") && !err.contains("a field this reader doesn't know"), "{err}");
         assert!(s.map().layers.is_empty() && s.project.tables.is_empty());
 
         // Phone wording omits program suggestions.
-        let phone = super::gdb_raster_notice("int8.gdb", "int8", false);
+        let phone = super::gdb_raster_notice("int8.gdb", &["int8".into()], false).unwrap();
         assert_eq!(phone, "int8.gdb: int8 is a raster dataset; RustGIS doesn't read File Geodatabase rasters yet (export it to GeoTIFF)");
         assert!(!phone.contains("gdal_translate") && !phone.contains("ArcGIS"));
+        // Several are said in one notice, naming the first 12.
+        let names: Vec<String> = (0..14).map(|i| format!("r{i}")).collect();
+        let several = super::gdb_raster_notice("x.gdb", &names, false).unwrap();
+        assert_eq!(
+            several,
+            "x.gdb: 14 raster datasets (r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11 and 2 more) weren't read; RustGIS doesn't read File Geodatabase rasters yet (export them to GeoTIFF)"
+        );
+        assert!(super::gdb_raster_notice("x.gdb", &[], true).is_none());
     }
 
     /// A File Geodatabase holding both a feature class and a raster dataset adds the feature class
@@ -12007,9 +12023,10 @@ mod geodatabase_tests {
         assert_eq!(s.map().layers[0].name, "roads");
         let table_names: Vec<&str> = s.project.tables.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(table_names, ["fras_notes"]);
-        let notices: Vec<(&str, bool)> = s.notices_since(mark).iter().map(|n| (n.text.as_str(), n.error)).collect();
-        let expected = super::gdb_raster_notice(&path, "int8", rustgis_data::RUNS_PROGRAMS);
-        assert_eq!(notices, [(expected.as_str(), true)]);
+        // The raster dataset left out is a loss, with its code.
+        let notices: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.as_str(), n.loss())).collect();
+        let expected = super::gdb_raster_notice(&path, &["int8".into()], rustgis_data::RUNS_PROGRAMS).unwrap();
+        assert_eq!(notices, [(expected.as_str(), Some(rustgis_data::loss::LossCode::DroppedFeature))]);
 
         // Picking the raster dataset or one of its `fras_*` tables fails with the raster message.
         for picked in ["int8", "fras_ras_int8"] {
