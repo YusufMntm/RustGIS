@@ -3915,7 +3915,7 @@ impl Session {
         // WKT, else its PROJ definition), as `systems_in_use` keys it too.
         used.extend(codes.into_iter().filter_map(|code| {
             let (def, label) = rustgis_map::projection::lookup(code).ok()?;
-            Some((rustgis_map::projection::transformer_key_for(code, &def, &label), label))
+            Some((rustgis_map::projection::transformer_key(&def, &label), label))
         }));
         used.extend(systems.into_iter().filter_map(definition_and_label));
         // By definition: two typed systems share a label ("Custom PROJ").
@@ -4059,10 +4059,10 @@ impl Session {
         };
         for map in &self.project.maps {
             if let rustgis_map::Projection::Custom(code) = &map.projection
-                && let (Ok((def, label)), Some(crs)) = (rustgis_map::projection::lookup(code), rustgis_map::projection::crs_of(code))
+                && let (Ok((def, label)), Ok(crs)) = (rustgis_map::projection::lookup(code), rustgis_data::raster::Crs::parse(code))
             {
                 // Under the key its grid note is found by (`say_grid_notes`).
-                add(rustgis_map::projection::transformer_key_for(code, &def, &label), crs);
+                add(rustgis_map::projection::transformer_key(&def, &label), crs);
             }
             for layer in &map.layers {
                 let raster = layer.raster.as_ref().and_then(|r| r.drawing_grid()).map(|r| r.crs);

@@ -333,40 +333,8 @@ pub fn resolve_vn2000_alias(code: &str) -> Option<f64> {
     resolve_vn2000_province(rest)
 }
 
-/// Maximum byte length of a custom CRS definition carried in a `crs:` projection code.
-const MAX_CRS_DEF: usize = 16_384;
-
-/// Parses a `crs:<WKT|PROJ>` custom projection definition into its [`Crs`], PROJ string (for
-/// domain detection and callers expecting a PROJ definition), and human-readable label.
-fn parse_custom_crs(rest: &str) -> Result<(Crs, String, String), String> {
-    let text = rest.trim();
-    if text.is_empty() {
-        return Err("custom projection definition is empty".into());
-    }
-    if text.len() > MAX_CRS_DEF {
-        return Err("custom projection definition is too long".into());
-    }
-    let crs = Crs::parse(text)?;
-    if crs.is_geographic() {
-        return Err(format!("{} is in degrees: pick a projected coordinate system", crs.label()));
-    }
-    if crs.is_geocentric() {
-        return Err(format!("{} isn't a map projection", crs.label()));
-    }
-    let def = match crs {
-        Crs::WebMercator => rustgis_data::raster::crs::epsg_proj4(3857).unwrap_or_default().to_string(),
-        Crs::Epsg(c) => rustgis_data::raster::crs::epsg_proj4(c).unwrap_or_default().to_string(),
-        Crs::Custom(_) => crs.custom_def().map(|d| d.proj4.clone()).unwrap_or_default(),
-        Crs::LonLat => return Err("EPSG:4326 is in degrees: pick a projected coordinate system".into()),
-    };
-    if def.contains("+proj=tmerczoned") {
-        return Err(format!("{} is a grid of zones, not a map projection: pick one zone's system", crs.label()));
-    }
-    Ok((crs, def, crs.label()))
-}
-
-/// The PROJ definition and label of a projection code: a preset id, `EPSG:<code>`, `ESRI:<code>`,
-/// `local:lon,lat`, or `crs:<WKT|PROJ>`.
+/// The PROJ definition and label of a projection code: a preset id, `EPSG:<code>`, `ESRI:<code>`
+/// or `local:lon,lat`.
 pub fn lookup(code: &str) -> Result<(String, String), String> {
     let code = code.trim();
     // `local:lon,lat`: an azimuthal equidistant projection centred on a point (a local scene).
@@ -379,12 +347,6 @@ pub fn lookup(code: &str) -> Result<(String, String), String> {
             format!("+proj=aeqd +lat_0={lat} +lon_0={lon} +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs"),
             format!("Local ({lon:.2}°, {lat:.2}°)"),
         ));
-    }
-    // `crs:<WKT|PROJ>`: an embedded custom projected coordinate system (for example from an
-    // imported QGIS project).
-    if let Some(rest) = code.strip_prefix("crs:") {
-        let (_, def, label) = parse_custom_crs(rest)?;
-        return Ok((def, label));
     }
     if let Some((id, params)) = parse_preset(code)? {
         let (_, label, def) = PRESETS.iter().find(|(p, _, _)| *p == id).ok_or("no such preset")?;
@@ -453,28 +415,6 @@ pub fn transformer_key(def: &str, label: &str) -> String {
     esri_wkt_of(def, label).map_or_else(|| def.to_string(), |wkt| format!("WKT {wkt}"))
 }
 
-/// [`transformer_key`] for a projection `code`, handling `crs:<WKT|PROJ>` custom projections whose
-/// transformer key is the custom system's own [`rustgis_data::raster::crs::CustomCrs::grid_key`].
-pub fn transformer_key_for(code: &str, def: &str, label: &str) -> String {
-    if let Some(rest) = code.trim().strip_prefix("crs:")
-        && let Ok(crs) = Crs::parse(rest.trim())
-        && let Some(custom) = crs.custom_def()
-    {
-        return custom.grid_key();
-    }
-    transformer_key(def, label)
-}
-
-/// The [`Crs`] of a projection code when it names a coordinate system (`EPSG:…`, `ESRI:…`, or
-/// `crs:<WKT|PROJ>`).
-pub fn crs_of(code: &str) -> Option<Crs> {
-    let code = code.trim();
-    match code.strip_prefix("crs:") {
-        Some(rest) => Crs::parse(rest.trim()).ok(),
-        None => Crs::parse(code).ok(),
-    }
-}
-
 /// The catalog WKT of an ESRI code whose definition is `def`.
 fn esri_wkt_of(def: &str, label: &str) -> Option<&'static str> {
     label
@@ -502,7 +442,7 @@ impl Domain {
     /// The area of use for a regional preset, or one worked out from the PROJ parameters.
     /// `(lon0, lat0)` is the projection's centre (`lon0` east of Greenwich), as terrio-crs reads it,
     /// and `pm` the prime meridian the definition's other longitudes (a UTM zone's) are counted from.
-    fn of(id: Option<&str>, def: &str, method_fallback: Option<&str>, (lon0, lat0): (f64, f64), pm: f64) -> Domain {
+    fn of(id: Option<&str>, def: &str, (lon0, lat0): (f64, f64), pm: f64) -> Domain {
         match id {
             Some("europeEqualArea") => return Domain::Box(Extent::new(-35.0, 25.0, 50.0, 75.0)),
             Some("usaAlbers") => return Domain::Box(Extent::new(-130.0, 18.0, -60.0, 55.0)),
@@ -511,7 +451,7 @@ impl Domain {
         let param = |k: &str| -> Option<f64> {
             def.split_whitespace().find_map(|t| t.strip_prefix(&format!("+{k}="))).and_then(|v| v.parse().ok())
         };
-        let proj = def.split_whitespace().find_map(|t| t.strip_prefix("+proj=")).or(method_fallback).unwrap_or("");
+        let proj = def.split_whitespace().find_map(|t| t.strip_prefix("+proj=")).unwrap_or("");
         match proj {
             "tmerc" | "etmerc" | "utm" => {
                 let lon0 = if proj == "utm" { param("zone").map(|z| z * 6.0 - 183.0 + pm).unwrap_or(lon0) } else { lon0 };
@@ -644,29 +584,11 @@ fn refusal(code: &str, proj: &str, e: &str) -> String {
 const LIMIT: f64 = 4.0e7;
 
 impl Projector {
-    /// The projector for a code `lookup` accepts: a preset id or name, `EPSG:<n>`, `ESRI:<n>`,
-    /// `local:lon,lat`, or `crs:<WKT|PROJ>`, computed by terrio-crs as rustgis-data computes data
-    /// in the same system. Fails when the code is unknown, or when its method can't be computed
-    /// (its `+proj=` name is in the message), so a map is never drawn in another projection than
-    /// the one it names.
+    /// The projector for a code `lookup` accepts: a preset id or name, `EPSG:<n>` or
+    /// `local:lon,lat`, computed by terrio-crs as rustgis-data computes data in the same system.
+    /// Fails when the code is unknown, or when its method can't be computed (its `+proj=` name is
+    /// in the message), so a map is never drawn in another projection than the one it names.
     pub fn new(code: &str) -> Result<Projector, String> {
-        let trimmed = code.trim();
-        if let Some(rest) = trimmed.strip_prefix("crs:") {
-            let (crs, def, label) = parse_custom_crs(rest)?;
-            let proj = def.split_whitespace().find_map(|t| t.strip_prefix("+proj=")).unwrap_or("");
-            let key = crs.custom_def().map_or_else(|| def.clone(), |d| d.grid_key());
-            rustgis_data::raster::crs::note_used(&key, || label.clone());
-            let engine = crs.transformer().map_err(|e| refusal(&label, proj, &e))?;
-            let params = engine.params().cloned();
-            let to_meter = params.as_ref().map_or(1.0, |p| p.to_meter);
-            let finite = |d: f64| if d.is_finite() { d } else { 0.0 };
-            let pm = params.as_ref().map_or(0.0, |p| finite(p.prime_meridian));
-            let lon0 = params.as_ref().map_or(0.0, |p| finite(p.lon_0)) + pm;
-            let lat0 = params.as_ref().map_or(0.0, |p| finite(p.lat_0));
-            let domain = Domain::of(None, &def, params.as_ref().map(|p| p.method.as_str()), (lon0, lat0), pm);
-            let to_meter = if to_meter.is_finite() && to_meter > 0.0 { to_meter } else { 1.0 };
-            return Ok(Projector { engine, to_meter, domain, lon0, edge: std::sync::OnceLock::new(), crs: Some(crs) });
-        }
         let (def, label) = lookup(code)?;
         let preset = parse_preset(code)?.map(|(id, _)| id);
         let proj = def.split_whitespace().find_map(|t| t.strip_prefix("+proj=")).unwrap_or("");
@@ -712,7 +634,7 @@ impl Projector {
         let pm = params.as_ref().map_or(0.0, |p| finite(p.prime_meridian));
         let lon0 = params.as_ref().map_or(0.0, |p| finite(p.lon_0)) + pm;
         let lat0 = params.as_ref().map_or(0.0, |p| finite(p.lat_0));
-        let domain = Domain::of(preset, &def, params.as_ref().map(|p| p.method.as_str()), (lon0, lat0), pm);
+        let domain = Domain::of(preset, &def, (lon0, lat0), pm);
         let to_meter = if to_meter.is_finite() && to_meter > 0.0 { to_meter } else { 1.0 };
         Ok(Projector { engine, to_meter, domain, lon0, edge: std::sync::OnceLock::new(), crs })
     }
@@ -1091,9 +1013,7 @@ impl Flat {
     /// unusable custom code falls back to it). Parsed projections are kept per thread.
     pub fn of(p: &crate::Projection) -> Flat {
         let crate::Projection::Custom(code) = p else { return Flat::Mercator };
-        // Preserve case for `crs:` definitions (`+R=` vs `+r` in PROJ are case-sensitive).
-        let trimmed = code.trim();
-        let key = if trimmed.starts_with("crs:") { trimmed.to_string() } else { trimmed.to_ascii_lowercase() };
+        let key = code.trim().to_ascii_lowercase();
         PROJECTORS.with(|cell| {
             let mut map = cell.borrow_mut();
             // Codes come from project files and scripts: keep the cache bounded.
@@ -1437,7 +1357,7 @@ mod tests {
         assert!(Projector::new("12x").is_err());
         assert!(Projector::new("epsgfoo32617").is_err());
         // A conic centred on the Pacific keeps points across the antimeridian.
-        let pacific = Domain::of(None, "+proj=lcc +lat_1=30 +lat_2=60 +lon_0=150", None, (150.0, 0.0), 0.0);
+        let pacific = Domain::of(None, "+proj=lcc +lat_1=30 +lat_2=60 +lon_0=150", (150.0, 0.0), 0.0);
         assert!(pacific.contains(Coord::new(-170.0, 45.0)) && pacific.contains(Coord::new(120.0, 45.0)));
         assert!(!pacific.contains(Coord::new(0.0, 45.0)));
         assert!(Projector::new("EPSG 32617").is_ok());
@@ -1905,45 +1825,5 @@ mod tests {
             let back = p.inverse(m).unwrap();
             assert!((back.x - c.x).abs() < 1e-6 && (back.y - c.y).abs() < 1e-6);
         }
-    }
-
-    #[test]
-    fn custom_crs_prefix_projects_wkt_and_proj4_preserving_datum_shift() {
-        const WKT: &str = r#"PROJCS["Pulkovo 1942 / Custom GK7",GEOGCS["Pulkovo 1942",DATUM["Pulkovo_1942",SPHEROID["Krassowsky 1940",6378245,298.3],TOWGS84[23.57,-140.95,-79.8,0,0.35,0.79,-0.22]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",39],PARAMETER["scale_factor",1],PARAMETER["false_easting",7500000],PARAMETER["false_northing",-1000000],UNIT["metre",1]]"#;
-        const PROJ4: &str = "+proj=tmerc +lat_0=0 +lon_0=39 +k=1 +x_0=7500000 +y_0=-1000000 +ellps=krass +towgs84=23.57,-140.95,-79.8,0,0.35,0.79,-0.22 +units=m +no_defs";
-        let c = Coord::new(39.0, 55.0);
-
-        let p_wkt = crate::Projection::from_code(&format!("crs:{WKT}")).unwrap();
-        assert_eq!(p_wkt.label(), "Pulkovo 1942 / Custom GK7");
-        let f_wkt = Flat::of(&p_wkt);
-        let m_wkt = f_wkt.forward_checked(c).unwrap();
-        let back_wkt = f_wkt.inverse(m_wkt).unwrap();
-        assert!((back_wkt.x - c.x).abs() < 1e-6 && (back_wkt.y - c.y).abs() < 1e-6, "{back_wkt:?}");
-        // TOWGS84 shifts lon=39° off the false easting 7,500,000 by >50 m.
-        assert!((m_wkt.x - 7_500_000.0).abs() > 50.0, "{m_wkt:?}");
-
-        let p_proj = crate::Projection::from_code(&format!("crs:{PROJ4}")).unwrap();
-        let f_proj = Flat::of(&p_proj);
-        let m_proj = f_proj.forward_checked(c).unwrap();
-        assert!(
-            (m_proj.x - m_wkt.x).abs() < 1e-3 && (m_proj.y - m_wkt.y).abs() < 1e-3,
-            "WKT and PROJ should agree: {m_wkt:?} vs {m_proj:?}"
-        );
-
-        // Geographic, geocentric, empty, oversized, and garbage `crs:` inputs are refused.
-        for bad in [
-            "crs:",
-            "crs:   ",
-            "crs:EPSG:4326",
-            "crs:+proj=longlat +datum=WGS84 +no_defs",
-            "crs:+proj=geocent +datum=WGS84 +units=m +no_defs",
-            "crs:not a valid crs",
-        ] {
-            assert!(lookup(bad).is_err(), "{bad}");
-            assert!(Projector::new(bad).is_err(), "{bad}");
-            assert!(crate::Projection::from_code(bad).is_err(), "{bad}");
-        }
-        // Bare +proj= without `crs:` remains refused as before.
-        assert!(lookup("+proj=robin +lon_0=150").is_err());
     }
 }

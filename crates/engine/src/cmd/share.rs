@@ -716,20 +716,15 @@ fn map_crs(m: &rustgis_map::Map) -> Result<Crs, String> {
                 return Ok(crs);
             }
             let shown = label.clone();
-            let crs = match rustgis_map::projection::Projector::new(code)?.crs() {
-                Some(crs) => crs,
-                None => {
-                    let def = rustgis_data::raster::crs::CustomCrs {
-                        proj4,
-                        label,
-                        geokeys: Vec::new(),
-                        doubles: Vec::new(),
-                        ascii: String::new(),
-                        wkt: None,
-                    };
-                    Crs::custom(def)?
-                }
+            let def = rustgis_data::raster::crs::CustomCrs {
+                proj4,
+                label,
+                geokeys: Vec::new(),
+                doubles: Vec::new(),
+                ascii: String::new(),
+                wkt: None,
             };
+            let crs = Crs::custom(def)?;
             if !rustgis_data::raster::geotiff::describes(crs) {
                 return Err(format!(
                     "the map's projection, {shown}, can't be described in a GeoTIFF: switch the map to an EPSG projection, or export a PNG"

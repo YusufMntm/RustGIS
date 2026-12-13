@@ -333,7 +333,10 @@ coordinate system and its saved view (or its layers' extent, when that view show
 with no basemap and no graticule, as QGIS draws it. When the project's or a layer's authority
 code is QGIS-local (`USER:…`), blank, or unknown, RustGIS builds the coordinate system from its
 embedded WKT (preferred) or PROJ definition, keeping its datum transformation (`TOWGS84` /
-`+towgs84`) when present and noting any datum approximation or unusable definition. For sources
+`+towgs84`) when present and noting any datum approximation or unusable definition. The map takes
+such a system as its projection only when an EPSG or ESRI code names it; a custom one leaves the
+map in Web Mercator, with an
+[`approximated.map-projection`](loss-codes.md#approximated.map-projection) notice. For sources
 without a coordinate system of their own (such as an ASCII grid or Shapefile without a `.prj`
 file, or a DXF), the layer's embedded definition supplies the source coordinate system without
 overriding a standalone `.prj`. A project in degrees (EPSG:4326 and other supported

@@ -253,30 +253,52 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
     let mut projected = project.crs.is_some();
     if let Some(crs) = &project.crs {
         let shown = crs_display(project.crs_authid.as_deref(), crs);
+        // A system given by its definition (WKT or PROJ, embedded for a `USER:…` code) becomes
+        // the map's projection only where a code names it (EPSG, ESRI, Web Mercator): a map's
+        // projection is saved as a code, and no code names a custom definition. Otherwise the
+        // map stays in Web Mercator, said as a loss, while its layers keep the system (#3527).
+        let definition = crs.contains('[') || crs.trim_start().starts_with('+');
         let code = match crs.as_str() {
-            "EPSG:3857" | "EPSG:900913" => "mercator".to_string(),
+            "EPSG:3857" | "EPSG:900913" => Some("mercator".to_string()),
             // QGIS draws a project in degrees as plate carrée: longitude and latitude as x and y.
-            _ if degrees.is_some() => "equirectangular".to_string(),
-            other if other.contains('[') || other.trim_start().starts_with('+') => format!("crs:{other}"),
-            other => other.to_string(),
+            _ if degrees.is_some() => Some("equirectangular".to_string()),
+            other if definition => map_code_of_definition(other),
+            other => Some(other.to_string()),
         };
-        match s.run_part("map.projection", &json!({"type": code})) {
+        let set = match code {
+            Some(code) => s.run_part("map.projection", &json!({"type": code})).map(|_| ()),
+            None => Err("a custom definition no projection code names".to_string()),
+        };
+        match set {
             Err(e) => {
                 projected = false;
-                report.approximated("", format!("the project's coordinate system {shown} ({e}), drawn in Web Mercator"));
+                // Web Mercator, as said, whatever projection a new map starts in.
+                let _ = s.run_part("map.projection", &json!({"type": "mercator"}));
+                report.lost(
+                    "",
+                    NoteKind::Approximated,
+                    LossCode::ApproximatedMapProjection,
+                    format!("the project's coordinate system {shown} ({e}), drawn in Web Mercator"),
+                );
             }
-            Ok(_) if degrees.is_some_and(|g| !g.wgs84 || !g.greenwich) => {
+            Ok(()) if degrees.is_some_and(|g| !g.wgs84 || !g.greenwich) => {
                 let meridian = if degrees.is_some_and(|g| !g.greenwich) { ", its longitudes taken as from Greenwich" } else { "" };
                 report.approximated("", format!("the project's coordinate system {shown}, drawn in Equirectangular on WGS 84{meridian}"));
                 report_crs_note(&mut report, "", "the project's coordinate system", project.crs_note.as_ref());
             }
-            Ok(_) => {
+            Ok(()) => {
                 report_crs_note(&mut report, "", "the project's coordinate system", project.crs_note.as_ref());
             }
         }
     } else if let Some(err) = &project.crs_error {
         let shown = project.crs_authid.as_deref().map_or_else(String::new, |a| format!(" {a}"));
-        report.approximated("", format!("the project's coordinate system{shown} ({err}), drawn in Web Mercator"));
+        let _ = s.run_part("map.projection", &json!({"type": "mercator"}));
+        report.lost(
+            "",
+            NoteKind::Approximated,
+            LossCode::ApproximatedMapProjection,
+            format!("the project's coordinate system{shown} ({err}), drawn in Web Mercator"),
+        );
     }
     // Bottom first, so each is added on top of the ones below it; the main annotation layer
     // over them all, as QGIS draws it.
@@ -289,14 +311,11 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
     let mut connections = 0usize;
     // The coordinates the map draws in, where QGIS fits a picture whose aspect is locked (on its
     // canvas): the map's projection as set above (Web Mercator where none was taken).
-    let canvas = match &s.map().projection {
-        rustgis_map::Projection::Custom(code) => rustgis_map::projection::crs_of(code).and_then(|c| c.transformer().ok()).or_else(|| {
-            rustgis_map::projection::lookup(code)
-                .ok()
-                .and_then(|(def, _)| rustgis_data::raster::crs::Crs::parse(&def).and_then(|c| c.transformer()).ok())
-        }),
-        _ => rustgis_data::raster::Crs::WebMercator.transformer().ok(),
+    let canvas_def = match &s.map().projection {
+        rustgis_map::Projection::Custom(code) => rustgis_map::projection::lookup(code).ok().map(|(def, _)| def),
+        _ => Some("EPSG:3857".to_string()),
     };
+    let canvas = canvas_def.and_then(|d| rustgis_data::raster::crs::Crs::parse(&d).and_then(|c| c.transformer()).ok());
     // Each layer added, bottom first: whether it is drawn, and, for an annotation layer, its
     // texts over all its other graphics and whether it has any such.
     let mut drawn: Vec<(String, bool, Option<Drawn>)> = Vec::new();
@@ -631,7 +650,10 @@ fn add_styled_layer(
             let is_ascii = rustgis_data::raster::is_ascii_name(path);
             let is_shp = path.to_ascii_lowercase().ends_with(".shp");
             let is_dxf = rustgis_data::dxf::is_dxf_name(path);
-            let needs_crs = is_dxf || ((is_ascii || is_shp) && !rustgis_data::raster::has_prj(file_path));
+            // Desktop only: in the browser the files aren't read by path here, so a `.prj` beside
+            // one can't be seen, and the layer is added as before.
+            let needs_crs =
+                !cfg!(target_arch = "wasm32") && (is_dxf || ((is_ascii || is_shp) && !rustgis_data::raster::has_prj(file_path)));
             if needs_crs {
                 if let Some(layer_crs) = layer.crs.as_deref() {
                     q["crs"] = json!(layer_crs);
@@ -2832,6 +2854,19 @@ fn add_bookmarks(s: &mut Session, project: &qgis::Project, report: &mut Report) 
     }
 }
 
+/// The map projection code a coordinate system given by its definition (WKT or PROJ) is
+/// known by: Web Mercator or an EPSG code. `None` for a custom system, which no code names (a
+/// definition's title is not taken for a code), so the map's saved projection stays a code an
+/// older RustGIS reads too.
+fn map_code_of_definition(def: &str) -> Option<String> {
+    use rustgis_data::raster::Crs;
+    match Crs::parse(def).ok()? {
+        Crs::WebMercator => Some("mercator".to_string()),
+        Crs::Epsg(n) => Some(format!("EPSG:{n}")),
+        _ => None,
+    }
+}
+
 /// Short label for a resolved CRS in import notes: the original `<authid>` when present, else
 /// the parsed CRS's label (avoiding dumping full WKT strings into notes).
 fn crs_display(authid: Option<&str>, crs: &str) -> String {
@@ -4041,12 +4076,13 @@ mod tests {
     }
 
     /// Issue #3527: QGIS projects with QGIS-local (`USER:…`) or blank authority codes resolve
-    /// embedded `<wkt>` (preferred) or `<proj4>` definitions for the map and for layers without a
-    /// standalone `.prj`, preserving `TOWGS84`/`+towgs84` datum shifts and reporting unusable
-    /// definitions or missing datum shifts without ever overriding a real `.prj`.
+    /// embedded `<wkt>` (preferred) or `<proj4>` definitions for layers without a standalone
+    /// `.prj`, preserving `TOWGS84`/`+towgs84` datum shifts and reporting unusable definitions or
+    /// missing datum shifts without ever overriding a real `.prj`. The map stays in Web Mercator
+    /// for a custom system (approximated.map-projection), so no new projection kind is saved.
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
-    fn qgis_import_uses_embedded_custom_crs_for_map_and_ascii_grids() {
+    fn qgis_import_uses_embedded_custom_crs_for_layers_and_saves_no_new_projection() {
         use base64::Engine;
 
         const PULKOVO_WKT: &str = r#"PROJCS["Pulkovo 1942 / Custom GK7",GEOGCS["Pulkovo 1942",DATUM["Pulkovo_1942",SPHEROID["Krassowsky 1940",6378245,298.3],TOWGS84[23.57,-140.95,-79.8,0,0.35,0.79,-0.22]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",39],PARAMETER["scale_factor",1],PARAMETER["false_easting",7500000],PARAMETER["false_northing",-1000000],UNIT["metre",1]]"#;
@@ -4095,44 +4131,27 @@ mod tests {
             )
         };
 
-        // 1. Both <wkt> and <proj4> present with USER:100001 -> map uses custom CRS, datum shift
-        //    is preserved, and the ASCII grid without .prj loads in place with values intact.
+        // 1. Both <wkt> and <proj4> present with USER:100001: the ASCII grid without a .prj takes
+        //    the embedded system (its datum shift kept) and loads in place with its values; the
+        //    map, which no code can name the custom system for, stays in Web Mercator, said once
+        //    with approximated.map-projection (#3527, narrowed: no new projection kind is saved).
         let qgs_both = build_qgs(&srs_both, &srs_both, "./dem_custom.asc");
         let qgs_path = dir.join("custom_both.qgs");
         std::fs::write(&qgs_path, &qgs_both).unwrap();
         let mut s = Session::new(crate::Project::default());
         let out = s.run("project.importQgis", &json!({"path": qgs_path.display().to_string()})).unwrap();
         assert_eq!(out["layers"], json!(["CustomGrid"]), "{out}");
-        assert!(out["notes"].as_array().unwrap().is_empty(), "clean custom CRS should have no notes: {out}");
+        let notes = out["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 1, "only the map projection is said: {out}");
+        assert_eq!(notes[0]["layer"], "", "{out}");
+        assert_eq!(notes[0]["loss"], LossCode::ApproximatedMapProjection.spec().id, "{out}");
+        assert!(notes[0]["text"].as_str().unwrap().contains("USER:100001"), "{out}");
         assert!(
             !s.losses_given().iter().any(|(code, _)| *code == LossCode::ApproximatedDatum),
             "TOWGS84 present must not report ApproximatedDatum: {:?}",
             s.losses_given()
         );
-        assert!(
-            !matches!(s.map().projection, rustgis_map::Projection::WebMercator),
-            "map must use embedded custom CRS, not Web Mercator: {:?}",
-            s.map().projection
-        );
-        // Numerical coordinate round-trip against expected Transverse Mercator + TOWGS84 parameters.
-        let test_ll = Coord::new(39.0, 55.0);
-        let projected_wkt = s.map().to_map(test_ll).expect("39E 55N projects in GK7");
-        let back_wkt = s.map().to_lonlat(projected_wkt).expect("inverse succeeds");
-        assert!(
-            (back_wkt.x - test_ll.x).abs() < 1e-6 && (back_wkt.y - test_ll.y).abs() < 1e-6,
-            "round-trip failed: {back_wkt:?} vs {test_ll:?}"
-        );
-        // False easting is 7,500,000 m and false northing is -1,000,000 m; 55°N meridional arc is
-        // ~6,096 km -> y ≈ 5,096 km. Crucially, the Pulkovo 1942 -> WGS 84 TOWGS84 shift moves
-        // lon=39° off x=7,500,000 by >50 m (without TOWGS84, x would be 7,500,000.0 exactly).
-        assert!(
-            (projected_wkt.x - 7_500_000.0).abs() > 50.0 && (projected_wkt.x - 7_500_000.0).abs() < 500.0,
-            "TOWGS84 shift should be applied at central meridian: {projected_wkt:?}"
-        );
-        assert!(
-            (projected_wkt.y - 5_096_000.0).abs() < 5_000.0,
-            "custom false northing (-1,000,000) expected near 5,096 km: {projected_wkt:?}"
-        );
+        assert_eq!(s.map().projection, rustgis_map::Projection::WebMercator);
         // Check loaded ASCII grid dimensions, values, nodata, and geographic position.
         let layer = s.map().layer_by_name("CustomGrid").expect("CustomGrid loaded");
         let raster = layer.raster.as_ref().unwrap().data.as_ref().unwrap();
@@ -4144,8 +4163,25 @@ mod tests {
         assert_eq!(raster.value(0, 1, 1), None);
         assert_eq!(raster.value(0, 2, 1), Some(60.0));
         assert!(!raster.crs_assumed);
+        let custom_crs = raster.crs;
+        assert!(matches!(custom_crs, rustgis_data::raster::Crs::Custom(_)), "{custom_crs:?}");
         let ext = layer.extent();
         assert!((ext.min_x - 39.0).abs() < 0.05 && (ext.min_y - 55.0).abs() < 0.05, "grid extent should land near (39E, 55N): {ext:?}");
+
+        // Saved and reopened: the map's projection is saved as before (no new kind), and the
+        // layer keeps the embedded system.
+        let saved_path = dir.join("custom_both.rgis");
+        s.run("project.saveAs", &json!({"path": saved_path.display().to_string()})).unwrap();
+        let saved_text = std::fs::read_to_string(&saved_path).unwrap();
+        assert!(!saved_text.contains("\"crs:"), "no crs: projection code is saved");
+        let mut reopened = Session::new(crate::Project::default());
+        reopened.run("project.open", &json!({"path": saved_path.display().to_string()})).unwrap();
+        assert_eq!(reopened.map().projection, rustgis_map::Projection::WebMercator);
+        let back = reopened.map().layer_by_name("CustomGrid").expect("CustomGrid reopened");
+        let back_raster = back.raster.as_ref().unwrap().data.as_ref().unwrap();
+        assert_eq!(back_raster.crs, custom_crs);
+        let back_ext = back.extent();
+        assert!((back_ext.min_x - ext.min_x).abs() < 1e-9 && (back_ext.min_y - ext.min_y).abs() < 1e-9, "{back_ext:?} vs {ext:?}");
 
         // 2. Twin route: .qgz zip archive (both via path and via base64 `data` + `dir`) behaves identically.
         let qgz_bytes = rustgis_data::zip::write(&[("custom_both.qgs".to_string(), qgs_both.as_bytes().to_vec())]).unwrap();
@@ -4161,20 +4197,14 @@ mod tests {
         assert_eq!(out_data["layers"], json!(["CustomGrid"]), "{out_data}");
         assert_eq!(s_data.map().projection, s.map().projection);
 
-        // 3. Only <proj4> present (no <wkt>) -> map uses the same CRS and matches WKT projection.
+        // 3. Only <proj4> present (no <wkt>): the grid lands where the WKT put it.
         let qgs_proj = build_qgs(&srs_proj_only, &srs_proj_only, "./dem_custom.asc");
         let mut s_proj = Session::new(crate::Project::default());
         let out_proj = s_proj.run("project.importQgis", &json!({"text": qgs_proj, "dir": dir.display().to_string()})).unwrap();
         assert_eq!(out_proj["layers"], json!(["CustomGrid"]), "{out_proj}");
-        assert!(out_proj["notes"].as_array().unwrap().is_empty(), "{out_proj}");
         assert!(!s_proj.losses_given().iter().any(|(code, _)| *code == LossCode::ApproximatedDatum), "{:?}", s_proj.losses_given());
-        let projected_proj4 = s_proj.map().to_map(test_ll).expect("projects with proj4 only");
-        assert!(
-            (projected_proj4.x - projected_wkt.x).abs() < 1e-3 && (projected_proj4.y - projected_wkt.y).abs() < 1e-3,
-            "proj4 and WKT should agree: {projected_proj4:?} vs {projected_wkt:?}"
-        );
-        let back_proj4 = s_proj.map().to_lonlat(projected_proj4).unwrap();
-        assert!((back_proj4.x - test_ll.x).abs() < 1e-6 && (back_proj4.y - test_ll.y).abs() < 1e-6);
+        let proj_ext = s_proj.map().layer_by_name("CustomGrid").unwrap().extent();
+        assert!((proj_ext.min_x - ext.min_x).abs() < 1e-6 && (proj_ext.min_y - ext.min_y).abs() < 1e-6, "{proj_ext:?} vs {ext:?}");
 
         // 4. ASCII grid WITH its own .prj keeps the .prj's CRS even when maplayer/srs disagrees,
         //    with no extra mismatch noise.
@@ -4182,7 +4212,10 @@ mod tests {
         let mut s_prj = Session::new(crate::Project::default());
         let out_prj = s_prj.run("project.importQgis", &json!({"text": qgs_keep_prj, "dir": dir.display().to_string()})).unwrap();
         assert_eq!(out_prj["layers"], json!(["CustomGrid"]), "{out_prj}");
-        assert!(out_prj["notes"].as_array().unwrap().is_empty(), "no extra mismatch noise: {out_prj}");
+        assert!(
+            out_prj["notes"].as_array().unwrap().iter().all(|n| n["loss"] == LossCode::ApproximatedMapProjection.spec().id),
+            "no extra mismatch noise: {out_prj}"
+        );
         let utm_layer = s_prj.map().layer_by_name("CustomGrid").unwrap();
         let utm_raster = utm_layer.raster.as_ref().unwrap().data.as_ref().unwrap();
         assert_eq!(utm_raster.crs, rustgis_data::raster::Crs::Epsg(32637));
@@ -4195,6 +4228,7 @@ mod tests {
         let mut s_bad = Session::new(crate::Project::default());
         let out_bad = s_bad.run("project.importQgis", &json!({"text": qgs_bad, "dir": dir.display().to_string()})).unwrap();
         assert_eq!(s_bad.map().projection, rustgis_map::Projection::WebMercator);
+        assert!(s_bad.losses_given().iter().any(|(code, _)| *code == LossCode::ApproximatedMapProjection), "{:?}", s_bad.losses_given());
         assert!(out_bad["layers"].as_array().unwrap().is_empty(), "layer should be skipped: {out_bad}");
         let notes = out_bad["notes"].as_array().unwrap();
         let proj_note = notes.iter().find(|n| n["layer"] == "").expect("project CRS fallback note");
