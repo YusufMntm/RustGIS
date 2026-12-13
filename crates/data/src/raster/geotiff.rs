@@ -3131,8 +3131,12 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
 /// raster) whose valid cells are all whole numbers in 0–255 and whose empty cells its own no-data
 /// value marks, else `Float32`.
 fn default_plain_type(r: &Raster, written: &[usize], rgb: bool, every: bool) -> Result<super::PixelType> {
-    let byte_type =
-        r.data_type == "UInt8" || (rgb && !every && written.iter().all(|b| r.bands.get(*b).is_some_and(|b| b.stats.categories.is_some())));
+    // Colour bands: bytes when they fit bytes, as [`encode`]'s colour branch decides.
+    if rgb && !every {
+        let bytes = written.iter().all(|&b| fits_bytes(r, b));
+        return Ok(if bytes { super::PixelType::UInt8 } else { super::PixelType::Float32 });
+    }
+    let byte_type = r.data_type == "UInt8";
     if !byte_type || !written.iter().all(|&b| fits_bytes(r, b)) {
         return Ok(super::PixelType::Float32);
     }
@@ -3200,6 +3204,13 @@ fn encode_as(
             "a raster with an alpha channel cannot be exported as {} (use UInt8, UInt16, Float32 or Float64)",
             target.name()
         )));
+    }
+    // Alpha marks the empty pixels of the colour or grey bands only: a band past it would need
+    // its own no-data marker, which this layout doesn't give, so it is refused.
+    if alpha_pos.is_some_and(|pos| written.len() > pos + 1) {
+        return Err(err(
+            "a raster with an alpha channel and further bands cannot be exported with dataType or noData (export one band at a time)",
+        ));
     }
     let alpha_band = alpha_pos.and_then(|pos| written.get(pos).copied());
     // With alpha, alpha marks the empty pixels (no GDAL_NODATA tag, as [`encode`] writes none):

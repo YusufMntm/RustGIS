@@ -746,8 +746,10 @@ fn plan_with(r: &Raster, band: usize, options: ExportOptions) -> Result<(Plan, E
     }
     let b = r.bands.get(band).ok_or_else(|| err(format!("the raster has no band {}", band + 1)))?;
     if let ColorHint::Palette(colors) = &r.color {
-        // As [`plan`]: an index past 255 (a 16-bit palette's) or of 1.5 has no place in a byte's table.
-        let whole = b.stats.categories.is_some() || b.stats.count == 0;
+        // As [`plan`]: an index past 255 (a 16-bit palette's) or of 1.5 has no place in a byte's
+        // table. A raster not measured yet (no statistics) has its cells looked at instead.
+        let byte_index = |v: &f32| !r.is_valid(*v) || (v.fract() == 0.0 && (0.0..=255.0).contains(v));
+        let whole = b.stats.categories.is_some() || (b.stats.count == 0 && b.data.iter().all(byte_index));
         if band != 0 || !fits_bytes(r, 0) || !whole {
             return Err(err("a palette raster's indexes must be whole numbers from 0 to 255 to keep its colour table"));
         }
@@ -920,16 +922,24 @@ fn tile_samples(r: &Raster, plan: &Plan, lv: &Level, tx: u32, ty: u32) -> Vec<u8
                     plan.sample.convert_value(rescale_alpha(f64::from(*v), src_opaque, dst_opaque).0)
                 } else {
                     let out = plan.sample.convert_valid(*v);
-                    // An overview's mean can come to the no-data value the full image doesn't use:
-                    // it takes the next value instead, so the overview doesn't read as empty there.
-                    // (With alpha, alpha marks the empty pixels.)
+                    // On the typed path only (the default keeps its overviews as before): an
+                    // overview's mean can come to a no-data value fitted inside the full image's
+                    // range, so it takes the nearest value that reads back as another, and the
+                    // overview doesn't read as empty there. Classes are never averaged, and with
+                    // alpha, alpha marks the empty pixels.
                     match (plan.nodata, plan.sample.int_range()) {
-                        (Some(nd), Some((_, hi))) if lv.factor > 1 && plan.alpha.is_none() && out == nd => {
-                            if nd < hi {
-                                nd + 1.0
-                            } else {
-                                nd - 1.0
-                            }
+                        (Some(nd), Some((lo, hi)))
+                            if plan.scale_alpha && !plan.categorical && plan.alpha.is_none() && lv.factor > 1 && out == nd =>
+                        {
+                            let step = |dir: f64| {
+                                let mut v = nd + dir;
+                                while reads_equal(v, nd) && (lo..=hi).contains(&v) {
+                                    v += dir;
+                                }
+                                v
+                            };
+                            let up = step(1.0);
+                            if up <= hi && !reads_equal(up, nd) { up } else { step(-1.0) }
                         }
                         _ => out,
                     }
@@ -3287,6 +3297,16 @@ mod tests {
         let r = utm(2, 1, vec![vec![300.0, 255.0]], ColorHint::Palette(colors), "UInt16", None);
         let e = write_as(&r, 0, ExportOptions { data_type: Some(PixelType::UInt8), nodata: None }).unwrap_err();
         assert!(e.to_string().contains("whole numbers from 0 to 255"), "{e}");
+        // Not measured yet: its cells are looked at.
+        let colors = vec![[0, 0, 0, 255]; 301];
+        let u =
+            Raster::unmeasured("u", 2, 1, vec![vec![11.0, 300.0]], r.transform, r.crs, None, ColorHint::Palette(colors), "UInt8").unwrap();
+        let e = write_as(&u, 0, ExportOptions { data_type: Some(PixelType::UInt8), nodata: None }).unwrap_err();
+        assert!(e.to_string().contains("whole numbers from 0 to 255"), "{e}");
+        // Grey, alpha and a further band: alpha can't mark that band's empty cells, so refused.
+        let ga = utm(2, 1, vec![vec![1.0, 2.0], vec![255.0, 255.0], vec![f32::NAN, 3.0]], ColorHint::GrayAlpha, "UInt8", None);
+        let e = geotiff::write_all_as(&ga, ExportOptions { data_type: Some(PixelType::Float32), nodata: None }).unwrap_err();
+        assert!(e.to_string().contains("further bands"), "{e}");
         // NoData 1e300 doesn't fit Float32, and the values tried instead are all used.
         let r = utm(5, 1, vec![vec![-3.4e38, -9999.0, -1e38, 0.0, f32::NAN]], ColorHint::Gray, "Float32", Some(1e300));
         let (_, summary) = write_as(&r, 0, ExportOptions { data_type: Some(PixelType::Float32), nodata: None }).unwrap();
