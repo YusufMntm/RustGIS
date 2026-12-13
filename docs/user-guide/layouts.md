@@ -20,6 +20,10 @@ A name is an element's own within its layout, ignoring ASCII case: a new or dupl
 name is taken is numbered (`Text 2`), and a rename to a name in use is refused. The `element` of every
 `layout.*` command takes the ID or the name, `"element": "Title"`. A project saved with repeated names keeps
 them, and such a name asks for the ID. To visit a family of elements, filter `info`'s list by name.
+A command's `frame` takes a map frame's ID or its name too (`"frame": "Inset"`): a name no
+element of the layout has, an element that isn't a map frame, and a `frame` that is neither an ID
+nor text are refused, never read as the first map frame. An anchor's `frame` and an
+extent indicator's `of` still take the ID only.
 
 Layouts open as tabs next to the maps; while one is open, its groups lead the Publish tab:
 
@@ -380,8 +384,26 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   paper colour to match a coloured page.
 
 - **Map frames**: rectangle, circle and ellipse frames, or polygon and lasso frames drawn on the
-  page. The credits of a frame's tile layers are written inside its shape, their ends cut only
-  when they are wider than it. Each frame shows a map of the project at its own centre and
+  page. A frame can also take its shape from the polygons of a layer of its map, so a massif,
+  a basin or an island is drawn alone with its outline as the map's edge (#3457):
+  `layout.addFrame` or `layout.update` with `"shape": {"layer": "Massif", "where": "name =
+  'Caparaó'"}` (the `where` is optional; the layer's definition query applies too). The outline
+  is worked out each time the frame is drawn, so it follows a pan, a zoom, a new scale or bearing
+  and edits to the layer; holes are kept, and polygons that overlap are joined into one map,
+  though the border runs along each polygon's own edge. Polygons that reach past the frame are
+  cut to its box, and no border is drawn along the box there. Outside it
+  the page and the elements under the frame show through, and the frame's border runs along it.
+  The outline is thinned as a block diagram's cut is: rings narrower than its spacing are left
+  out, which is said when the shape is set, and it stops at 85.05° north and south. The frame's box
+  stays a rectangle for moving and aligning. A frame whose map has no polygon layer of that name
+  (or more than one), whose layer is read in place, whose filter doesn't read or picks no
+  polygon, whose polygons lie wholly outside it or can't all be placed, or that is on a globe, is
+  drawn as its rectangle, and that is said
+  ([`changed.frame-shape`](loss-codes.md#changed.frame-shape)). Removing the layer says which
+  layout elements named it, as it does for tables and charts, and renaming it renames it in the
+  shape. `"shape": "rectangle"` brings the
+  rectangle back. The credits of a frame's tile layers are written inside its shape, their ends
+  cut only when they are wider than it. Each frame shows a map of the project at its own centre and
   scale. Turn on **Pan/Zoom Map** (Map Frames group, or a frame's properties) to drag inside
   frames to pan their maps and turn the wheel to zoom them about the pointer; Esc turns it off.
   Without it, Shift-drag a frame to pan its map. Double-click a frame to match the map view, or
@@ -1503,9 +1525,9 @@ Use `layout.series` to set a page-name field and margin; for example, on the act
 layout.series={"layer":"Tracts","nameField":"GEOID","margin":0.1}
 ```
 
-Without `frame` (the frame's element id), the command uses the layout's first map frame, so
-name the frame when the series is on another one. Running `layout.series` again starts the series
-over at its first page. `nameField` supplies
+Without `frame` (the frame's element id or its name), the command uses the layout's first map
+frame, so name the frame when the series is on another one. Running `layout.series` again starts
+the series over at its first page. `nameField` supplies
 `{pageName}` in dynamic text; if omitted, it uses the index layer's label field, or the row number
 (starting at 1) when that field is unavailable or its value is null, empty or whitespace-only.
 Add a text element such as
