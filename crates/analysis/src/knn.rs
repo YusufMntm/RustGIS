@@ -93,7 +93,10 @@ impl<'a> FinitePoints<'a> {
 ///
 /// Borrows `points` with zero allocation when every point is already finite (the common case for
 /// callers such as `tools.rs` that have already filtered and reported bad features).
-pub(crate) fn filter_finite_points(points: &[(Coord, f64)]) -> Result<FinitePoints<'_>, String> {
+///
+/// A copy is refused before it is made when it alone is more than `budget` bytes; the caller
+/// counts it again with the index it builds.
+pub(crate) fn filter_finite_points(points: &[(Coord, f64)], budget: usize) -> Result<FinitePoints<'_>, String> {
     let mut bad_value = 0usize;
     let mut bad_place = 0usize;
     for (i, (p, v)) in points.iter().enumerate() {
@@ -111,6 +114,14 @@ pub(crate) fn filter_finite_points(points: &[(Coord, f64)]) -> Result<FinitePoin
         return Ok(FinitePoints { points: Cow::Borrowed(points), total, bad_value: 0, bad_place: 0 });
     }
     let kept = total.saturating_sub(bad_value.saturating_add(bad_place));
+    let bytes = kept.saturating_mul(std::mem::size_of::<(Coord, f64)>());
+    if bytes > budget {
+        return Err(format!(
+            "not enough memory to copy the {kept} finite points (needs about {} MiB, more than this computer's {} MiB scratch budget); filter or clip the points first",
+            bytes.div_ceil(1 << 20),
+            budget / (1 << 20),
+        ));
+    }
     let mut filtered = Vec::new();
     filtered.try_reserve_exact(kept).map_err(|_| format!("not enough memory to filter {total} points"))?;
     for (i, &(p, v)) in points.iter().enumerate() {
@@ -574,7 +585,7 @@ mod tests {
     #[test]
     fn filter_finite_borrows_clean_and_counts_non_finite() {
         let clean = vec![(Coord::new(0.0, 1.0), 2.0), (Coord::new(3.0, 4.0), 5.0)];
-        let got = filter_finite_points(&clean).unwrap();
+        let got = filter_finite_points(&clean, usize::MAX).unwrap();
         assert!(matches!(got.points, Cow::Borrowed(_)));
         assert_eq!((got.bad_value, got.bad_place), (0, 0));
         assert!(got.left_out_summary().is_none());
@@ -587,11 +598,15 @@ mod tests {
             (Coord::new(f64::NAN, f64::NAN), f64::NEG_INFINITY),
             (Coord::new(5.0, 6.0), 7.0),
         ];
-        let got = filter_finite_points(&dirty).unwrap();
+        let got = filter_finite_points(&dirty, usize::MAX).unwrap();
         assert!(matches!(got.points, Cow::Owned(_)));
         assert_eq!(got.points.len(), 2);
         assert_eq!(got.bad_value, 2);
         assert_eq!(got.bad_place, 2);
         assert!(got.left_out_summary().is_some());
+        // Refused before the copy is made when it alone passes the budget.
+        let err = filter_finite_points(&dirty, 2 * std::mem::size_of::<(Coord, f64)>() - 1).err().unwrap_or_default();
+        assert!(err.contains("not enough memory to copy the 2 finite points"), "{err}");
+        assert!(filter_finite_points(&clean, 0).is_ok(), "a clean input is borrowed, not copied");
     }
 }

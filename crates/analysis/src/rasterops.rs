@@ -1338,7 +1338,7 @@ fn idw_on(
     name: &str,
     crs: Crs,
 ) -> Result<Raster, String> {
-    let finite = crate::knn::filter_finite_points(points)?;
+    let finite = crate::knn::filter_finite_points(points, crate::parallel::scratch_budget())?;
     let points: &[(Coord, f64)] = &finite.points;
     if points.len() < 2 {
         return Err(match finite.left_out_summary() {
