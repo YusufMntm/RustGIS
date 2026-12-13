@@ -501,9 +501,15 @@ fn mosaic_coverage(
     crs: super::Crs,
     notes: &mut Notes,
 ) -> Result<Raster> {
-    let tile_anc = read_tile_ancillary(conn, table_name)?;
-    let has_id = !tile_anc.is_empty() && table_has_column(conn, table_name, "id")?;
-    let any_tile_scaled = tile_anc.values().any(|&(s, o)| s != 1.0 || o != 0.0);
+    // Only the rows of the tiles read are kept: a large pyramid's ancillary table isn't held.
+    let has_id = table_has_column(conn, table_name, "id")?;
+    let (tile_anc, any_tile_scaled) = if has_id {
+        let anc = read_tile_ancillary(conn, table_name, matrix, win)?;
+        let scaled = anc.values().any(|&(s, o)| s != 1.0 || o != 0.0);
+        (anc, scaled)
+    } else {
+        (HashMap::new(), any_tile_scaling(conn, table_name)?)
+    };
     // A float coverage's samples are its values: OGC 17-066r1 has its scale and offset be 1 and
     // 0, and GDAL applies them to integer coverages only. Any others a file gives are said.
     let float = cov.datatype == CoverageDatatype::Float;
@@ -557,6 +563,8 @@ fn mosaic_coverage(
     let mut decoded = 0u64;
     let mut overflowed = 0u64;
     let mut rounded = 0u64;
+    // Values kept (not no-data, not past the range of 32-bit floats).
+    let mut kept = 0u64;
     let img_limits = image_limits(matrix.tile_width, matrix.tile_height);
     let tiff_limits = tiff_limits(matrix.tile_width, matrix.tile_height);
 
@@ -630,6 +638,7 @@ fn mosaic_coverage(
                             *slot = f32::NAN;
                         } else {
                             rounded += u64::from(f64::from(f) != scaled);
+                            kept += 1;
                             *slot = f;
                         }
                     }
@@ -665,6 +674,7 @@ fn mosaic_coverage(
                             *slot = f32::NAN;
                         } else {
                             rounded += u64::from(f64::from(f) != value);
+                            kept += 1;
                             *slot = f;
                         }
                     }
@@ -684,6 +694,11 @@ fn mosaic_coverage(
     }
     if broken > 0 {
         notes.push(Note::loss(LossCode::DroppedValue, format!("{broken} tile(s) couldn't be read and were left empty")));
+    }
+    if overflowed > 0 && kept == 0 {
+        return Err(DataError::Format(format!(
+            "GeoPackage: all {overflowed} value(s) of '{table_name}' scale past the range of 32-bit floats"
+        )));
     }
     if overflowed > 0 {
         notes.push(Note::loss(
@@ -855,12 +870,14 @@ fn read_coverage_ancillary(conn: &Connection, table_name: &str) -> Result<Covera
                     Ok(ValueRef::Text(t)) => Some(String::from_utf8_lossy(t).into_owned()),
                     _ => None,
                 };
+                // A number, none (null or no such column), or `Err` for text or bytes that aren't one.
                 let real = |col: &str| match r.get_ref(col) {
-                    Ok(ValueRef::Real(x)) => Some(x),
-                    Ok(ValueRef::Integer(i)) => Some(i as f64),
-                    _ => None,
+                    Ok(ValueRef::Real(x)) => Ok(Some(x)),
+                    Ok(ValueRef::Integer(i)) => Ok(Some(i as f64)),
+                    Ok(ValueRef::Text(_) | ValueRef::Blob(_)) => Err(col.to_string()),
+                    Ok(ValueRef::Null) | Err(_) => Ok(None),
                 };
-                Ok((text("datatype"), real("scale"), real("offset"), real("data_null"), text("grid_cell_encoding")))
+                Ok((text("datatype"), real("scale"), real("offset"), real("data_null").ok().flatten(), text("grid_cell_encoding")))
             },
         )
         .map_err(|e| DataError::Format(format!("GeoPackage: missing coverage metadata for '{table_name}': {e}")))?;
@@ -875,8 +892,9 @@ fn read_coverage_ancillary(conn: &Connection, table_name: &str) -> Result<Covera
             )));
         }
     };
-    let scale = row.1.unwrap_or(1.0);
-    let offset = row.2.unwrap_or(0.0);
+    let not_a_number = |col: String| DataError::Format(format!("GeoPackage: the coverage {col} of '{table_name}' isn't a number"));
+    let scale = row.1.map_err(not_a_number)?.unwrap_or(1.0);
+    let offset = row.2.map_err(not_a_number)?.unwrap_or(0.0);
     if !scale.is_finite() || scale == 0.0 || !offset.is_finite() {
         return Err(DataError::Format(format!("GeoPackage: invalid coverage scale/offset ({scale}, {offset}) for '{table_name}'")));
     }
@@ -885,15 +903,35 @@ fn read_coverage_ancillary(conn: &Connection, table_name: &str) -> Result<Covera
     Ok(CoverageAncillary { datatype, scale, offset, data_null, grid_cell_encoding })
 }
 
-fn read_tile_ancillary(conn: &Connection, table_name: &str) -> Result<HashMap<i64, (f64, f64)>> {
+/// Whether any gpkg_2d_gridded_tile_ancillary row of `table_name` gives a scale or offset other
+/// than 1 and 0, for a tile table with no `id` to match the rows by.
+fn any_tile_scaling(conn: &Connection, table_name: &str) -> Result<bool> {
+    if !has_table(conn, "gpkg_2d_gridded_tile_ancillary")? {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM gpkg_2d_gridded_tile_ancillary WHERE lower(tpudt_name) = lower(?1) \
+         AND (coalesce(scale, 1.0) <> 1.0 OR coalesce(offset, 0.0) <> 0.0))",
+        [table_name],
+        |r| r.get(0),
+    )
+    .map_err(err)
+}
+
+/// The per-tile scale and offset of the tiles `win` reads at `matrix`'s zoom, by tile `id`.
+fn read_tile_ancillary(conn: &Connection, table_name: &str, matrix: TileMatrix, win: PixelWindow) -> Result<HashMap<i64, (f64, f64)>> {
     if !has_table(conn, "gpkg_2d_gridded_tile_ancillary")? {
         return Ok(HashMap::new());
     }
-    let mut st = conn
-        .prepare("SELECT tpudt_id, scale, offset FROM gpkg_2d_gridded_tile_ancillary WHERE lower(tpudt_name) = lower(?1)")
-        .map_err(err)?;
+    let (c0, c1, r0, r1) = tile_range(matrix, win);
+    let sql = format!(
+        "SELECT a.tpudt_id, a.scale, a.offset FROM gpkg_2d_gridded_tile_ancillary a JOIN {} t ON t.id = a.tpudt_id \
+         WHERE lower(a.tpudt_name) = lower(?1) AND t.zoom_level = ?2 AND t.tile_column BETWEEN ?3 AND ?4 AND t.tile_row BETWEEN ?5 AND ?6",
+        quote(table_name)
+    );
+    let mut st = conn.prepare(&sql).map_err(err)?;
     let rows = st
-        .query_map([table_name], |r| {
+        .query_map(rusqlite::params![table_name, matrix.zoom_level, c0, c1, r0, r1], |r| {
             let id: i64 = r.get(0)?;
             let scale = match r.get_ref(1) {
                 Ok(ValueRef::Real(x)) => x,
@@ -1513,6 +1551,22 @@ mod tests {
         let r = read_path(&clean, Some("c")).unwrap();
         assert_eq!(r.value(0, 0, 0), Some(8.0));
         assert!(r.lost.is_empty(), "{:?}", r.lost);
+    }
+
+    #[test]
+    fn unusable_coverage_scaling_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // Every value past the range of 32-bit floats once scaled: no value is left.
+        let huge = dir.path().join("huge_scale.gpkg");
+        write_int_coverage(&huge, &[1; 16], 1e39, None, true);
+        assert!(read_path(&huge, Some("c")).is_err_and(|e| e.to_string().contains("all 16 value(s)")));
+        // A scale stored as text that isn't a number.
+        let text = dir.path().join("text_scale.gpkg");
+        write_int_coverage(&text, &[1; 16], 1.0, None, true);
+        let conn = Connection::open(&text).unwrap();
+        conn.execute("UPDATE gpkg_2d_gridded_coverage_ancillary SET scale = '2x'", []).unwrap();
+        drop(conn);
+        assert!(read_path(&text, Some("c")).is_err_and(|e| e.to_string().contains("scale")));
     }
 
     #[test]
