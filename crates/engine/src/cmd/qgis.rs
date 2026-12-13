@@ -272,6 +272,8 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
         match set {
             Err(e) => {
                 projected = false;
+                // The project system's own datum note (`crs_note`) is left unsaid here: the map
+                // isn't drawn in that system, and its layers say their own.
                 // Web Mercator, as said, whatever projection a new map starts in.
                 let _ = s.run_part("map.projection", &json!({"type": "mercator"}));
                 report.lost(
@@ -1264,7 +1266,12 @@ fn add_annotations(
             } else {
                 format!("its {} annotations", layer.annotations.len())
             };
-            report.skipped(name, format!("{what}, in a coordinate system RustGIS can't read ({e})"));
+            report.lost(
+                name,
+                NoteKind::Skipped,
+                LossCode::DroppedFeature,
+                format!("{what}, in a coordinate system RustGIS can't read ({e})"),
+            );
             None
         }
         None if layer.annotations.is_empty() => None,
@@ -1275,8 +1282,18 @@ fn add_annotations(
                 format!("its {} annotations", layer.annotations.len())
             };
             match layer.crs_error.as_deref() {
-                Some(err) => report.skipped(name, format!("{what}, in a coordinate system RustGIS can't read ({err})")),
-                None => report.skipped(name, format!("{what}, in a coordinate system neither the layer nor the project names")),
+                Some(err) => report.lost(
+                    name,
+                    NoteKind::Skipped,
+                    LossCode::DroppedFeature,
+                    format!("{what}, in a coordinate system RustGIS can't read ({err})"),
+                ),
+                None => report.lost(
+                    name,
+                    NoteKind::Skipped,
+                    LossCode::DroppedFeature,
+                    format!("{what}, in a coordinate system neither the layer nor the project names"),
+                ),
             }
             None
         }
@@ -4073,6 +4090,27 @@ mod tests {
         let added = s_rel.map().layer_by_name("UncPics").unwrap();
         assert_eq!(added.dataset.features.len(), 1, "{:?}", rel_report.notes);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Annotations dropped because no coordinate system places them are a coded loss
+    /// (`dropped.feature`), so `--strict`, Python and MCP see them; placed ones give none.
+    #[test]
+    fn annotations_with_no_usable_system_are_a_coded_drop() {
+        let item = r#"<item type="pointtext" text="Hi" x="8" y="60"/>"#;
+        let drop_code = LossCode::DroppedFeature.spec().id;
+        for (srs, dropped) in [
+            ("", true),
+            ("<srs><spatialrefsys><authid>USER:1</authid><wkt>NOT WKT[</wkt></spatialrefsys></srs>", true),
+            ("<srs><spatialrefsys><authid>EPSG:4326</authid></spatialrefsys></srs>", false),
+        ] {
+            let qgs = format!(
+                r#"<qgis><projectlayers><maplayer type="annotation"><id>a</id><layername>N</layername>{srs}<items>{item}</items></maplayer></projectlayers></qgis>"#
+            );
+            let mut s = Session::new(crate::Project::default());
+            let out = s.run("project.importQgis", &json!({"text": qgs})).unwrap();
+            let coded = out["notes"].as_array().unwrap().iter().any(|n| n["layer"] == "N" && n["loss"] == drop_code);
+            assert_eq!(coded, dropped, "{srs}: {out}");
+        }
     }
 
     /// Issue #3527: QGIS projects with QGIS-local (`USER:…`) or blank authority codes resolve
