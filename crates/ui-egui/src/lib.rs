@@ -9234,6 +9234,7 @@ impl RustGisApp {
         // layout's window, which draws that pane beside the sheet while the layout is in it.
         layoutview::save_drafts(self);
         layoutview::release(self, &ctx);
+        workspacepanes::end_frame(self, &ctx);
         detach::end_frame(self, &ctx);
         mapview::confirm_delete(self, &ctx);
         autosave::offer(self, &ctx);
@@ -10429,6 +10430,9 @@ mod record_tests {
             "layout.frameZoom",
             "report.update",
             "share.replaceWebLayer",
+            // The layer selection, as layer.paste's destination: the Layers pane's menus name the
+            // layers they paste on.
+            "layer.pasteSymbology",
         ];
         let mut app = RustGisApp::with_sample();
         // A raster too, for the commands that need one active (a 2×2 ASCII grid).
