@@ -11682,6 +11682,18 @@ mod tests {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod geodatabase_tests {
     use super::LiveTable;
+
+    /// A folder removed when dropped. Kept here rather than in each test, so the CI script that
+    /// finds `test_runs()` callers sees each test function as the caller.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct Dir(std::path::PathBuf);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
     use rustgis_data::source::geodatabase::{Item, ItemKind, Versioning};
     use rustgis_data::source::sqlserver::{GdbListing, Table};
 
@@ -12148,12 +12160,6 @@ mod geodatabase_tests {
         use crate::Session;
         use rustgis_data::raster::gdal::{FileGdbStatus, filegdb_status};
         use serde_json::json;
-        struct Dir(std::path::PathBuf);
-        impl Drop for Dir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
         let dir = Dir(std::env::temp_dir().join(format!("rustgis-gdb-raster-only-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir.0);
         let gdb = dir.0.join("int8.gdb");
@@ -12245,12 +12251,6 @@ mod geodatabase_tests {
         use crate::Session;
         use rustgis_data::raster::gdal::{FileGdbStatus, filegdb_status};
         use serde_json::json;
-        struct Dir(std::path::PathBuf);
-        impl Drop for Dir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
         let dir = Dir(std::env::temp_dir().join(format!("rustgis-gdb-raster-mixed-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir.0);
         let gdb = dir.0.join("tsunami.gdb");
@@ -12334,12 +12334,6 @@ mod geodatabase_tests {
         use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
         use rustgis_map::raster::RasterLayer;
         use serde_json::json;
-        struct Dir(std::path::PathBuf);
-        impl Drop for Dir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
         let dir = Dir(std::env::temp_dir().join(format!("rustgis-gdb-raster-reopen-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir.0);
         let gdb = dir.0.join("int8.gdb");
@@ -12406,12 +12400,6 @@ mod geodatabase_tests {
         use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
         use serde_json::json;
         use std::collections::HashMap;
-        struct Dir(std::path::PathBuf);
-        impl Drop for Dir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
         let dir = Dir(std::env::temp_dir().join(format!("rustgis-gdb-raster-loss-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir.0);
         let mixed = dir.0.join("mixed.gdb");
@@ -12561,12 +12549,6 @@ mod geodatabase_tests {
         use crate::Session;
         use rustgis_analysis::control::Control;
         use serde_json::json;
-        struct Dir(std::path::PathBuf);
-        impl Drop for Dir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
         let dir = Dir(std::env::temp_dir().join(format!("rustgis-gdb-raster-ahead-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir.0);
 
@@ -12649,14 +12631,11 @@ mod geodatabase_tests {
         use rustgis_data::loss::LossCode;
         use rustgis_data::raster::gdal::{FileGdbStatus, filegdb_status};
         use serde_json::json;
-        if filegdb_status().unwrap() != FileGdbStatus::Ready {
+        let status = filegdb_status().unwrap();
+        if status != FileGdbStatus::Ready {
+            // Only a missing GDAL skips: with RUSTGIS_REQUIRE_GDAL set, one older than 3.7 fails.
+            assert!(std::env::var_os("RUSTGIS_REQUIRE_GDAL").is_none(), "GDAL 3.7+ is required: {status:?}");
             return;
-        }
-        struct Dir(std::path::PathBuf);
-        impl Drop for Dir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
         }
         let dir = Dir(std::env::temp_dir().join(format!("rustgis-gdb-raster-ready-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir.0);
