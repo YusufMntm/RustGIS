@@ -18,6 +18,10 @@ const PER_SEG_SCRATCH: usize = std::mem::size_of::<UniqSeg>() + 192;
 /// Work units charged to [`crate::control::Pace`] per segment or candidate check inside a group.
 const SEG_PACE_WORK: usize = crate::control::PACE_WORK / 4096;
 
+/// Most segment pairs one group's overlap search compares. Past it (segments whose extents all
+/// meet, too many for the extent grid) the group is refused rather than compared pair by pair.
+const MAX_PAIR_CHECKS: u64 = 1 << 28;
+
 /// One unique canonical segment kept from a group's input lines.
 struct UniqSeg {
     /// Index of the input line part this segment came from, so surviving consecutive pieces of one
@@ -39,6 +43,9 @@ struct GroupDissolve {
     dropped_pieces: usize,
     dropped_m: f64,
     unplaced_dropped: usize,
+    /// Slanted segment pairs too far from 0, too near it or too close together for the exact
+    /// collinear test: kept apart, so any overlap between them is counted twice.
+    untested_pairs: usize,
 }
 
 /// Dissolves a polyline dataset using the default retained-memory budget (`max_buffer_bytes`).
@@ -54,21 +61,29 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
     let unsplit = p.get("unsplit").and_then(Json::as_bool).unwrap_or(false);
     let (requests, separator) = summary_requests(ds, p)?;
     let mut fields = match fi.and_then(|i| ds.fields.get(i)) {
-        Some(f) => vec![f.clone(), Field::new("count", FieldType::Integer), Field::new("length_km", FieldType::Double)],
+        Some(f) => {
+            // The key keeps its name: one that is also a field Dissolve adds would hide it.
+            if let Some(taken) = ["count", "length_km"].into_iter().find(|n| f.name.eq_ignore_ascii_case(n)) {
+                return Err(format!("the output would have two fields named '{taken}'"));
+            }
+            vec![f.clone(), Field::new("count", FieldType::Integer), Field::new("length_km", FieldType::Double)]
+        }
         None => vec![Field::new("count", FieldType::Integer), Field::new("length_km", FieldType::Double)],
     };
     let added = statistic_fields(ds, &requests, false, &fields)?;
     let first_added = fields.len();
     fields.extend(added);
 
-    // Convert coordinates to longitude/latitude for WGS 84 geodesic length measurement, matching
-    // Calculate Geometry Attributes.
-    let to = if inp.work_crs() != Crs::LonLat { inp.work_crs().to(Crs::LonLat)? } else { ds.lonlat_conversion()? };
+    // Convert the layer's own coordinates to longitude/latitude for WGS 84 geodesic length
+    // measurement, as Calculate Geometry Attributes does.
+    let to = ds.lonlat_conversion()?;
 
     // Group row indices by dissolve field value without copying input geometries.
     let mut groups: Vec<(Value, Vec<usize>)> = Vec::new();
     let mut index: HashMap<crate::stats::KeyPart<'_>, usize> = HashMap::new();
     let mut not_lines = 0usize;
+    // Each group's key is kept for its output row: charged to the budget as it is copied.
+    let mut retained_bytes = 0usize;
     let input_rows = each_once(rows(inp, p, "input", ds));
     crate::control::begin(input_rows.len());
     let mut pace = crate::control::Pace::default();
@@ -89,6 +104,11 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
         match part.as_ref().and_then(|k| index.get(k)).and_then(|&g| groups.get_mut(g)) {
             Some(g) => g.1.push(r),
             None => {
+                let key_bytes = std::mem::size_of::<(Value, Vec<usize>)>() + if let Value::Text(t) = value { t.len() } else { 0 };
+                retained_bytes = retained_bytes.saturating_add(key_bytes);
+                if retained_bytes > budget {
+                    return Err(memory_budget_error(retained_bytes, budget));
+                }
                 if let Some(k) = part {
                     index.insert(k, groups.len());
                 }
@@ -107,7 +127,7 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
     let mut dropped_pieces = 0usize;
     let mut dropped_m = 0.0f64;
     let mut unplaced_dropped = 0usize;
-    let mut retained_bytes = 0usize;
+    let mut untested_pairs = 0usize;
 
     crate::control::begin(groups.len());
     for (done, (key, mut records)) in groups.into_iter().enumerate() {
@@ -119,6 +139,7 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
         dropped_pieces = dropped_pieces.saturating_add(dissolved.dropped_pieces);
         dropped_m += dissolved.dropped_m;
         unplaced_dropped = unplaced_dropped.saturating_add(dissolved.unplaced_dropped);
+        untested_pairs = untested_pairs.saturating_add(dissolved.untested_pairs);
 
         let geom_bytes = line_parts_bytes(&dissolved.parts);
         retained_bytes = retained_bytes.saturating_add(geom_bytes);
@@ -131,7 +152,7 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
             (None, Value::Float(0.0))
         } else {
             let g = Geometry::Line(dissolved.parts);
-            let len = match geodesic_line_length_m(&to, &g) {
+            let len = match geodesic_line_length_m(&to, &g, &mut pace)? {
                 Some(m) => Value::Float(m / 1e3),
                 None => {
                     unplaced += 1;
@@ -167,6 +188,11 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
             String::new()
         };
         messages.push(format!("Dissolve: dropped {len_text} of repeated segments ({dropped_pieces} repeated piece(s)){suffix}"));
+    }
+    if untested_pairs > 0 {
+        messages.push(format!(
+            "Dissolve: {untested_pairs} pair(s) of slanted segments have coordinates too large, too small or too close together to test exactly for overlap, so they were kept apart and any length they share is counted twice"
+        ));
     }
     if !requests.is_empty() {
         messages.push(
@@ -241,12 +267,13 @@ fn valid_line_paced(g: &Geometry, pace: &mut crate::control::Pace) -> Result<boo
 /// adaptive orientation predicate (`RobustKernel::orient2d`: J. R. Shewchuk, "Adaptive precision
 /// floating-point arithmetic and fast robust geometric predicates", Discrete & Computational
 /// Geometry 18(3), 1997, 305–363), guarded against overflow and underflow by [`EXACT_SPAN`].
-fn exact_collinear(a: Coord, b: Coord, c: Coord) -> bool {
+/// `None` when the coordinates are outside that guard, so the test can't be made.
+fn exact_collinear(a: Coord, b: Coord, c: Coord) -> Option<bool> {
     if c == a || c == b {
-        return true;
+        return Some(true);
     }
     if (a.x == b.x && b.x == c.x) || (a.y == b.y && b.y == c.y) {
-        return true;
+        return Some(true);
     }
     let sized = |v: f64| v == 0.0 || (1.0 / EXACT_SPAN..=EXACT_SPAN).contains(&v.abs());
     let small = |p: Coord| sized(p.x) && sized(p.y);
@@ -256,11 +283,11 @@ fn exact_collinear(a: Coord, b: Coord, c: Coord) -> bool {
         && small(c)
         && [(a.x, b.x), (a.x, c.x), (b.x, c.x), (a.y, b.y), (a.y, c.y), (b.y, c.y)].iter().all(|&(u, v)| apart(u, v));
     if !exact {
-        return false;
+        return None;
     }
     use geo::kernels::{Kernel, Orientation, RobustKernel};
     let g = |p: Coord| geo::Coord { x: p.x, y: p.y };
-    RobustKernel::orient2d(g(a), g(b), g(c)) == Orientation::Collinear
+    Some(RobustKernel::orient2d(g(a), g(b), g(c)) == Orientation::Collinear)
 }
 
 /// Exact, tolerance-free collinear overlap test on two canonicalized segments (`a0 < a1`,
@@ -272,51 +299,73 @@ fn exact_collinear(a: Coord, b: Coord, c: Coord) -> bool {
 /// 2. Both endpoints of `b` lie on the exact infinite line through `(a0, a1)` — checked directly
 ///    by coordinate equality for vertical/horizontal segments (exact at any coordinate size), and
 ///    by [`exact_collinear`] (Shewchuk's exact adaptive `orient2d` within [`EXACT_SPAN`]) for
-///    slanted segments.
-fn segments_collinear_overlap(a0: Coord, a1: Coord, b0: Coord, b1: Coord) -> bool {
+///    slanted segments; `None` when that test can't be made.
+fn segments_collinear_overlap(a0: Coord, a1: Coord, b0: Coord, b1: Coord) -> Option<bool> {
     if a0 == b0 && a1 == b1 {
-        return true;
+        return Some(true);
     }
     let a_vert = a0.x == a1.x;
     let b_vert = b0.x == b1.x;
     if a_vert || b_vert {
-        return a_vert && b_vert && a0.x == b0.x && a0.y.max(b0.y) < a1.y.min(b1.y);
+        return Some(a_vert && b_vert && a0.x == b0.x && a0.y.max(b0.y) < a1.y.min(b1.y));
     }
     let a_horiz = a0.y == a1.y;
     let b_horiz = b0.y == b1.y;
     if a_horiz || b_horiz {
-        return a_horiz && b_horiz && a0.y == b0.y && a0.x.max(b0.x) < a1.x.min(b1.x);
+        return Some(a_horiz && b_horiz && a0.y == b0.y && a0.x.max(b0.x) < a1.x.min(b1.x));
     }
     // Slanted segments must slope in the same vertical direction and strictly overlap in both axes.
     if (a1.y > a0.y) != (b1.y > b0.y) {
-        return false;
+        return Some(false);
     }
     if a0.x.max(b0.x) >= a1.x.min(b1.x) {
-        return false;
+        return Some(false);
     }
     let ay_lo = a0.y.min(a1.y);
     let ay_hi = a0.y.max(a1.y);
     let by_lo = b0.y.min(b1.y);
     let by_hi = b0.y.max(b1.y);
     if ay_lo.max(by_lo) >= ay_hi.min(by_hi) {
-        return false;
+        return Some(false);
     }
-    exact_collinear(a0, a1, b0) && exact_collinear(a0, a1, b1)
+    match exact_collinear(a0, a1, b0)? {
+        false => Some(false),
+        true => exact_collinear(a0, a1, b1),
+    }
 }
 
 /// Geodesic length in metres of a `Geometry::Line` on the WGS 84 ellipsoid, matching Calculate
-/// Geometry Attributes. Returns `None` if any vertex has no valid longitude/latitude.
-fn geodesic_line_length_m(to: &rustgis_data::raster::Reprojection, g: &Geometry) -> Option<f64> {
+/// Geometry Attributes (each part's segments summed in order). `Ok(None)` if any vertex has no
+/// valid longitude/latitude. Cancel is looked at between chunks of segments; the conversion to
+/// longitude/latitude is one step without a look.
+fn geodesic_line_length_m(
+    to: &rustgis_data::raster::Reprojection,
+    g: &Geometry,
+    pace: &mut crate::control::Pace,
+) -> Result<Option<f64>, String> {
     use geo::{Geodesic, Length};
-    let lonlat = Dataset::converted_to_lonlat(to, g).filter(|g| {
+    let Some(lonlat) = Dataset::converted_to_lonlat(to, g).filter(|g| {
         let mut placed = true;
         g.for_each_coord(|c| placed &= !(c.is_finite() && c.y.abs() > 90.0));
         placed
-    })?;
-    Some(match &*lonlat {
-        Geometry::Line(parts) => parts.iter().map(|p| Geodesic.length(&lonlat_line(p))).sum::<f64>(),
-        _ => 0.0,
-    })
+    }) else {
+        return Ok(None);
+    };
+    let Geometry::Line(parts) = &*lonlat else { return Ok(Some(0.0)) };
+    let mut total = 0.0f64;
+    for part in parts {
+        let mut length = 0.0f64;
+        for (k, w) in part.windows(2).enumerate() {
+            if k % crate::control::COORD_PACE_CHUNK == 0 && pace.stop(crate::control::COORD_PACE_CHUNK) {
+                return Err(crate::control::Cancelled.into());
+            }
+            if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
+                length += Geodesic.length(&geo::Line::new(geo::Coord { x: a.x, y: a.y }, geo::Coord { x: b.x, y: b.y }));
+            }
+        }
+        total += length;
+    }
+    Ok(Some(total))
 }
 
 /// Geodesic length in metres of one segment `(a, b)` on the WGS 84 ellipsoid, matching Calculate
@@ -448,6 +497,7 @@ fn dissolve_group(
     let mut dropped_pieces = 0usize;
     let mut dropped_m = 0.0f64;
     let mut unplaced_dropped = 0usize;
+    let mut untested_pairs = 0usize;
 
     // Pass 1: extract non-degenerate segments, dropping exact and reversed duplicates immediately.
     for &r in records {
@@ -490,7 +540,7 @@ fn dissolve_group(
     drop(seen_exact);
 
     if uniq.is_empty() {
-        return Ok(GroupDissolve { parts: Vec::new(), dropped_pieces, dropped_m, unplaced_dropped });
+        return Ok(GroupDissolve { parts: Vec::new(), dropped_pieces, dropped_m, unplaced_dropped, untested_pairs });
     }
 
     // Pass 2: find collinear overlapping components among unique segments via ExtentIndex.
@@ -519,12 +569,20 @@ fn dissolve_group(
 
         let mut uf = UnionFind::try_new(uniq.len()).map_err(|e| format!("Dissolve: not enough memory for overlap graph: {e}"))?;
         let mut candidates = Vec::new();
+        let mut pair_checks = 0u64;
         for i in 0..uniq.len() {
             if pace.stop(SEG_PACE_WORK) {
                 return Err(crate::control::Cancelled.into());
             }
             let Some(si) = uniq.get(i) else { break };
             spatial.candidates_into(&si.extent, &mut candidates);
+            pair_checks = pair_checks.saturating_add(candidates.len() as u64);
+            if pair_checks > MAX_PAIR_CHECKS {
+                return Err(format!(
+                    "Dissolve: a line group has {} segments whose extents overlap too widely to compare quickly; dissolve by a field or filter the features first",
+                    uniq.len()
+                ));
+            }
             for &j in &candidates {
                 if j <= i {
                     continue;
@@ -536,8 +594,12 @@ fn dissolve_group(
                     continue;
                 }
                 let Some(sj) = uniq.get(j) else { continue };
-                if si.extent.intersects(&sj.extent) && segments_collinear_overlap(si.lo, si.hi, sj.lo, sj.hi) {
-                    uf.union(i, j);
+                if si.extent.intersects(&sj.extent) {
+                    match segments_collinear_overlap(si.lo, si.hi, sj.lo, sj.hi) {
+                        Some(true) => uf.union(i, j),
+                        Some(false) => {}
+                        None => untested_pairs = untested_pairs.saturating_add(1),
+                    }
                 }
             }
         }
@@ -552,7 +614,8 @@ fn dissolve_group(
                 *slot = slot.saturating_add(1);
             }
         }
-        let mut multi_comps: HashMap<usize, Vec<usize>> = HashMap::new();
+        // Ordered by root, so the dropped length is summed in the same order on every run.
+        let mut multi_comps: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
         for i in 0..uniq.len() {
             let root = uf.find(i);
             if comp_sizes.get(root).copied().unwrap_or(0) > 1 {
@@ -621,7 +684,7 @@ fn dissolve_group(
         parts = geometry::unsplit_parts(&parts, "Dissolve", pace)?;
     }
 
-    Ok(GroupDissolve { parts, dropped_pieces, dropped_m, unplaced_dropped })
+    Ok(GroupDissolve { parts, dropped_pieces, dropped_m, unplaced_dropped, untested_pairs })
 }
 
 /// Resolves one connected component of collinear overlapping segments lying on one exact line:
@@ -693,11 +756,10 @@ fn resolve_collinear_component(
             if let Some(slot) = next_free.get_mut(e) {
                 *slot = e + 1;
             }
-            if let Some(last) = runs.last_mut().filter(|last| last.1 == e) {
-                last.1 = e + 1;
-            } else {
-                runs.push((e, e + 1));
-            }
+            // Each stretch between the component's endpoints is its own piece, so a vertex where
+            // another segment ends stays whichever segment holds the stretches: the measured
+            // length doesn't depend on the order of the records.
+            runs.push((e, e + 1));
             e = dsu_next(&mut next_free, e + 1);
         }
 
@@ -764,22 +826,77 @@ mod tests {
         ds
     }
 
+    /// A layer named `l` of lines (each a list of parts), all in group "A".
+    fn lines(parts: &[Vec<Vec<(f64, f64)>>]) -> Map {
+        let mut ds = Dataset::new("l", GeometryType::Polyline, vec![Field::new("grp", FieldType::Text)]);
+        for line in parts {
+            let g = Geometry::Line(line.iter().map(|p| p.iter().map(|&(x, y)| Coord::new(x, y)).collect()).collect());
+            ds.push(Some(g), vec![Value::Text("A".into())]);
+        }
+        Map(HashMap::from([("l".to_string(), ds)]))
+    }
+
+    fn dissolved(m: &Map, params: serde_json::Value) -> (Dataset, Vec<String>) {
+        let r = crate::run("dissolve", m, &params).unwrap();
+        match r.output {
+            Output::Layer(out) => (out, r.messages),
+            _ => panic!("expected layer"),
+        }
+    }
+
+    #[test]
+    fn dissolve_lines_length_does_not_depend_on_record_order() {
+        let long = vec![vec![(0.0, 60.0), (80.0, 60.0)]];
+        let (west, east) = (vec![vec![(0.0, 60.0), (40.0, 60.0)]], vec![vec![(40.0, 60.0), (80.0, 60.0)]]);
+        let km = |order: &[Vec<Vec<(f64, f64)>>]| {
+            let (out, _) = dissolved(&lines(order), serde_json::json!({"input": "l", "field": "grp"}));
+            out.value(0, 2).clone()
+        };
+        let long_first = km(&[long.clone(), west.clone(), east.clone()]);
+        assert!(matches!(long_first, Value::Float(v) if v > 4_000.0), "{long_first:?}");
+        assert_eq!(long_first, km(&[west, east, long]));
+    }
+
+    #[test]
+    fn dissolve_lines_unsplit_keeps_ends_on_another_part_s_vertex_apart() {
+        let m = lines(&[
+            vec![vec![(0.0, 0.0), (1.0, 0.0)]],
+            vec![vec![(1.0, 0.0), (2.0, 0.0)]],
+            vec![vec![(1.0, 1.0), (1.0, 0.0), (1.0, -1.0)]],
+        ]);
+        let (out, _) = dissolved(&m, serde_json::json!({"input": "l", "field": "grp", "unsplit": true}));
+        assert!(matches!(out.features.geometry(0), Some(Geometry::Line(parts)) if parts.len() == 3), "{:?}", out.features.geometry(0));
+    }
+
+    #[test]
+    fn dissolve_lines_refuses_a_key_named_as_an_added_field_and_says_untested_pairs() {
+        let mut ds = Dataset::new("l", GeometryType::Polyline, vec![Field::new("Length_km", FieldType::Text)]);
+        ds.push(Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 0.0)]])), vec![Value::Text("A".into())]);
+        let m = Map(HashMap::from([("l".to_string(), ds)]));
+        let err = crate::run("dissolve", &m, &serde_json::json!({"input": "l", "field": "Length_km"})).unwrap_err();
+        assert!(err.contains("two fields named 'length_km'"), "{err}");
+        // Slanted overlapping segments past the exact test's range are kept apart, and said.
+        let m = lines(&[vec![vec![(1e101, 1e101), (3e101, 3e101)]], vec![vec![(2e101, 2e101), (4e101, 4e101)]]]);
+        let (_, messages) = dissolved(&m, serde_json::json!({"input": "l", "field": "grp"}));
+        assert!(messages.iter().any(|t| t.contains("1 pair(s) of slanted segments")), "{messages:?}");
+    }
+
     #[test]
     fn dissolve_lines_exact_collinear_overlap_predicate() {
         let c = Coord::new;
         // Identical segments
-        assert!(segments_collinear_overlap(c(0.0, 0.0), c(10.0, 0.0), c(0.0, 0.0), c(10.0, 0.0)));
+        assert_eq!(segments_collinear_overlap(c(0.0, 0.0), c(10.0, 0.0), c(0.0, 0.0), c(10.0, 0.0)), Some(true));
         // Horizontal partial overlap vs touch
-        assert!(segments_collinear_overlap(c(0.0, 0.0), c(10.0, 0.0), c(4.0, 0.0), c(14.0, 0.0)));
-        assert!(!segments_collinear_overlap(c(0.0, 0.0), c(4.0, 0.0), c(4.0, 0.0), c(10.0, 0.0)));
+        assert_eq!(segments_collinear_overlap(c(0.0, 0.0), c(10.0, 0.0), c(4.0, 0.0), c(14.0, 0.0)), Some(true));
+        assert_eq!(segments_collinear_overlap(c(0.0, 0.0), c(4.0, 0.0), c(4.0, 0.0), c(10.0, 0.0)), Some(false));
         // Vertical partial overlap vs touch
-        assert!(segments_collinear_overlap(c(5.0, 0.0), c(5.0, 10.0), c(5.0, 4.0), c(5.0, 14.0)));
-        assert!(!segments_collinear_overlap(c(5.0, 0.0), c(5.0, 4.0), c(5.0, 4.0), c(5.0, 10.0)));
+        assert_eq!(segments_collinear_overlap(c(5.0, 0.0), c(5.0, 10.0), c(5.0, 4.0), c(5.0, 14.0)), Some(true));
+        assert_eq!(segments_collinear_overlap(c(5.0, 0.0), c(5.0, 4.0), c(5.0, 4.0), c(5.0, 10.0)), Some(false));
         // Slanted partial overlap vs touch vs crossing vs parallel
-        assert!(segments_collinear_overlap(c(0.0, 0.0), c(10.0, 10.0), c(4.0, 4.0), c(14.0, 14.0)));
-        assert!(!segments_collinear_overlap(c(0.0, 0.0), c(4.0, 4.0), c(4.0, 4.0), c(10.0, 10.0)));
-        assert!(!segments_collinear_overlap(c(0.0, 0.0), c(10.0, 10.0), c(0.0, 10.0), c(10.0, 0.0)));
-        assert!(!segments_collinear_overlap(c(0.0, 0.0), c(10.0, 10.0), c(0.0, 1.0), c(10.0, 11.0)));
+        assert_eq!(segments_collinear_overlap(c(0.0, 0.0), c(10.0, 10.0), c(4.0, 4.0), c(14.0, 14.0)), Some(true));
+        assert_eq!(segments_collinear_overlap(c(0.0, 0.0), c(4.0, 4.0), c(4.0, 4.0), c(10.0, 10.0)), Some(false));
+        assert_eq!(segments_collinear_overlap(c(0.0, 0.0), c(10.0, 10.0), c(0.0, 10.0), c(10.0, 0.0)), Some(false));
+        assert_eq!(segments_collinear_overlap(c(0.0, 0.0), c(10.0, 10.0), c(0.0, 1.0), c(10.0, 11.0)), Some(false));
     }
 
     #[test]

@@ -426,7 +426,20 @@ pub(super) fn unsplit_parts(parts: &[Vec<Coord>], tool: &str, pace: &mut crate::
         nodes.entry(endpoint(first)).or_default().push((id, false));
         nodes.entry(endpoint(last)).or_default().push((id, true));
     }
-    let joins = |c: &Coord| -> Option<&Vec<(usize, bool)>> { nodes.get(&endpoint(c)).filter(|incident| incident.len() == 2) };
+    // An end on another part's inner vertex meets that part's two edges there too: a branch.
+    let mut branches: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    for part in parts {
+        for chunk in part.get(1..part.len().saturating_sub(1)).unwrap_or(&[]).chunks(COORD_PACE_CHUNK) {
+            if pace.stop(chunk.len()) {
+                return Err(crate::control::Cancelled.into());
+            }
+            branches.extend(chunk.iter().map(endpoint).filter(|k| nodes.contains_key(k)));
+        }
+    }
+    let joins = |c: &Coord| -> Option<&Vec<(usize, bool)>> {
+        let key = endpoint(c);
+        nodes.get(&key).filter(|incident| incident.len() == 2 && !branches.contains(&key))
+    };
     let mut used = vec![false; parts.len()];
     let mut out = Vec::new();
     for cycles in [false, true] {
