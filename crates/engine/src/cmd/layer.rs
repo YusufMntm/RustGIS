@@ -3199,8 +3199,12 @@ fn link_choice(path: &str, tables: &[String]) -> Option<Value> {
     } else {
         // What is left to ask about is a source read in place ([`asks_link`]).
         let gpkg = lower.ends_with(".gpkg");
+        let feature_tables: Vec<String> = if gpkg { rustgis_data::source::layers(Path::new(path)).ok()? } else { tables.to_vec() };
+        if gpkg && feature_tables.is_empty() {
+            return None;
+        }
         let mut linked = false;
-        for table in tables.iter().map(|t| gpkg.then_some(t.as_str())) {
+        for table in feature_tables.iter().map(|t| gpkg.then_some(t.as_str())) {
             // Cancel (the chooser closed) is looked at between tables: an open may count its rows.
             rustgis_data::progress::check().ok()?;
             let src = rustgis_data::source::open_path(Path::new(path), table).ok()?;
@@ -4084,6 +4088,21 @@ fn listed_layers(s: &mut Session, p: &Value) -> CmdResult {
         return Ok(json!({"count": layers.len(), "layers": layers}));
     }
     if rustgis_data::source::is_source_name(path) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let layers = {
+            let mut layers = rustgis_data::source::layers(Path::new(path)).map_err(err)?;
+            if rustgis_data::raster::is_gpkg_name(path) {
+                let rasters = rustgis_data::raster::gpkg::list_tables(Path::new(path)).map_err(err)?;
+                for rt in rasters {
+                    if !layers.iter().any(|existing| existing.eq_ignore_ascii_case(&rt.table_name)) {
+                        layers.push(rt.table_name);
+                    }
+                }
+                layers.sort();
+            }
+            layers
+        };
+        #[cfg(target_arch = "wasm32")]
         let layers = rustgis_data::source::layers(Path::new(path)).map_err(err)?;
         return Ok(json!({"count": layers.len(), "layers": layers}));
     }
@@ -4283,27 +4302,87 @@ pub(crate) fn add_source_read(
     let mut skipped: Vec<String> = Vec::new();
     let mut total = None;
     let selected = ps(p, "layer").map(str::trim).filter(|t| !t.is_empty());
+    let is_gpkg = matches!(&origin, Origin::Path(path) | Origin::Bytes(path, _) if rustgis_data::raster::is_gpkg_name(path));
     // A desktop upload is copied once; inspection and opening share its SQLite connection.
     #[cfg(not(target_arch = "wasm32"))]
     let upload = match &origin {
-        Origin::Bytes(name, bytes) if name.to_ascii_lowercase().ends_with(".gpkg") && opened.is_none() => {
+        Origin::Bytes(name, bytes) if rustgis_data::raster::is_gpkg_name(name) && opened.is_none() => {
             Some(source::gpkg::GpkgUpload::new(bytes.as_slice()).map_err(err)?)
         }
         _ => None,
     };
+    // On desktop, when "layer" explicitly selects a GeoPackage raster table (or names neither a
+    // feature nor a raster table), handle it directly before opening a feature source.
+    #[cfg(not(target_arch = "wasm32"))]
+    if is_gpkg && let Some(wanted) = selected {
+        let (feature_tables, raster_tables) = match (&origin, &upload) {
+            (Origin::Path(path), _) => {
+                (source::layers(Path::new(path)).map_err(err)?, rustgis_data::raster::gpkg::list_tables(Path::new(path)).map_err(err)?)
+            }
+            (Origin::Bytes(_, _), Some(upload)) => (upload.feature_tables().map_err(err)?, upload.raster_tables().map_err(err)?),
+            (Origin::Bytes(_, bytes), None) => {
+                let u = source::gpkg::GpkgUpload::new(bytes.as_slice()).map_err(err)?;
+                (u.feature_tables().map_err(err)?, u.raster_tables().map_err(err)?)
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
+        if !feature_tables.iter().any(|t| t.eq_ignore_ascii_case(wanted)) {
+            if let Some(rt) = raster_tables.iter().find(|t| t.table_name.eq_ignore_ascii_case(wanted)) {
+                let (title, mut rl) = match (&origin, &upload) {
+                    (Origin::Path(path), _) => {
+                        let r = rustgis_data::raster::gpkg::read_path(Path::new(path), Some(&rt.table_name)).map_err(err)?;
+                        let title =
+                            ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| r.name.clone());
+                        let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| (*path).to_string());
+                        (title, rustgis_map::RasterLayer::from_path(r, full))
+                    }
+                    (Origin::Bytes(file_name, bytes), Some(upload)) => {
+                        let r = upload.read_raster(&rt.table_name).map_err(err)?;
+                        let title =
+                            ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| r.name.clone());
+                        (title, rustgis_map::RasterLayer::from_shared(r, (*file_name).to_string(), bytes.clone()))
+                    }
+                    (Origin::Bytes(file_name, bytes), None) => {
+                        let r = rustgis_data::raster::gpkg::read_bytes(bytes.as_slice(), Some(&rt.table_name)).map_err(err)?;
+                        let title =
+                            ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| r.name.clone());
+                        (title, rustgis_map::RasterLayer::from_shared(r, (*file_name).to_string(), bytes.clone()))
+                    }
+                    _ => return Err(format!("{label}: cannot read raster table '{}'", rt.table_name)),
+                };
+                rl.subdataset = Some(rt.table_name.clone());
+                return super::raster::add_file_raster(s, &title, rl, zoom, None);
+            }
+            let mut all_names: Vec<&str> =
+                feature_tables.iter().map(String::as_str).chain(raster_tables.iter().map(|r| r.table_name.as_str())).collect();
+            all_names.sort();
+            return Err(format!("{label}: no feature or raster table '{wanted}' (tables: {})", all_names.join(", ")));
+        }
+    }
+    // In the browser, refuse a "layer" naming a GeoPackage raster table with a clear message.
+    #[cfg(target_arch = "wasm32")]
+    if is_gpkg
+        && let Some(wanted) = selected
+        && let Origin::Bytes(_, bytes) = &origin
+    {
+        let raster_tables = source::gpkg_mem::raster_tables(source::Shared(bytes.clone())).map_err(err)?;
+        if raster_tables.iter().any(|t| t.eq_ignore_ascii_case(wanted)) {
+            return Err(format!("{label}: '{wanted}': {}", rustgis_data::raster::GPKG_RASTER_DESKTOP_ONLY));
+        }
+    }
     // Report unsupported contents for a whole-file add, not a deliberate table selection.
     let contents = match (&origin, selected.is_none()) {
         #[cfg(not(target_arch = "wasm32"))]
-        (Origin::Path(path), true) if path.to_ascii_lowercase().ends_with(".gpkg") => {
+        (Origin::Path(path), true) if rustgis_data::raster::is_gpkg_name(path) => {
             source::gpkg::unsupported_table_counts(Path::new(path)).map_err(err)?
         }
         #[cfg(not(target_arch = "wasm32"))]
-        (Origin::Bytes(name, bytes), true) if name.to_ascii_lowercase().ends_with(".gpkg") => match &upload {
+        (Origin::Bytes(name, bytes), true) if rustgis_data::raster::is_gpkg_name(name) => match &upload {
             Some(upload) => upload.unsupported_table_counts().map_err(err)?,
             None => source::gpkg::unsupported_table_counts_bytes(bytes.as_slice()).map_err(err)?,
         },
         #[cfg(target_arch = "wasm32")]
-        (Origin::Bytes(name, bytes), true) if name.to_ascii_lowercase().ends_with(".gpkg") => {
+        (Origin::Bytes(name, bytes), true) if rustgis_data::raster::is_gpkg_name(name) => {
             source::gpkg_mem::unsupported_table_counts(source::Shared(bytes.clone())).map_err(err)?
         }
         _ => Vec::new(),
@@ -4315,34 +4394,73 @@ pub(crate) fn add_source_read(
                 format!("{count} attribute-only table(s) not added: GeoPackage attribute tables are not supported")
             } else if kind == "features" {
                 format!("{count} feature table(s) not added: no geometry column is registered")
+            } else if kind == "tiles" || kind == "2d-gridded-coverage" {
+                format!("{count} {kind} table(s) not added: {}", rustgis_data::raster::GPKG_RASTER_DESKTOP_ONLY)
             } else {
                 format!("{count} {kind} table(s) not added: only GeoPackage feature tables are supported")
             }
         })
         .collect();
     let attribute_note = (!omitted.is_empty()).then(|| omitted.join("; "));
+    // On desktop, also collect raster tables for whole-file GeoPackage adds (within MAX_TABLES).
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut gpkg_raster_paths: Vec<String> = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut gpkg_raster_uploads: Vec<(String, rustgis_data::Result<rustgis_data::raster::Raster>)> = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut gpkg_bytes_has_features = true;
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(upload) = upload {
-        opened = Some(Box::new(upload.open(selected).map_err(|e| match &attribute_note {
-            Some(note) => format!("{}; {note}", err(e)),
-            None => err(e),
-        })?));
+        if selected.is_none() {
+            let feature_tables = upload.feature_tables().map_err(err)?;
+            let raster_tables = upload.raster_tables().map_err(err)?;
+            gpkg_bytes_has_features = !feature_tables.is_empty();
+            let used = usize::from(gpkg_bytes_has_features);
+            let room = MAX_TABLES.saturating_sub(used);
+            if raster_tables.len() > room {
+                total = Some(used + raster_tables.len());
+                skipped.extend(raster_tables.iter().skip(room).map(|r| r.table_name.clone()));
+            }
+            for rt in raster_tables.into_iter().take(room) {
+                let res = upload.read_raster(&rt.table_name);
+                gpkg_raster_uploads.push((rt.table_name, res));
+            }
+        }
+        if gpkg_bytes_has_features {
+            opened = Some(Box::new(upload.open(selected).map_err(|e| match &attribute_note {
+                Some(note) => format!("{}; {note}", err(e)),
+                None => err(e),
+            })?));
+        }
     }
     let tables: Vec<Option<String>> = match (selected, &origin) {
         (Some(t), _) => vec![Some(t.to_string())],
-        (None, Origin::Path(path)) if path.to_ascii_lowercase().ends_with(".gpkg") => {
-            let mut all = source::layers(Path::new(path)).map_err(err)?;
-            if all.len() > MAX_TABLES {
-                total = Some(all.len());
-                skipped = all.split_off(MAX_TABLES);
+        #[cfg(not(target_arch = "wasm32"))]
+        (None, Origin::Path(path)) if rustgis_data::raster::is_gpkg_name(path) => {
+            let mut feat = source::layers(Path::new(path)).map_err(err)?;
+            let rasters = rustgis_data::raster::gpkg::list_tables(Path::new(path)).map_err(err)?;
+            let all_count = feat.len() + rasters.len();
+            if all_count > MAX_TABLES {
+                total = Some(all_count);
             }
-            all.into_iter().map(Some).collect()
+            if feat.len() > MAX_TABLES {
+                skipped = feat.split_off(MAX_TABLES);
+                skipped.extend(rasters.into_iter().map(|r| r.table_name));
+            } else {
+                let room = MAX_TABLES - feat.len();
+                let mut r_iter = rasters.into_iter();
+                gpkg_raster_paths.extend(r_iter.by_ref().take(room).map(|rt| rt.table_name));
+                skipped.extend(r_iter.map(|r| r.table_name));
+            }
+            feat.into_iter().map(Some).collect()
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        (None, Origin::Bytes(name, _)) if rustgis_data::raster::is_gpkg_name(name) && !gpkg_bytes_has_features => Vec::new(),
         // In the browser an uploaded GeoPackage adds every table, listed by the pure-Rust reader.
         // The desktop adds the first feature table from one private SQLite copy shared with
         // inspection, reporting other tables through the source notes; files on disk add all.
         #[cfg(target_arch = "wasm32")]
-        (None, Origin::Bytes(name, bytes)) if name.to_ascii_lowercase().ends_with(".gpkg") => {
+        (None, Origin::Bytes(name, bytes)) if rustgis_data::raster::is_gpkg_name(name) => {
             let mut all = source::gpkg_mem::layers(source::Shared(bytes.clone())).map_err(err)?;
             if all.len() > MAX_TABLES {
                 total = Some(all.len());
@@ -4352,10 +4470,18 @@ pub(crate) fn add_source_read(
         }
         _ => vec![None],
     };
-    if tables.is_empty() {
+    #[cfg(not(target_arch = "wasm32"))]
+    let has_rasters = !gpkg_raster_paths.is_empty() || !gpkg_raster_uploads.is_empty();
+    #[cfg(target_arch = "wasm32")]
+    let has_rasters = false;
+    if tables.is_empty() && !has_rasters {
+        #[cfg(not(target_arch = "wasm32"))]
+        let noun = if is_gpkg { "no feature or raster tables" } else { "no feature tables" };
+        #[cfg(target_arch = "wasm32")]
+        let noun = "no feature tables";
         return Err(match &attribute_note {
-            Some(note) => format!("{label}: no feature tables; {note}"),
-            None => format!("{label}: no feature tables"),
+            Some(note) => format!("{label}: {noun}; {note}"),
+            None => format!("{label}: {noun}"),
         });
     }
     let empty_before = super::map_is_empty(s);
@@ -4467,6 +4593,56 @@ pub(crate) fn add_source_read(
                 // As the layer is named: its name may differ from the source's.
                 s.say(m.map_text(|t| t.strip_prefix(&prefix).map_or_else(|| t.clone(), |rest| format!("{shown}: {rest}"))));
             }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if has_rasters {
+        let mut raster_failures: Vec<String> = Vec::new();
+        let mut add_one_raster = |table_name: String, read: rustgis_data::Result<rustgis_data::raster::Raster>| -> Result<(), String> {
+            match read {
+                Ok(r) => {
+                    let title = match ps(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
+                        Some(n) if ids.is_empty() => n.to_string(),
+                        _ => r.name.clone(),
+                    };
+                    let mut rl = match &origin {
+                        Origin::Path(path) => {
+                            let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| (*path).to_string());
+                            rustgis_map::RasterLayer::from_path(r, full)
+                        }
+                        Origin::Bytes(file_name, bytes) => {
+                            rustgis_map::RasterLayer::from_shared(r, (*file_name).to_string(), bytes.clone())
+                        }
+                        _ => return Ok(()),
+                    };
+                    rl.subdataset = Some(table_name);
+                    let added = super::raster::add_file_raster(s, &title, rl, Some(false), None)?;
+                    if let Some(id) = added["layer"].as_u64().and_then(|v| u32::try_from(v).ok()) {
+                        ids.push(id);
+                    }
+                }
+                Err(e) => raster_failures.push(format!("raster table '{table_name}' not added: {e}")),
+            }
+            Ok(())
+        };
+        if let Origin::Path(path) = &origin {
+            for table_name in gpkg_raster_paths {
+                let read = rustgis_data::raster::gpkg::read_path(Path::new(path), Some(&table_name));
+                add_one_raster(table_name, read)?;
+            }
+        }
+        for (table_name, read) in gpkg_raster_uploads {
+            add_one_raster(table_name, read)?;
+        }
+        if ids.is_empty() && !raster_failures.is_empty() {
+            let reason = raster_failures.join("; ");
+            return Err(match &attribute_note {
+                Some(note) => format!("{label}: {reason}; {note}"),
+                None => format!("{label}: {reason}"),
+            });
+        }
+        for failure in raster_failures {
+            s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedFeature, format!("{label}: {failure}")));
         }
     }
     if zoom.unwrap_or(empty_before) {

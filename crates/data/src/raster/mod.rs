@@ -20,6 +20,8 @@ pub use file_revision::FileRevision;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gdal;
 pub mod geotiff;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod gpkg;
 pub mod grads;
 pub mod grib;
 pub mod hgt;
@@ -179,6 +181,14 @@ pub fn is_elevation_name(name: &str) -> bool {
 pub fn is_raster_name(name: &str) -> bool {
     let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     READ_EXTENSIONS.contains(&ext.as_str()) || ext == "pdf"
+}
+
+/// Why GeoPackage raster tables aren't read in the browser build.
+pub const GPKG_RASTER_DESKTOP_ONLY: &str = "raster tables in a GeoPackage are read on the desktop";
+
+/// Whether a file name is a GeoPackage's (`.gpkg`).
+pub fn is_gpkg_name(name: &str) -> bool {
+    Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gpkg"))
 }
 
 /// Whether a file name is a PDF's (`.pdf`): its pages are read as rasters ([`PDF_PAGES`]).
@@ -2397,6 +2407,13 @@ pub fn read_path_with(path: &Path, subdataset: Option<&str>, crs: Option<&str>) 
 /// when `world` (a scan's reads pass `false`): a Zarr store's variable, a PDF's page or a GDAL
 /// file's subdataset by `subdataset`, else the file as [`read_path_placing`] reads it.
 fn read_path_with_placing(path: &Path, subdataset: Option<&str>, crs: Option<&str>, world: bool) -> Result<Raster> {
+    // A GeoPackage raster table (tiles or 2D gridded coverage), reopened by its table name.
+    if is_gpkg_name(&path.to_string_lossy()) {
+        #[cfg(not(target_arch = "wasm32"))]
+        return gpkg::read_path(path, subdataset);
+        #[cfg(target_arch = "wasm32")]
+        return Err(DataError::Unsupported(GPKG_RASTER_DESKTOP_ONLY.into()));
+    }
     // A Zarr store's variable and slice (`t2m[time=3]`).
     #[cfg(not(target_arch = "wasm32"))]
     if zarr::is_store(path) {
@@ -2763,6 +2780,15 @@ fn from_image_unrotated(name: &str, bytes: &[u8], bbox: [f64; 4]) -> Result<Rast
 /// its coordinates when `place` (a scan otherwise): an upload or download of a PDF, and a
 /// project's copy of one reopened at the page it was added at.
 pub fn read_bytes_page(file_name: &str, bytes: &[u8], page: Option<&str>, place: bool) -> Result<Raster> {
+    if is_gpkg_name(file_name) {
+        #[cfg(not(target_arch = "wasm32"))]
+        return gpkg::read_bytes(bytes, page);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (page, place);
+            return Err(DataError::Unsupported(GPKG_RASTER_DESKTOP_ONLY.into()));
+        }
+    }
     if !is_pdf_name(file_name) {
         return read_bytes(file_name, bytes);
     }
