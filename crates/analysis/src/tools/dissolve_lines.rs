@@ -46,6 +46,8 @@ struct GroupDissolve {
     /// Slanted segment pairs too far from 0, too near it or too close together for the exact
     /// collinear test: kept apart, so any overlap between them is counted twice.
     untested_pairs: usize,
+    /// Parts of fewer than two vertices (a lone point in a multipart line): no line, left out.
+    short_parts: usize,
 }
 
 /// Dissolves a polyline dataset using the default retained-memory budget (`max_buffer_bytes`).
@@ -128,6 +130,7 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
     let mut dropped_m = 0.0f64;
     let mut unplaced_dropped = 0usize;
     let mut untested_pairs = 0usize;
+    let mut short_parts = 0usize;
 
     crate::control::begin(groups.len());
     for (done, (key, mut records)) in groups.into_iter().enumerate() {
@@ -140,6 +143,7 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
         dropped_m += dissolved.dropped_m;
         unplaced_dropped = unplaced_dropped.saturating_add(dissolved.unplaced_dropped);
         untested_pairs = untested_pairs.saturating_add(dissolved.untested_pairs);
+        short_parts = short_parts.saturating_add(dissolved.short_parts);
 
         let geom_bytes = line_parts_bytes(&dissolved.parts);
         retained_bytes = retained_bytes.saturating_add(geom_bytes);
@@ -218,6 +222,14 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
                 "Dissolve: {unplaced} feature(s) of {} have a place with no longitude/latitude (beyond the poles, or not convertible from {}), so length_km was left empty",
                 ds.name,
                 to.source().label()
+            ),
+        });
+    }
+    if short_parts > 0 {
+        losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedGeometry,
+            text: format!(
+                "Dissolve: {short_parts} part(s) of a single vertex left out of their lines: a part needs two vertices to be a line"
             ),
         });
     }
@@ -498,12 +510,14 @@ fn dissolve_group(
     let mut dropped_m = 0.0f64;
     let mut unplaced_dropped = 0usize;
     let mut untested_pairs = 0usize;
+    let mut short_parts = 0usize;
 
     // Pass 1: extract non-degenerate segments, dropping exact and reversed duplicates immediately.
     for &r in records {
         let Some(Geometry::Line(parts)) = ds.features.geometry(r) else { continue };
         for part in parts {
             if part.len() < 2 {
+                short_parts += usize::from(part.len() == 1);
                 continue;
             }
             let part_idx = part_count;
@@ -540,7 +554,7 @@ fn dissolve_group(
     drop(seen_exact);
 
     if uniq.is_empty() {
-        return Ok(GroupDissolve { parts: Vec::new(), dropped_pieces, dropped_m, unplaced_dropped, untested_pairs });
+        return Ok(GroupDissolve { parts: Vec::new(), dropped_pieces, dropped_m, unplaced_dropped, untested_pairs, short_parts });
     }
 
     // Pass 2: find collinear overlapping components among unique segments via ExtentIndex.
@@ -684,7 +698,7 @@ fn dissolve_group(
         parts = geometry::unsplit_parts(&parts, "Dissolve", pace)?;
     }
 
-    Ok(GroupDissolve { parts, dropped_pieces, dropped_m, unplaced_dropped, untested_pairs })
+    Ok(GroupDissolve { parts, dropped_pieces, dropped_m, unplaced_dropped, untested_pairs, short_parts })
 }
 
 /// Resolves one connected component of collinear overlapping segments lying on one exact line:
@@ -889,6 +903,24 @@ mod tests {
         assert!(messages.iter().all(|t| !t.contains("slanted")), "{messages:?}");
         let err = crate::run("dissolve", &m, &serde_json::json!({"input": "l", "unsplit": "maybe"})).unwrap_err();
         assert!(err.contains("must be true or false"), "{err}");
+    }
+
+    #[test]
+    fn dissolve_lines_says_a_single_vertex_part_left_out() {
+        let code = |parts: &[Vec<Vec<(f64, f64)>>]| {
+            let r = crate::run("dissolve", &lines(parts), &serde_json::json!({"input": "l", "field": "grp"})).unwrap();
+            r.losses.iter().filter(|l| l.code == rustgis_data::loss::LossCode::DroppedGeometry).map(|l| l.text.clone()).collect::<Vec<_>>()
+        };
+        assert!(code(&[vec![vec![(0.0, 0.0), (1.0, 0.0)]]]).is_empty());
+        let said = code(&[vec![vec![(0.0, 0.0), (1.0, 0.0)], vec![(5.0, 5.0)]]]);
+        assert!(said.iter().any(|t| t.contains("1 part(s) of a single vertex")), "{said:?}");
+        // A polygon layer's dissolve field named `count` would be hidden by the count added.
+        let mut ds = Dataset::new("p", GeometryType::Polygon, vec![Field::new("COUNT", FieldType::Integer)]);
+        let ring = vec![Coord::new(0.0, 0.0), Coord::new(1.0, 0.0), Coord::new(1.0, 1.0), Coord::new(0.0, 0.0)];
+        ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Value::Int(1)]);
+        let m = Map(HashMap::from([("p".to_string(), ds)]));
+        let err = crate::run("dissolve", &m, &serde_json::json!({"input": "p", "field": "COUNT"})).unwrap_err();
+        assert!(err.contains("two fields named 'count'"), "{err}");
     }
 
     #[test]

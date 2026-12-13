@@ -4416,6 +4416,8 @@ fn dissolve(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         }
     }
     let mut fields = match fi.and_then(|i| ds.fields.get(i)) {
+        // The key keeps its name: one named `count` would hide the count Dissolve adds.
+        Some(f) if f.name.eq_ignore_ascii_case("count") => return Err("the output would have two fields named 'count'".into()),
         Some(f) => vec![f.clone(), Field::new("count", FieldType::Integer)],
         None => vec![Field::new("count", FieldType::Integer)],
     };
