@@ -437,6 +437,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let new_sort = table_sort_update(s, p, li, id, checked.as_ref())?;
     let new_descending = table_switch(p, "descending")?;
     let new_selected_only = table_switch(p, "selectedOnly")?;
+    let new_in_frame_only = table_switch(p, "inFrameOnly")?;
     // A chart's options, read over its own on the layer it will chart.
     let (new_chart, chart_field, chart_said) = match chart_update(s, p, li, id, checked.as_ref())? {
         Some((o, f, said)) => (Some(o), f, said),
@@ -558,6 +559,11 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             // The angle and length set the direction, so a "dir" as well would be overruled.
             if p.get("dir").is_some_and(|v| !v.is_null()) {
                 return Err("give a line a dir or an angle and length, not both".into());
+            }
+            // A length given is held to what layout.addElement takes, refused outside it rather
+            // than changed by line_at_angle without a word.
+            if length.is_some_and(|n| n < super::elements::LINE_LENGTH_MM.0 || n > super::elements::LINE_LENGTH_MM.1) {
+                return Err("length is 0.1 mm or more and up to 5000 mm".into());
             }
             let r = (e.x, e.y, e.w, e.h);
             let length = length.unwrap_or_else(|| line_length(r, *dir));
@@ -912,7 +918,10 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         (Some(rustgis_map::layout::Element { name, kind: ElementKind::Table { layer, fields, .. }, .. }), Some(to))
             if new_fields.is_none() && !fields.is_empty() && !to.eq_ignore_ascii_case(layer) =>
         {
-            Some(format!("Update Element: {name} ({id}) shows every field of {to}: its {} chosen field(s) were {layer}'s", fields.len()))
+            Some(format!(
+                "Update Element: {name} ({id}) shows every field of {to}: its {} chosen field(s) belonged to {layer}",
+                fields.len()
+            ))
         }
         _ => None,
     };
@@ -1219,7 +1228,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
                 *center = c;
             }
         }
-        ElementKind::Table { rows, layer, fields, text_size, header, sort, descending, selected_only, .. } => {
+        ElementKind::Table { rows, layer, fields, text_size, header, sort, descending, selected_only, in_frame_only, .. } => {
             if let Some(v) = new_rows {
                 *rows = v;
             }
@@ -1248,6 +1257,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             }
             if let Some(v) = new_selected_only {
                 *selected_only = v;
+            }
+            if let Some(v) = new_in_frame_only {
+                *in_frame_only = v;
             }
         }
         ElementKind::Chart {
@@ -1454,7 +1466,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     }
     // The element keeps its own notice, which says how far past which edge; its frame's profiles
     // and the elements anchored to it are said in one (#4013).
-    if let Some(own) = if shown { off_page(s, li, id) } else { off_page_changed(s, li, id, off_before.as_ref()) } {
+    // Compared with before even when its ink comes to show: a background already past the edge
+    // isn't told again, and an element hidden before has nothing to compare with.
+    if let Some(own) = off_page_changed(s, li, id, off_before.as_ref()) {
         s.warn(rustgis_render::layout::element_off_page_notice(&own));
     }
     let mut off = Vec::new();

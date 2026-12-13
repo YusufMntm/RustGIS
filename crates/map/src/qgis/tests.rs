@@ -5956,3 +5956,25 @@ fn embedded_crs_prefers_wkt_falls_back_to_proj4_and_reports_errors() {
     assert!(l4.crs.is_some());
     assert_eq!(l4.crs_note.as_ref().and_then(|n| n.loss), Some(LossCode::ApproximatedDatum));
 }
+
+#[test]
+fn rule_values_past_the_classes_kept_are_noted() {
+    // 3,000 rules of two values each: 6,000 values, past the 4,096 classes kept.
+    let rules: String = (0..3000).map(|i| format!(r#"<rule filter="&quot;kind&quot; IN ('a{i}', 'b{i}')" symbol="0"/>"#)).collect();
+    let qml = format!(
+        r#"<qgis><renderer-v2 type="RuleRenderer"><rules key="r">{rules}</rules><symbols><symbol type="marker" name="0"><layer class="SimpleMarker" enabled="1"/></symbol></symbols></renderer-v2></qgis>"#
+    );
+    let mut report = Report::default();
+    let s = read_style(&qml, "points", &mut report).unwrap();
+    assert!(matches!(&s.renderer, Some(Renderer::Unique { field, .. }) if field == "kind"), "{:?}", s.renderer);
+    let past = 6000 - renderer::MAX_CLASSES;
+    let note = report.notes.iter().find(|n| n.text.contains("rule values past the first"));
+    assert!(note.is_some_and(|n| n.text.contains(&format!("{past} rule values"))), "{:?}", report.notes);
+    assert_eq!(note.and_then(|n| n.loss), Some(rustgis_data::loss::LossCode::DroppedOverLimit), "{:?}", report.notes);
+    // Within the classes kept, nothing is said.
+    let qml = r#"<qgis><renderer-v2 type="RuleRenderer"><rules key="r"><rule filter="&quot;kind&quot; IN ('a', 'b')" symbol="0"/></rules>
+        <symbols><symbol type="marker" name="0"><layer class="SimpleMarker" enabled="1"/></symbol></symbols></renderer-v2></qgis>"#;
+    let mut report = Report::default();
+    read_style(qml, "points", &mut report).unwrap();
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+}

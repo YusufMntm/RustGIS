@@ -70,11 +70,12 @@ fills the window rather than a strip under the map, with the same layer or table
 current cell and selected rows. It is the same table, not a copy: a row selected in it is selected
 on the map at once, and the other way round. **Attach**, or closing the window, puts it back under
 the map, and `ui.table.window` does either (`{"detached": true}` or `{"detached": false}`; the other
-of the two without it; with no table open, it only puts the window back). Closing the table (**×**) closes its window too, and the next table opened
-(++ctrl+t++) opens in a window again until it is attached. In the desktop window the shortcuts with
-Ctrl (⌘) work as in the app, acting on the table (++ctrl+a++ selects all its rows), the arrow keys
-and Enter move and open the current cell, and other keys stay in the window. A modal dialog, a
-question or the command search comes up in the main window, which comes forward; the table waits,
+of the two without it; with no table open, it only puts the window back). Closing the table (**×**)
+closes its window too, and the next table opened (++ctrl+t++) opens in a window again until it is
+attached. In the desktop window the shortcuts with Ctrl (⌘) work as in the app, acting on the
+table (++ctrl+a++ selects all its rows), the arrow keys and Enter move and open the current cell,
+and other keys stay in the window. A modal dialog, a question or the command search comes up in
+the main window, which comes forward; the table waits,
 greyed, and says why. Whether the table is in its window, and where the desktop window was and how
 large, are kept in your settings (not the project, as the monitors belong to the computer) and come
 back the next time the app starts; a window whose place is on a monitor no longer there opens over
@@ -109,9 +110,9 @@ Undo takes the rename back. Scripts and the Assistant rename a column with `edit
 deviation of a number column in a small window, without making a table. With **Selected only** on
 it covers the selected rows, otherwise every row; the window says which. Rows the layer's
 definition query hides are left out, of the selection too, as the tools read a layer; the window
-and a notice say how many. A query that hides every row gives no numbers rather than an error, and
-a query that no longer reads isn't applied, with a notice. Empty values are counted
-apart, and numbers that aren't finite (NaN, infinity) are left out and counted in a notice. The
+and a notice say how many. A query that hides every row gives a count and sum of 0, with no
+mean, minimum, maximum or standard deviation, rather than an error, and a query that no longer
+reads isn't applied, with a notice. Empty values are counted apart, and numbers that aren't finite (NaN, infinity) are left out and counted in a notice. The
 standard deviation is the population one (divided by n), as in Summary Statistics. A column of
 whole numbers is added up exactly, so a sum, minimum or maximum past 2^53 keeps all its digits;
 when a column mixes whole numbers past 2^53 with decimals, a notice says how many were rounded. A
@@ -1896,7 +1897,7 @@ click them on the map:
 
 | Workflow | What it does |
 | --- | --- |
-| Raster Functions | Slope in degrees or percent, aspect, hillshade (8-bit shades from 1 to 255, with 0 for no data), NDVI, band math (`(b4-b3)/(b4+b3)`), remapping, thresholds, resampling |
+| Raster Functions | Slope in degrees or percent, aspect, hillshade (8-bit shades from 1 to 255, with 0 for no data), NDVI, band math (functions, conditions and other raster layers, e.g. `con('dem' < 0, int(sqrt(9.80665 * -b1)), 0)`), remapping, thresholds, resampling |
 | Function Editor | Chains raster functions, each on the previous output |
 | Process | Clips a raster to the view or to a polygon layer, or resamples it ([below](#zonal-statistics-and-polygon-clipping)) |
 | Mosaic Rasters | Joins tiles of one grid into one raster, in the order listed, and can write it to a GeoTIFF ([under Imagery](#imagery)) |
@@ -1990,6 +1991,37 @@ from its low end up to, but not including, its high end: `[21, 22, 1]` maps clas
 `[21, 21, 1]` matches nothing. The first range that matches a cell wins. One notice lists the
 ranges that can match nothing, and another says when a remap, or a suitability whose criteria
 score no cell in common, leaves no cells with values.
+
+**Band Math** (`raster.function` with `"function": "bandMath"`) evaluates a cell-by-cell expression
+on the primary raster (`layer`), whose grid sets the output grid:
+
+- **Variables:** `b1`, `b2`, … for bands of `layer`, or a quoted raster layer name (`'cover'` for
+  band 1, `'cover'.b2` for band 2; write `''` inside single quotes for a literal apostrophe).
+  `nodata` is a NoData literal.
+- **Arithmetic & power:** `+`, `-`, `*`, `/`, unary `-`/`+`, parentheses, and `^` (right-associative,
+  binding tighter than unary minus on its left: `-2^2 = -4`, `2^3^2 = 512`, `2^-3 = 0.125`).
+- **Functions** (case-insensitive): `sqrt(x)`, `pow(a, b)`, `abs(x)`, `exp(x)`, `ln(x)`, `log10(x)`,
+  `round(x)` (half away from zero), `floor(x)`, `ceil(x)`, `int(x)` (truncate toward zero),
+  `min(a, b, …)`, `max(a, b, …)`.
+- **Comparisons & logic** (case-insensitive, returning `1` for true and `0` for false):
+  `<`, `<=`, `>`, `>=`, `==`, `!=`, and `not`, `and`, `or`, with precedence
+  arithmetic > comparison > `not` > `and` > `or`.
+- **Conditions & NoData:** `con(cond, a, b)` (where `b` is optional and defaults to NoData when
+  `cond` is false), `setnull(cond, a)` (NoData when `cond` is true, else `a`), and `isnull(x)` (`1`
+  when `x` is NoData, else `0`). Any NoData operand makes the result NoData, except `isnull` (which
+  tests for it) and `con`/`setnull` (which only evaluate the chosen branch; a NoData condition
+  produces NoData). Non-finite results (division by zero, `sqrt` of a negative number, `ln` of zero)
+  become NoData, and finite results past the 32-bit float range are stored as NoData with a notice.
+  Unknown names are refused before running with the list of known functions and variables.
+- **Other raster layers:** Another layer already on `layer`'s grid (same size, transform and
+  coordinate system) is read directly with no notice. A layer on another grid or coordinate system
+  is resampled onto `layer`'s grid using the same projection code as `raster.project` (`nearest` by
+  default for integer rasters, `bilinear` otherwise, or an explicit `"resampling"` parameter:
+  `nearest`, `bilinear`, `cubic`, `average`, or `mode`), with one
+  [`approximated.resampled`](loss-codes.md#approximated.resampled) notice naming each resampled
+  layer (for example, `"cover resampled onto dem's grid, nearest"`). Cells outside a resampled
+  layer are NoData. Resampled bands and the output must fit within this computer's `rasterSamples`
+  memory budget, and a `layer` too large to read whole at its full size is refused: clip it first.
 
 Network routing solves each edge length on WGS 84 and reuses the most recent network graph
 across repeated routes, including command, model and script loops. Editing the network, changing
@@ -2306,9 +2338,22 @@ their name.
   out in the background with the script; one run from the command line or the assistant runs
   where the command runs.
 - **Save** keeps the model in the project; **Export** writes it as a `*.model.json` file, which
-  **Import** (or dropping the file on the window) opens again. A model from a file may not read
-  or write files, use the network or run other software, including plugin and GeoLibre tools. **Copy Command** copies a `model.run` command that runs the model from the
-  Script pane, the command line or Python.
+  **Import** (or dropping the file on the window) opens again. A model from a file may not read or
+  write files, use the network or run other software, including plugin and GeoLibre tools. **Copy
+  Command** copies a `model.run` command that runs the model from the Script pane, the command line
+  or Python. **Copy as Script** (or `model.script`) copies the model as script lines instead, one
+  `gp.run` per tool in run order, to carry on from there. Every layer a line makes is named by the
+  line, a name not yet on the map: an output node's, the tool's own output name, or the tool's. The
+  layers and feature counts are those of a run; results without an output node may be named
+  differently. An output keeps the name it asks for even where a run would number it, because a
+  temporary result took that name by default. Intermediate layers are kept (their `layer.remove`
+  lines are written commented out). Refused with a reason: a model from a file; a model saved as
+  steps, asked for by name; a tool that writes a file; a tool whose result's name isn't known before
+  it runs (Split, Kriging, Join Field, Flowpath Characteristics, GeoLibre and plugin tools); a tool
+  that reads one that makes no new layer (a selection, a change in place, a table), or an output
+  node after one; a layer typed into a tool that isn't on the map; and a result name over 200
+  characters. Run the script on a map that doesn't yet have its layers: a taken name gets a number,
+  and the next line would read the old layer.
 
 Import checks declared model and web-tool versions before interpreting their contents. Unsupported
 versions, unreadable nodes, connections or steps, and unknown file, graph, node, connection or step
