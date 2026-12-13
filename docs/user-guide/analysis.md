@@ -1282,8 +1282,8 @@ For line layers, Dissolve also:
 Lengths and areas are summed feature by feature: where two summary lines or polygons overlap inside
 a zone, the overlap counts once for each of them, as each one's share of a `SUM` does, so `area_<unit>`
 can be more than the zone's own area. To measure the area the summary polygons cover once, dissolve
-them first. A line not split at the antimeridian is taken the long way round, as the map draws it,
-and the tool says so ([`approximated.overlay-share`](loss-codes.md#approximated.overlay-share)).
+them first. A line not split at the antimeridian has its share taken the long way round, as the map
+draws it, and the tool says so ([`approximated.overlay-share`](loss-codes.md#approximated.overlay-share)).
 A feature's share of a zone, which weights `SUM`, is measured as the overlay cuts it: a polygon's
 by its area with edges straight on the map, as in Tabulate Intersection, and a line's by its length
 on the ground along its segments as the map draws them, so the zones that divide a feature share

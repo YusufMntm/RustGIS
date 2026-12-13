@@ -8296,7 +8296,7 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
         let verb = if zones_unsplit + feats_unsplit == 1 { "crosses" } else { "cross" };
         approximated.push(if kind == SummaryKind::Lines {
             format!(
-                "Summarize Within: {} {verb} the antimeridian without being split there: taken the long way round, as the map draws it, for both shares and {measure_field_name}",
+                "Summarize Within: {} {verb} the antimeridian without being split there: shares follow the long way round, as the map draws it, while {measure_field_name} takes the shortest way on the ground",
                 parts.join(" and ")
             )
         } else {
@@ -8434,6 +8434,27 @@ fn ground_line_length(g: &Geometry) -> f64 {
 
 /// How many steps a line's longer side is cut into for [`along_path`].
 const PATH_STEPS: u32 = 256;
+
+/// The ground length of the line `g` along [`along_path`]'s steps, a segment at a time so that no
+/// more than one segment's steps are held; `None` when it has none, or a step has no place in
+/// longitude/latitude.
+fn path_length(g: &Geometry, step: f64, to_lonlat: &rustgis_data::raster::Reprojection) -> Result<Option<f64>, String> {
+    let Geometry::Line(parts) = g else { return Ok(None) };
+    let mut total = 0.0;
+    let mut segments = 0usize;
+    for p in parts {
+        for w in p.windows(2) {
+            segments += 1;
+            if segments.is_multiple_of(CHECK_EVERY) {
+                crate::control::check()?;
+            }
+            let steps = along_path(&Geometry::Line(vec![w.to_vec()]), step);
+            let Some(ll) = to_lonlat_checked(to_lonlat, &steps) else { return Ok(None) };
+            total += ground_line_length(&ll);
+        }
+    }
+    Ok((total > 0.0 && total.is_finite()).then_some(total))
+}
 
 /// The line `g` with each segment cut into steps of at most `step` in the run's plane (at most
 /// [`PATH_STEPS`] a segment), each step straight in the plane as the overlay clips it, so that
@@ -8585,19 +8606,18 @@ fn summarize_line_feature(
     // A line with no place in longitude/latitude is still counted in the zones it meets, its
     // length there unmeasured and its share of none (said as a loss).
     let whole_ground_len = to_lonlat_checked(to_lonlat, g).map(|ll| ground_line_length(&ll));
-    if whole_ground_len.is_some_and(|len| len <= 0.0 || !len.is_finite()) {
+    // Shares are measured on the ground along the path the overlay clips (each segment cut into
+    // steps in the run's plane, where `ext` is the line's extent), the whole and its parts alike,
+    // so the parts of a line its zones divide share out its value once. Their lengths in the zones
+    // stay as Calculate Geometry measures them.
+    let step = ext.width().max(ext.height()) / f64::from(PATH_STEPS);
+    let path_len = |part: &Geometry| path_length(part, step, to_lonlat);
+    let whole_path_len = if whole_ground_len.is_some() { path_len(g)? } else { None };
+    // No length along the map's path either (a line from -180° to 180° has none between its ends
+    // on the ground, but goes round the map): nothing to share out.
+    if whole_ground_len.is_some() && whole_path_len.is_none() {
         return Ok(FeatureSummaryMatch { met: Vec::new(), left_out: true, unplaced: false, unresolved: false });
     }
-    // Shares are measured on the ground along the path the overlay clips (each segment straight
-    // in the run's coordinates), the whole and its parts alike, so the parts of a line its zones
-    // divide share out its value once. Their lengths in the zones stay as Calculate Geometry
-    // measures them.
-    // In the run's plane, where the overlay clips (`ext` is the line's extent there).
-    let step = ext.width().max(ext.height()) / f64::from(PATH_STEPS);
-    let path_len = |part: &Geometry| {
-        to_lonlat_checked(to_lonlat, &along_path(part, step)).map(|ll| ground_line_length(&ll)).filter(|l| *l > 0.0 && l.is_finite())
-    };
-    let whole_path_len = if whole_ground_len.is_some() { path_len(g) } else { None };
     let mut met = Vec::new();
     let mut unplaced = whole_ground_len.is_none();
     for &zi in &near {
@@ -8608,7 +8628,7 @@ fn summarize_line_feature(
             Some((piece, _)) => match to_lonlat_checked(to_lonlat, &piece) {
                 Some(ll) => {
                     let len = ground_line_length(&ll);
-                    let share = match (path_len(&piece), whole_path_len) {
+                    let share = match (path_len(&piece)?, whole_path_len) {
                         (Some(part), Some(whole)) => (part / whole).min(1.0),
                         _ => 0.0,
                     };
@@ -8625,7 +8645,7 @@ fn summarize_line_feature(
                 let dom = zone.ext.union(&ext);
                 let grid = dom.width().max(dom.height()) / f64::from(1_u32 << 30);
                 if ext.width().max(ext.height()) <= grid * 8.0 && zone.mask.relate(&mls).is_covers() {
-                    Some(whole_ground_len.map_or((f64::NAN, 0.0), |len| (len, 1.0)))
+                    Some(whole_ground_len.filter(|len| *len > 0.0).map_or((f64::NAN, 0.0), |len| (len, 1.0)))
                 } else {
                     None
                 }
@@ -17704,6 +17724,8 @@ mod tests {
             Dataset::new("lines", GeometryType::Polyline, vec![Field::new("v", FieldType::Double), Field::new("n", FieldType::Integer)]);
         // Over the antimeridian the long way, through the zone on the map: 20° of its 358°.
         lines.push(Some(line(&[(179.0, 0.0), (-179.0, 0.0)])), vec![Value::Float(100.0), Value::Int(1)]);
+        // Round the whole map, its ends the same place on the ground.
+        lines.push(Some(line(&[(-180.0, 0.5), (180.0, 0.5)])), vec![Value::Float(0.0), Value::Int(0)]);
         let mut wide =
             Dataset::new("wide", GeometryType::Polyline, vec![Field::new("v", FieldType::Double), Field::new("n", FieldType::Integer)]);
         wide.push(Some(line(&[(0.0, 0.0), (0.1, 0.0)])), vec![Value::Float(1e305), Value::Int((1 << 53) + 1)]);
@@ -17731,12 +17753,14 @@ mod tests {
 
         let r = run("lines", serde_json::json!({"statistics": [{"field": "v", "statistic": "SUM"}]}));
         assert_eq!(r.losses.iter().map(|l| l.code).collect::<Vec<_>>(), [LossCode::ApproximatedOverlayShare], "{:?}", r.losses);
-        assert!(r.losses[0].text.contains("1 summary feature crosses the antimeridian"), "{:?}", r.losses);
+        assert!(r.losses[0].text.contains("2 summary features cross the antimeridian"), "{:?}", r.losses);
         let ds = layer(r);
+        // Both lines cross the zone on the map.
+        assert_eq!(ds.value(0, ds.field_index("line_count").unwrap()), &Value::Int(2));
         let length = ds.value(0, ds.field_index("length_km").unwrap()).as_f64().unwrap();
         let sum = ds.value(0, ds.field_index("SUM_v").unwrap()).as_f64().unwrap();
-        // 20° of the equator, and 20/358 of the value.
-        assert!((length - 2226.39).abs() < 0.1, "{length}");
+        // 20° of the equator (at 0° and 0.5°) for each, and 20/358 of the first's value.
+        assert!((length - 4452.69).abs() < 0.2, "{length}");
         assert!((sum - 100.0 * 20.0 / 358.0).abs() < 1e-3, "{sum}");
 
         let r = run("wide", serde_json::json!({"statistics": [{"field": "v", "statistic": "MEAN"}, {"field": "n", "statistic": "SUM"}]}));
