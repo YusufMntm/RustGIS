@@ -272,8 +272,6 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
         match set {
             Err(e) => {
                 projected = false;
-                // The project system's own datum note (`crs_note`) is left unsaid here: the map
-                // isn't drawn in that system, and its layers say their own.
                 // Web Mercator, as said, whatever projection a new map starts in.
                 let _ = s.run_part("map.projection", &json!({"type": "mercator"}));
                 report.lost(
@@ -282,6 +280,9 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
                     LossCode::ApproximatedMapProjection,
                     format!("the project's coordinate system {shown} ({e}), drawn in Web Mercator"),
                 );
+                // Still said: what has no system of its own (annotations, bookmarks) is placed
+                // from the project's.
+                report_crs_note(&mut report, "", "the project's coordinate system", project.crs_note.as_ref());
             }
             Ok(()) if degrees.is_some_and(|g| !g.wgs84 || !g.greenwich) => {
                 let meridian = if degrees.is_some_and(|g| !g.greenwich) { ", its longitudes taken as from Greenwich" } else { "" };
@@ -659,9 +660,9 @@ fn add_styled_layer(
             if needs_crs {
                 if let Some(layer_crs) = layer.crs.as_deref() {
                     q["crs"] = json!(layer_crs);
-                    // `read_ascii` already reports datum losses from `crs` via `r.lost`; `parse_crs`
-                    // reports WKT notes for Shapefile/DXF, but not missing datum shifts on PROJ.
-                    if !is_ascii && !layer_crs.contains('[') {
+                    // `read_ascii` already reports datum losses from `crs` via `r.lost`; for a
+                    // Shapefile or DXF the definition's own note says them, WKT or PROJ.
+                    if !is_ascii {
                         report_crs_note(report, name, "its coordinate system", layer.crs_note.as_ref());
                     }
                 } else if let Some(err) = layer.crs_error.as_deref()
@@ -688,15 +689,18 @@ fn add_styled_layer(
             }
             // Prefer a resolvable CRS from the datasource URI; otherwise fall back to the layer's
             // embedded `<srs>` definition (e.g. when QGIS wrote `crs=USER:100001`).
+            // Desktop only, as for a Shapefile: in the browser the layer is added as before.
+            let embedded = !cfg!(target_arch = "wasm32");
             let uri_crs = crs.as_deref().filter(|c| rustgis_data::raster::Crs::parse(c).is_ok());
             if let Some(c) = uri_crs {
                 q["crs"] = json!(c);
-            } else if let Some(layer_crs) = layer.crs.as_deref() {
+            } else if embedded && let Some(layer_crs) = layer.crs.as_deref() {
                 q["crs"] = json!(layer_crs);
                 if !layer_crs.contains('[') {
                     report_crs_note(report, name, "its coordinate system", layer.crs_note.as_ref());
                 }
-            } else if let Some(err) = layer.crs_error.as_deref()
+            } else if embedded
+                && let Some(err) = layer.crs_error.as_deref()
                 && std::path::Path::new(path).is_file()
             {
                 let shown = layer.crs_authid.as_deref().or(crs.as_deref()).map_or_else(String::new, |a| format!(" {a}"));
@@ -4299,6 +4303,25 @@ mod tests {
                 "{label}: unshifted custom ellipsoid must emit ApproximatedDatum: {:?}",
                 s_lossy.losses_given()
             );
+        }
+
+        // 7. A DXF (which has no system of its own) takes a WKT embedded for it, and the WKT's
+        //    datum approximation is said both ways: with no TOWGS84, approximated.datum; with it, none.
+        std::fs::write(
+            dir.join("lines.dxf"),
+            "  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  8\nRoads\n 10\n7500000\n 20\n6096000\n 11\n7500100\n 21\n6096000\n  0\nENDSEC\n  0\nEOF\n",
+        )
+        .unwrap();
+        for (wkt, datum_noted) in [(UNSHIFTED_WKT, true), (PULKOVO_WKT, false)] {
+            let qgs_dxf = format!(
+                r#"<qgis version="3.40.0"><projectlayers><maplayer type="vector"><id>d</id><layername>Lines</layername><provider>ogr</provider>
+                <datasource>./lines.dxf</datasource><srs><spatialrefsys><wkt>{wkt}</wkt><authid>USER:100012</authid></spatialrefsys></srs></maplayer></projectlayers></qgis>"#
+            );
+            let mut s_dxf = Session::new(crate::Project::default());
+            let out_dxf = s_dxf.run("project.importQgis", &json!({"text": qgs_dxf, "dir": dir.display().to_string()})).unwrap();
+            assert_eq!(out_dxf["layers"], json!(["Lines"]), "{out_dxf}");
+            let datum = s_dxf.losses_given().iter().filter(|(code, _)| *code == LossCode::ApproximatedDatum).count();
+            assert_eq!(datum, usize::from(datum_noted), "{wkt}: {:?}", s_dxf.losses_given());
         }
 
         let _ = std::fs::remove_dir_all(&dir);
