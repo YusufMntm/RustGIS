@@ -2207,7 +2207,9 @@ fn load_band_math_extras(src: &Raster, plan: &BandMathPlan, remaps: &mut Remaps)
             let data = take_projected_band(&mut projected, b, flip_x, flip_y)?;
             kept.push((b, data));
         }
-        let nodata = projected.nodata;
+        // `project_values` leaves every cell without a value NaN: a resampled value equal to the
+        // source's no-data marker (one bilinear made) is a value.
+        let nodata = None;
         remaps.resampled.push(format!("{layer_name} resampled onto {}'s grid, {}", plan.primary_name, used.id()));
         storage.push(ExtraStorage::Resampled { layer: layer_name, bands: kept, nodata });
     }
