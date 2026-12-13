@@ -3173,6 +3173,10 @@ fn encode_as(
 ) -> Result<super::ExportSummary> {
     use super::cogwrite::{Strips, few_classes, geo_entries, plan_export, rescale_alpha};
     r.require_coordinates().map_err(err)?;
+    // This writer has no colour table to write: a palette's colours would be lost without a word.
+    if matches!(r.color, ColorHint::Palette(_)) {
+        return Err(err("a palette raster keeps its colour table only in a cloud-optimised GeoTIFF (add cog), as UInt8"));
+    }
     let gt = r.transform;
     if gt.pixel_height > 0.0 || gt.pixel_width < 0.0 {
         return Err(err("only north-up rasters can be exported for now"));

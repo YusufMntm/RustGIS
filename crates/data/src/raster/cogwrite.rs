@@ -784,11 +784,7 @@ fn plan_with(r: &Raster, band: usize, options: ExportOptions) -> Result<(Plan, E
         }
         let target = options.data_type.unwrap_or(PixelType::UInt8);
         if target != PixelType::UInt8 {
-            return Err(err(format!(
-                "a palette raster keeps its colour table only as UInt8, not {} (leave out cog to export its indexes as {})",
-                target.name(),
-                target.name()
-            )));
+            return Err(err(format!("a palette raster keeps its colour table only as UInt8, not {}", target.name())));
         }
         let summary = plan_export(r, &[0], None, false, PixelType::UInt8, options.nodata, err)?;
         return Ok((

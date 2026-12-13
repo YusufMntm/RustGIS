@@ -36576,6 +36576,9 @@ fn export_raster_data_type_multiband_colour_int32_note_and_refusals() {
     add(&mut s, pal);
     let e = s.run("share.exportRaster", &json!({"layer": "Pal", "path": at("pal_bad.tif"), "dataType": "Int16", "cog": true})).unwrap_err();
     assert!(e.contains("colour table only as UInt8"), "{e}");
+    // The plain writer has no colour table: refused rather than dropping the colours unsaid.
+    let e = s.run("share.exportRaster", &json!({"layer": "Pal", "path": at("pal_plain.tif"), "dataType": "UInt8"})).unwrap_err();
+    assert!(e.contains("add cog"), "{e}");
 
     // 5. Int32 raster with values beyond ±16,777,216 rounded on read: the export keeps the note that they were rounded when read.
     let mut i32_r = Raster::new("BigIds", 2, 1, vec![vec![16_777_216.0, 42.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Int32").unwrap();
