@@ -2018,9 +2018,10 @@ on the primary raster (`layer`), whose grid sets the output grid:
   is resampled onto `layer`'s grid using the same projection code as `raster.project` (`nearest` by
   default for integer rasters, `bilinear` otherwise, or an explicit `"resampling"` parameter:
   `nearest`, `bilinear`, `cubic`, `average`, or `mode`), with one
-  [`approximated.resampled`](loss-codes.md#approximated.resampled) notice per resampled layer
-  (for example, `"cover resampled onto dem's grid, nearest"`). Resampled bands and the output must
-  fit within this computer's `rasterSamples` memory budget.
+  [`approximated.resampled`](loss-codes.md#approximated.resampled) notice naming each resampled
+  layer (for example, `"cover resampled onto dem's grid, nearest"`). Cells outside a resampled
+  layer are NoData. Resampled bands and the output must fit within this computer's `rasterSamples`
+  memory budget, and a `layer` too large to read whole at its full size is refused: clip it first.
 
 Network routing solves each edge length on WGS 84 and reuses the most recent network graph
 across repeated routes, including command, model and script loops. Editing the network, changing
