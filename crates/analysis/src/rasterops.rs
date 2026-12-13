@@ -1387,7 +1387,8 @@ fn idw_on(
             ));
         }
         let work_per_cell = crate::knn::query_work(points.len(), k).saturating_add(k);
-        let work = crate::knn::build_work(points.len()).saturating_add(w.saturating_mul(h).saturating_mul(work_per_cell));
+        // The cells' work only: the index build is the same at any cell size.
+        let work = w.saturating_mul(h).saturating_mul(work_per_cell);
         (index_bytes, per_thread, work)
     };
     let remaining_budget = budget.saturating_sub(index_bytes);

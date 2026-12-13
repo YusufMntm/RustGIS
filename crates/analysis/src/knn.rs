@@ -159,11 +159,6 @@ fn tree_depth(n: usize) -> usize {
     (usize::BITS - leaves.leading_zeros()) as usize
 }
 
-/// Conservative work estimate for building a [`KnnIndex`] over `n` points.
-pub(crate) fn build_work(n: usize) -> usize {
-    n.saturating_mul(tree_depth(n))
-}
-
 /// Conservative per-cell work estimate for a `k`-nearest query over `n` points, bounded above by
 /// a full scan (`n`).
 pub(crate) fn query_work(n: usize, k: usize) -> usize {
@@ -196,7 +191,10 @@ struct BuildTask {
 
 impl KnnIndex {
     /// Builds a k-d tree over `points` (all finite), refusing before allocating if its estimated
-    /// memory exceeds `budget`.
+    /// memory exceeds `budget`. Cancel is looked at between nodes; one node's work (copying the
+    /// entries, or a node's span scan and median partition) is a linear pass over its points
+    /// without a check, a few milliseconds a million points. The build is not counted in the
+    /// callers' work caps: it is the same at any cell size, and about `n · log2(n / 16)` steps.
     pub(crate) fn build_with_budget(points: &[(Coord, f64)], budget: usize) -> Result<Self, String> {
         let n = points.len();
         let bytes = index_bytes(n);

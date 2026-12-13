@@ -356,7 +356,9 @@ fn kriging_on(
     let k = if neighbours == 0 { 12.min(points.len()) } else { neighbours.clamp(2, points.len().min(32)) };
     let k3 = (k * k * k) / 3;
     let work_per_cell = crate::knn::query_work(points.len(), k).saturating_add(k3);
-    let work = crate::knn::build_work(points.len()).saturating_add(w.saturating_mul(h).saturating_mul(work_per_cell));
+    // The cells' work: the index build is the same at any cell size, so the cap (and the larger
+    // cell size it suggests) and the automatic cell size count only this.
+    let work = w.saturating_mul(h).saturating_mul(work_per_cell);
 
     // Each row on its own, on several threads when the work is large (#1252), and as many times
     // the work (#1291); the spatial index is built once and shared across threads, so each thread
