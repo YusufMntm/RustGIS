@@ -4383,6 +4383,12 @@ fn add_source_with(
 
 /// [`add_source_with`], with the open source's features already read whole (`whole`, made ahead
 /// on the read thread, #2446) when it is loaded rather than kept in place.
+///
+/// A GeoPackage on disk has its raster tables read ahead on the read thread
+/// ([`gpkg_rasters_ahead`]). A desktop upload's raster tables are read here, as the command runs:
+/// an upload is a file's bytes the app already holds whole within the upload limit, as its feature
+/// tables are read here too, and the desktop opens a GeoPackage it can reach by its path.
+/// Each read looks at Cancel between tiles.
 pub(crate) fn add_source_read(
     s: &mut Session,
     p: &Value,

@@ -2418,9 +2418,16 @@ pub fn read_path_with(path: &Path, subdataset: Option<&str>, crs: Option<&str>) 
 /// file's subdataset by `subdataset`, else the file as [`read_path_placing`] reads it.
 fn read_path_with_placing(path: &Path, subdataset: Option<&str>, crs: Option<&str>, world: bool) -> Result<Raster> {
     // A GeoPackage raster table (tiles or 2D gridded coverage), reopened by its table name.
+    // A coordinate system given is said to be ignored: the GeoPackage gives the table's.
     if is_gpkg_name(&path.to_string_lossy()) {
         #[cfg(not(target_arch = "wasm32"))]
-        return gpkg::read_path(path, subdataset);
+        {
+            let mut r = gpkg::read_path(path, subdataset)?;
+            if crs.is_some_and(|c| !c.trim().is_empty()) {
+                r.lost.push(crate::loss::Note::plain("crs was ignored: a GeoPackage gives its raster tables' coordinate system"));
+            }
+            return Ok(r);
+        }
         #[cfg(target_arch = "wasm32")]
         return Err(DataError::Unsupported(GPKG_RASTER_DESKTOP_ONLY.into()));
     }

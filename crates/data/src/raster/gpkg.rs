@@ -243,6 +243,9 @@ pub(crate) fn read_conn_limited(conn: &Connection, table: Option<&str>, max_samp
 
     // Restrict to zoom levels that actually hold tiles when the tile table is non-empty.
     let populated = populated_zoom_levels(conn, &contents.table_name)?;
+    // Zoom levels holding tiles but no gpkg_tile_matrix row can't be placed: said once read.
+    let mut unplaced: Vec<i64> = populated.iter().copied().filter(|z| !matrices.iter().any(|m| m.zoom_level == *z)).collect();
+    unplaced.sort_unstable();
     if !populated.is_empty() {
         matrices.retain(|m| populated.contains(&m.zoom_level));
         if matrices.is_empty() {
@@ -294,6 +297,17 @@ pub(crate) fn read_conn_limited(conn: &Connection, table: Option<&str>, max_samp
     };
 
     let mut notes = Notes::new();
+    if !unplaced.is_empty() {
+        let zooms = unplaced.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+        notes.push(Note::loss(
+            LossCode::DroppedValue,
+            format!(
+                "the tiles of '{}' at {} zoom level(s) with no gpkg_tile_matrix row ({zooms}) weren't read",
+                contents.table_name,
+                unplaced.len()
+            ),
+        ));
+    }
     let srs_row = read_srs_row(conn, tms.srs_id);
     let reproject = crate::source::gpkg_reproject(tms.srs_id, srs_row, &mut notes)?;
     let crs = reproject.crs();
@@ -1618,6 +1632,22 @@ mod tests {
         let texts: Vec<&str> = r.lost.texts().collect();
         assert_eq!(texts.len(), 1, "{texts:?}");
         assert!(texts[0].contains("2 tile(s)") && r.lost.iter().all(|n| n.loss == Some(LossCode::DroppedValue)), "{texts:?}");
+    }
+
+    #[test]
+    fn tiles_at_a_zoom_with_no_matrix_are_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unplaced.gpkg");
+        write_tiles_gpkg(&path);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO imagery (zoom_level, tile_column, tile_row, tile_data) VALUES (5, 0, 0, ?1)",
+            [png_rgba(4, 4, [1, 2, 3, 255])],
+        )
+        .unwrap();
+        drop(conn);
+        let r = read_path(&path, Some("imagery")).unwrap();
+        assert!(r.lost.iter().any(|n| n.loss == Some(LossCode::DroppedValue) && n.text.contains("(5)")), "{:?}", r.lost);
     }
 
     #[test]
