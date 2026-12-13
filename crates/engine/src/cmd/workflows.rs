@@ -83,7 +83,7 @@ pub fn commands() -> Vec<C> {
         C::new("raster.function", "Raster Functions", "Analyze › Raster", raster_function).inputs(function_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Raster Functions", function_work)
             .params(
-            r#"{"layer": raster name|id, "function": "slope"|"aspect"|"hillshade"|"ndvi"|"bandMath"|"remap"|"threshold"|"resample", "units"?: "degrees"|"percent" (slope only; default degrees; percent is 100 × tan(angle in radians)), "band"?: 1-based, "expression"?: "(b4-b3)/(b4+b3)", "ranges"?: [[lo, hi, value]] (lo inclusive, hi exclusive; [21, 22, 1] maps integer class 21 to 1), "value"?: number, "keep"?: bool (remap: keep unmatched cells), "nir"?, "red"?: band numbers (ndvi; default 4 and 3), "azimuth"?, "altitude"?, "zFactor"?, "target"?: raster (resample onto its grid), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
+            r#"{"layer": raster name|id, "function": "slope"|"aspect"|"hillshade"|"ndvi"|"bandMath"|"remap"|"threshold"|"resample", "units"?: "degrees"|"percent" (slope only; default degrees; percent is 100 × tan(angle in radians)), "band"?: 1-based, "expression"?: "(b4-b3)/(b4+b3); functions, comparisons, con/setnull/isnull/nodata, 'layer', 'layer'.b2", "resampling"?: "nearest"|"bilinear"|"cubic"|"average"|"mode" (bandMath: how other layers on a different grid or coordinate system are resampled onto layer's grid; default nearest for integer rasters, bilinear otherwise), "ranges"?: [[lo, hi, value]] (lo inclusive, hi exclusive; [21, 22, 1] maps integer class 21 to 1), "value"?: number, "keep"?: bool (remap: keep unmatched cells), "nir"?, "red"?: band numbers (ndvi; default 4 and 3), "azimuth"?, "altitude"?, "zFactor"?, "target"?: raster (resample onto its grid), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
         C::new("raster.functionChain", "Function Editor", "Analyze › Raster", function_chain).inputs(chain_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Function Editor", function_chain_work)
@@ -619,6 +619,8 @@ struct Remaps {
     /// Each raster whose cells came out past the range of 32-bit floats, with how many, and
     /// whether that count may include a block's margin cells counted again in the next block.
     past_f32: Vec<(String, usize, bool)>,
+    /// One notice per other raster layer resampled onto the primary grid in `bandMath`.
+    resampled: Vec<String>,
 }
 
 impl Remaps {
@@ -652,12 +654,16 @@ impl Remaps {
             }
         }
         let cell_scale = cell_scale_note(&self.cell_scale);
+        let resampled = self.resampled;
         Box::new(move |s, _| {
             for note in notes {
                 s.notify(note, false);
             }
             if let Some(note) = cell_scale {
                 s.notify_loss(rustgis_data::loss::LossCode::ApproximatedCellScale, note.into());
+            }
+            for note in resampled {
+                s.notify_loss(rustgis_data::loss::LossCode::ApproximatedResampled, note.into());
             }
         })
     }
@@ -1872,6 +1878,7 @@ fn apply_function(
     r: &Raster,
     p: &Value,
     target: Option<&Raster>,
+    extras: &[rasterops::ExtraBand<'_>],
     remaps: &mut Remaps,
     ground: Option<&rustgis_geom::Extent>,
     core: Option<([usize; 4], bool)>,
@@ -1925,8 +1932,8 @@ fn apply_function(
             Ok(cells)
         }
         "bandMath" => {
-            let (cells, past) =
-                rasterops::band_math_reported(r, ps(p, "expression").ok_or("expression is required (b1, b2… with + - * /)")?)?;
+            let expr = ps(p, "expression").ok_or("expression is required (b1, b2… with + - * /)")?;
+            let (cells, past) = rasterops::band_math_with_extras(r, expr, extras)?;
             remaps.past_f32.push((r.name.clone(), past, at_most));
             Ok(cells)
         }
@@ -1985,10 +1992,224 @@ fn raster_function(s: &mut Session, p: &Value) -> CmdResult {
     made_or_ran(s, p, "raster.function")
 }
 
+/// One extra raster layer referenced by a `bandMath` expression, with the distinct 0-based bands
+/// it reads.
+struct BandMathLayer {
+    input: Input,
+    bands: Vec<usize>,
+}
+
+/// What `function_work` reads of the session for `bandMath`: any quoted references to the primary
+/// layer itself (by layer name), every distinct other layer referenced with its bands, and any
+/// explicit resampling override.
+struct BandMathPlan {
+    primary_name: String,
+    primary_bands: Vec<usize>,
+    extras: Vec<BandMathLayer>,
+    resampling: Option<rustgis_analysis::warp::Method>,
+}
+
+/// Owned pixel storage for extra `bandMath` bands: either borrowed from a same-grid `Read` raster
+/// or extracted from a resampled raster projected onto the primary grid.
+enum ExtraStorage {
+    SameGrid { layer: String, read: Read, bands: Vec<usize> },
+    Resampled { layer: String, bands: Vec<(usize, Vec<f32>)>, nodata: Option<f64> },
+}
+
+fn band_math_plan(s: &Session, p: &Value, src: &Input) -> Result<Option<BandMathPlan>, String> {
+    if ps(p, "function") != Some("bandMath") {
+        return Ok(None);
+    }
+    let resampling = match p.get("resampling") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str().and_then(rustgis_analysis::warp::Method::parse).ok_or("resampling is nearest, bilinear, cubic, average or mode")?,
+        ),
+    };
+    let expr = ps(p, "expression").ok_or("expression is required (b1, b2… with + - * /)")?;
+    let refs = rasterops::band_math_refs(expr)?;
+    let mut primary_bands = Vec::new();
+    let mut extras: Vec<BandMathLayer> = Vec::new();
+    for r in refs {
+        if r.layer.eq_ignore_ascii_case(&src.layer_name) {
+            if r.band >= src.held().band_count() {
+                return Err(format!("layer '{}' has no band {}", src.layer_name, r.band + 1));
+            }
+            if !primary_bands.contains(&r.band) {
+                primary_bands.push(r.band);
+            }
+            continue;
+        }
+        let pos = match extras.iter().position(|e| e.input.layer_name.eq_ignore_ascii_case(&r.layer)) {
+            Some(pos) => pos,
+            None => {
+                let input = raster_of(s, &r.layer)?;
+                extras.push(BandMathLayer { input, bands: Vec::new() });
+                extras.len() - 1
+            }
+        };
+        if let Some(entry) = extras.get_mut(pos) {
+            if r.band >= entry.input.held().band_count() {
+                return Err(format!("layer '{}' has no band {}", entry.input.layer_name, r.band + 1));
+            }
+            if !entry.bands.contains(&r.band) {
+                entry.bands.push(r.band);
+            }
+        }
+    }
+    Ok(Some(BandMathPlan { primary_name: src.layer_name.clone(), primary_bands, extras, resampling }))
+}
+
+fn same_raster_grid(a: &Raster, b: &Raster) -> bool {
+    a.width == b.width && a.height == b.height && a.transform == b.transform && a.crs == b.crs
+}
+
+/// Extracts band `band` from `projected` (produced by `warp::project` onto `Grid::of(primary)`),
+/// masking cells whose added alpha band is 0 to NaN and aligning row/column orientation if
+/// `primary` is not north-up.
+fn take_projected_band(
+    projected: &mut Raster,
+    band: usize,
+    added_alpha: Option<&[f32]>,
+    flip_x: bool,
+    flip_y: bool,
+) -> Result<Vec<f32>, String> {
+    let (w, h) = (projected.width as usize, projected.height as usize);
+    let mut data = projected
+        .bands
+        .get_mut(band)
+        .map(|b| std::mem::take(&mut b.data))
+        .ok_or_else(|| format!("{} has no band {}", projected.name, band + 1))?;
+    if !flip_x && !flip_y {
+        if let Some(alpha) = added_alpha {
+            for (v, &a) in data.iter_mut().zip(alpha) {
+                if a == 0.0 {
+                    *v = f32::NAN;
+                }
+            }
+        }
+        return Ok(data);
+    }
+    let mut aligned = rasterops::new_band(w, h, f32::NAN)?;
+    for row in 0..h {
+        let src_row = if flip_y { h - 1 - row } else { row };
+        for col in 0..w {
+            let src_col = if flip_x { w - 1 - col } else { col };
+            let si = src_row * w + src_col;
+            let di = row * w + col;
+            let masked = added_alpha.is_some_and(|a| a.get(si).copied() == Some(0.0));
+            if let Some(slot) = aligned.get_mut(di) {
+                *slot = if masked { f32::NAN } else { data.get(si).copied().unwrap_or(f32::NAN) };
+            }
+        }
+    }
+    Ok(aligned)
+}
+
+/// Loads extra layers for `bandMath`, reading same-grid layers directly and resampling layers on
+/// another grid or coordinate system onto `src`'s grid with `warp::project`. Checks total peak
+/// memory against `rustgis_data::raster::max_samples()` before allocating resampled bands.
+fn load_band_math_extras(src: &Raster, plan: &BandMathPlan, remaps: &mut Remaps) -> Result<Vec<ExtraStorage>, String> {
+    if plan.extras.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut loaded: Vec<(String, Read, Vec<usize>, bool)> = Vec::with_capacity(plan.extras.len());
+    for layer in &plan.extras {
+        let read = layer.input.read()?;
+        let same = same_raster_grid(&read, src);
+        loaded.push((layer.input.layer_name.clone(), read, layer.bands.clone(), same));
+    }
+    let any_resampled = loaded.iter().any(|(_, _, _, same)| !*same);
+    if any_resampled {
+        let (w, h) = (src.width as usize, src.height as usize);
+        let out_pixels = w.checked_mul(h).ok_or_else(|| format!("not enough memory for a {w} × {h} raster"))?;
+        let max = rustgis_data::raster::max_samples();
+        let mut kept_bands = 0usize;
+        let mut peak_bands = 0usize;
+        for (_, read, bands, same) in &loaded {
+            if !*same {
+                // `warp::project` may add an alpha band on a 3-band RGB image without nodata.
+                let proj_bands = read.band_count().saturating_add(1);
+                peak_bands = peak_bands.max(kept_bands.saturating_add(proj_bands));
+                kept_bands = kept_bands.saturating_add(bands.len());
+            }
+        }
+        // Final evaluation holds all kept resampled bands plus the output band.
+        peak_bands = peak_bands.max(kept_bands.saturating_add(1));
+        if out_pixels.checked_mul(peak_bands).is_none_or(|n| n > max) {
+            return Err(format!(
+                "bandMath needs {} × {} cells across {kept_bands} resampled band(s) plus the output, more than this computer's {max} samples: project or clip the inputs to a smaller grid first",
+                src.width, src.height
+            ));
+        }
+        src.require_coordinates()?;
+    }
+    let grid = rustgis_analysis::warp::Grid::of(src);
+    let flip_x = src.transform.pixel_width < 0.0;
+    let flip_y = src.transform.pixel_height > 0.0;
+    let mut storage = Vec::with_capacity(loaded.len());
+    for (layer_name, read, bands, same) in loaded {
+        if same {
+            storage.push(ExtraStorage::SameGrid { layer: layer_name, read, bands });
+            continue;
+        }
+        let default_method = if !read.data_type.starts_with("Float") {
+            rustgis_analysis::warp::Method::Sample(rustgis_analysis::warp::Resampling::Nearest)
+        } else {
+            rustgis_analysis::warp::Method::Sample(rustgis_analysis::warp::Resampling::Bilinear)
+        };
+        let method = plan.resampling.unwrap_or(default_method);
+        let used = method.used_on(&read);
+        let orig_bands = read.band_count();
+        let mut projected = rustgis_analysis::warp::project(&read, &grid, method, layer_name.clone())?;
+        let added_alpha = (projected.band_count() == orig_bands + 1)
+            .then(|| projected.bands.get_mut(orig_bands).map(|b| std::mem::take(&mut b.data)))
+            .flatten();
+        let mut kept = Vec::with_capacity(bands.len());
+        for b in bands {
+            let data = take_projected_band(&mut projected, b, added_alpha.as_deref(), flip_x, flip_y)?;
+            kept.push((b, data));
+        }
+        let nodata = projected.nodata;
+        remaps.resampled.push(format!("{layer_name} resampled onto {}'s grid, {}", plan.primary_name, used.id()));
+        storage.push(ExtraStorage::Resampled { layer: layer_name, bands: kept, nodata });
+    }
+    Ok(storage)
+}
+
+fn collect_extra_bands<'a>(src: &'a Raster, plan: Option<&'a BandMathPlan>, storage: &'a [ExtraStorage]) -> Vec<rasterops::ExtraBand<'a>> {
+    let mut out = Vec::new();
+    if let Some(plan) = plan {
+        for &b in &plan.primary_bands {
+            if let Some(band) = src.bands.get(b) {
+                out.push(rasterops::ExtraBand { layer: &plan.primary_name, band: b, data: &band.data, nodata: src.nodata });
+            }
+        }
+    }
+    for item in storage {
+        match item {
+            ExtraStorage::SameGrid { layer, read, bands } => {
+                for &b in bands {
+                    if let Some(band) = read.bands.get(b) {
+                        out.push(rasterops::ExtraBand { layer, band: b, data: &band.data, nodata: read.nodata });
+                    }
+                }
+            }
+            ExtraStorage::Resampled { layer, bands, nodata } => {
+                for (b, data) in bands {
+                    out.push(rasterops::ExtraBand { layer, band: *b, data, nodata: *nodata });
+                }
+            }
+        }
+    }
+    out
+}
+
 /// What a raster function reads of the session, and the work that applies it.
 fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
     let src = raster_of(s, super::imagery::raster_name(s.map(), p)?)?;
     let target = resample_target(s, p)?;
+    let bm_plan = band_math_plan(s, p, &src)?;
     let name = out_name(p, format!("{}_{}", src.layer_name, ps(p, "function").unwrap_or("")))?;
     let defaults = s.raster_defaults.clone();
     let mut p = p.clone();
@@ -1998,9 +2219,11 @@ fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
         super::settle_bool(&mut p, "keep");
     }
     // A file too large to read whole at its full size: a block at a time, with the cells around
-    // each that a function over a cell's neighbours reads (#2865).
+    // each that a function over a cell's neighbours reads (#2865). Multi-raster bandMath reads
+    // whole layers instead so extra layers can align to the primary grid.
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(halo) = ps(&p, "function").and_then(super::in_blocks::function_halo)
+    if bm_plan.as_ref().is_none_or(|plan| plan.extras.is_empty())
+        && let Some(halo) = ps(&p, "function").and_then(super::in_blocks::function_halo)
         && let Some(blocks) = super::in_blocks::plan(s, &src, &name)?
     {
         let shape = function_shape(&p);
@@ -2009,7 +2232,8 @@ fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
             let made = blocks.with_halo(halo).run_window(
                 |block, ground, core| {
                     let mut remaps = Remaps::default();
-                    let pixels = apply_function(block, &p, None, &mut remaps, Some(ground), Some((core, false)))?;
+                    let extras = collect_extra_bands(block, bm_plan.as_ref(), &[]);
+                    let pixels = apply_function(block, &p, None, &extras, &mut remaps, Some(ground), Some((core, false)))?;
                     met.borrow_mut().add(remaps);
                     Ok(pixels)
                 },
@@ -2023,7 +2247,12 @@ fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
         let src = src.read()?;
         let target = read_target(target.as_ref())?;
         let mut remaps = Remaps::default();
-        let pixels = apply_function(&src, &p, target.as_deref(), &mut remaps, None, None)?;
+        let storage = match &bm_plan {
+            Some(plan) => load_band_math_extras(&src, plan, &mut remaps)?,
+            None => Vec::new(),
+        };
+        let extras = collect_extra_bands(&src, bm_plan.as_ref(), &storage);
+        let pixels = apply_function(&src, &p, target.as_deref(), &extras, &mut remaps, None, None)?;
         // Only a resample takes another raster's grid.
         let raster = derive_function(target.as_deref().unwrap_or(&src), &name, &p, pixels)?;
         let made = made_then(raster, None, Some(remaps.then()))?;
@@ -2172,6 +2401,7 @@ impl BlockRemaps {
             empty: self.empty.unwrap_or_default(),
             emptied: self.emptied.flatten(),
             past_f32: self.past_f32,
+            resampled: Vec::new(),
         }
     }
 }
@@ -2232,7 +2462,7 @@ fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String> {
                             core[2].saturating_add(halo).min(input.width as usize),
                             core[3].saturating_add(halo).min(input.height as usize),
                         ];
-                        let pixels = apply_function(input, st, None, &mut remaps, Some(ground), Some((kept, halo > 0)))
+                        let pixels = apply_function(input, st, None, &[], &mut remaps, Some(ground), Some((kept, halo > 0)))
                             .map_err(|e| format!("step {} ({}): {e}", i + 1, func(st)))?;
                         cur = Some(derive_function(input, &input.name, st, pixels)?);
                     }
@@ -2256,8 +2486,8 @@ fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String> {
             let f = func(st);
             let target = read_target(target.as_ref()).map_err(|e| format!("step {} ({f}): {e}", i + 1))?;
             let input = cur.as_ref().unwrap_or(&src);
-            let pixels =
-                apply_function(input, st, target.as_deref(), &mut remaps, None, None).map_err(|e| format!("step {} ({f}): {e}", i + 1))?;
+            let pixels = apply_function(input, st, target.as_deref(), &[], &mut remaps, None, None)
+                .map_err(|e| format!("step {} ({f}): {e}", i + 1))?;
             // Only a resample takes another raster's grid; otherwise the grid is the current one.
             let next = derive_function(target.as_deref().unwrap_or(input), &input.name, st, pixels)?;
             cur = Some(next);
@@ -3235,10 +3465,26 @@ fn resample_target_name(p: &Value) -> Result<Option<&str>, String> {
         Ok(None)
     }
 }
-/// Binds the actual primary raster and conditional resampling template.
+/// Binds the actual primary raster, conditional resampling template, and any layers quoted in a
+/// `bandMath` expression.
 fn function_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let s = input;
-    super::Inputs::named(s.map(), [super::imagery::raster_name(s.map(), p)?].into_iter().chain(resample_target_name(p)?))
+    let primary = super::imagery::raster_name(s.map(), p)?;
+    let mut names: Vec<String> = vec![primary.to_string()];
+    if let Some(target) = resample_target_name(p)? {
+        names.push(target.to_string());
+    }
+    if ps(p, "function") == Some("bandMath")
+        && let Some(expr) = ps(p, "expression")
+        && let Ok(refs) = rasterops::band_math_refs(expr)
+    {
+        for r in refs {
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(&r.layer)) {
+                names.push(r.layer);
+            }
+        }
+    }
+    super::Inputs::named(s.map(), names.iter().map(String::as_str))
 }
 /// Collects each function's actual target choice in step order.
 fn chain_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {

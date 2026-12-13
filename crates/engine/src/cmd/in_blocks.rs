@@ -189,6 +189,13 @@ pub(crate) fn writes_file(context: &impl super::InputSource, id: &str, params: &
         return false;
     }
     let Some(name) = params.get("layer").and_then(Value::as_str) else { return false };
+    if id == "raster.function"
+        && params.get("function").and_then(Value::as_str) == Some("bandMath")
+        && let Some(expr) = params.get("expression").and_then(Value::as_str)
+        && rustgis_analysis::rasterops::band_math_refs(expr).is_ok_and(|refs| refs.iter().any(|r| !r.layer.eq_ignore_ascii_case(name)))
+    {
+        return false;
+    }
     let Some((full, bands)) = Input::of(context, name).ok().and_then(|i| Some((too_large(&i)?, i.held().band_count()))) else {
         return false;
     };
