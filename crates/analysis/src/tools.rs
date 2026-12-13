@@ -7056,11 +7056,12 @@ fn with_note(e: String, note: Option<&str>) -> String {
 
 fn kriging_auto_cell(extent: &Extent, n: usize, neighbours: usize) -> f64 {
     let k = if neighbours == 0 { 12.min(n) } else { neighbours.clamp(2, n.clamp(2, 32)) };
-    let work_per_cell = n.saturating_add((k * k * k) / 3);
+    let work_per_cell = crate::knn::query_work(n, k).saturating_add((k * k * k) / 3);
+    let build = crate::knn::build_work(n);
     let mut cell = (extent.width().max(extent.height()) / 250.0).max(1e-5);
     let cells = |c: f64| ((extent.width() / c).ceil().max(1.0) * (extent.height() / c).ceil().max(1.0)) as usize;
     for _ in 0..200 {
-        if cells(cell).saturating_mul(work_per_cell) <= crate::kriging::MAX_KRIGING_WORK {
+        if build.saturating_add(cells(cell).saturating_mul(work_per_cell)) <= crate::kriging::MAX_KRIGING_WORK {
             break;
         }
         cell *= 1.1;
