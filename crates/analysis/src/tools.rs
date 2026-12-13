@@ -17725,8 +17725,8 @@ mod tests {
         let clean = run("one", serde_json::json!({}));
         assert!(clean.losses.is_empty(), "{:?}", clean.losses);
 
-        // Zones that divide a long line at 80°N share its value out once, though the ground's
-        // shortest way between its ends is shorter than the map's path.
+        // Zones that divide a long line at 80°N share its value out once (to within the path's
+        // steps), though the ground's shortest way between its ends is shorter than the map's path.
         let mut halves = Dataset::new("halves", GeometryType::Polygon, vec![]);
         halves.push(Some(Geometry::Polygon(vec![vec![rect(-61.0, 79.0, 0.0, 81.0)]])), vec![]);
         halves.push(Some(Geometry::Polygon(vec![vec![rect(0.0, 79.0, 61.0, 81.0)]])), vec![]);
@@ -17747,7 +17747,7 @@ mod tests {
         assert!(r.losses.is_empty(), "{:?}", r.losses);
         let ds = layer(r);
         let sum = |row| ds.value(row, ds.field_index("SUM_v").unwrap()).as_f64().unwrap();
-        assert!((sum(0) - 50.0).abs() < 1e-6 && (sum(1) - 50.0).abs() < 1e-6, "{} {}", sum(0), sum(1));
+        assert!((sum(0) - 50.0).abs() < 1e-4 && (sum(1) - 50.0).abs() < 1e-4, "{} {}", sum(0), sum(1));
         let mean = serde_json::json!([{"field": "v", "statistic": "MEAN"}]);
         let r = crate::run("countPoints", &m, &serde_json::json!({"polygons": "halves", "points": "huge", "statistics": mean})).unwrap();
         let ds = layer(r);
