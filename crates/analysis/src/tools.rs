@@ -7733,9 +7733,16 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
         zones_polar = polar(polys, &all_zone_rows);
         feats_polar = polar(pts, &feature_rows);
     } else if kind == SummaryKind::Lines && !own_plane {
-        // A line not split at the antimeridian is clipped and measured the long way round, as
-        // the map draws it: said, as the line may have meant the short way.
+        // A line or zone not split at the antimeridian is clipped and measured the long way
+        // round, as the map draws it: said, as it may have meant the short way.
         feats_unsplit = feature_rows.iter().filter(|&&r| pts.features.geometry(r).is_some_and(line_jumps)).count();
+        let jumps = |g: &Geometry| {
+            has_polygon_shape(g)
+                && matches!(g, Geometry::Polygon(polys) if polys.iter().flatten().any(|r| {
+                    r.iter().zip(r.iter().cycle().skip(1)).any(|(a, b)| (b.x - a.x).abs() > 180.0) && rustgis_geom::ring_pole_turns(r) == 0
+                }))
+        };
+        zones_unsplit = (0..polys.features.len()).filter(|&r| polys.features.geometry(r).is_some_and(jumps)).count();
     }
 
     // Prepare each polygon zone: row index, oriented/valid mask, plane extent, and pole flags.
@@ -7810,7 +7817,12 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     let mut w_sums: Vec<Vec<(f64, bool, bool)>> = if num_w_sums == 0 {
         Vec::new()
     } else {
-        charge(&mut held_bytes, zone_count.saturating_mul(num_w_sums).saturating_mul(std::mem::size_of::<(f64, bool, bool)>()))?;
+        charge(
+            &mut held_bytes,
+            zone_count.saturating_mul(
+                num_w_sums.saturating_mul(std::mem::size_of::<(f64, bool, bool)>()).saturating_add(std::mem::size_of::<Vec<()>>()),
+            ),
+        )?;
         vec![vec![(0.0, false, false); num_w_sums]; zone_count]
     };
     // Each zone's weighted MEAN, kept as the mean so far and the weight so far (no product of a
@@ -7818,7 +7830,12 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     let mut w_means: Vec<Vec<(f64, f64, bool)>> = if num_w_means == 0 {
         Vec::new()
     } else {
-        charge(&mut held_bytes, zone_count.saturating_mul(num_w_means).saturating_mul(std::mem::size_of::<(f64, f64, bool)>()))?;
+        charge(
+            &mut held_bytes,
+            zone_count.saturating_mul(
+                num_w_means.saturating_mul(std::mem::size_of::<(f64, f64, bool)>()).saturating_add(std::mem::size_of::<Vec<()>>()),
+            ),
+        )?;
         vec![vec![(0.0, 0.0, false); num_w_means]; zone_count]
     };
     let mut members: Vec<Vec<usize>> = if !needs_members {
@@ -7948,7 +7965,8 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
                 if use_weights {
                     for (req_i, req) in requests.iter().enumerate() {
                         let value = pts.value(r, req.field);
-                        let past_2_53 = matches!(value, Value::Int(i) if i.unsigned_abs() > 1 << 53);
+                        // A whole number a decimal can't hold exactly (compared widened, as i64::MAX rounds up).
+                        let past_2_53 = matches!(value, Value::Int(i) if (*i as f64) as i128 != i128::from(*i));
                         if let Some(slot) = weighted_sum_slots.get(req_i).and_then(|s| *s) {
                             // A part that couldn't be measured is left out, as the loss says.
                             if measure_ok
@@ -8049,12 +8067,15 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     let width = out.fields.len();
     let mut kept_zones = 0usize;
 
-    // For each request, how many of its weighted results took a whole number past 2^53.
+    // For each request, how many of its weighted results took a whole number past 2^53, and how
+    // many came out too large to hold.
     let mut weighted_rounded = vec![0usize; requests.len()];
+    let mut weighted_unrepresentable = vec![0usize; requests.len()];
     let compute_zone_stats = |row: usize,
                               records: &mut Vec<usize>,
                               unweighted_rounded: &mut Rounded,
-                              weighted_rounded: &mut Vec<usize>|
+                              weighted_rounded: &mut Vec<usize>,
+                              weighted_unrepresentable: &mut Vec<usize>|
      -> Result<Vec<Value>, String> {
         let mut stat_vals = vec![Value::Null; requests.len()];
         if !unweighted_only.is_empty() {
@@ -8073,6 +8094,12 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
                     && let Some(dst) = stat_vals.get_mut(req_i)
                 {
                     *dst = if any && sum.is_finite() { Value::Float(sum) } else { Value::Null };
+                    if any
+                        && !sum.is_finite()
+                        && let Some(n) = weighted_unrepresentable.get_mut(req_i)
+                    {
+                        *n += 1;
+                    }
                     if past && let Some(n) = weighted_rounded.get_mut(req_i) {
                         *n += 1;
                     }
@@ -8109,7 +8136,8 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
             }
             if !requests.is_empty() {
                 let mut records = members.get_mut(row).map(std::mem::take).unwrap_or_default();
-                let stat_vals = compute_zone_stats(row, &mut records, &mut unweighted_rounded, &mut weighted_rounded)?;
+                let stat_vals =
+                    compute_zone_stats(row, &mut records, &mut unweighted_rounded, &mut weighted_rounded, &mut weighted_unrepresentable)?;
                 for (i, v) in stat_vals.into_iter().enumerate() {
                     out.features.set_value(row, first_stat + i, v);
                 }
@@ -8145,7 +8173,8 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
             }
             if !requests.is_empty() {
                 let mut records = members.get_mut(row).map(std::mem::take).unwrap_or_default();
-                let stat_vals = compute_zone_stats(row, &mut records, &mut unweighted_rounded, &mut weighted_rounded)?;
+                let stat_vals =
+                    compute_zone_stats(row, &mut records, &mut unweighted_rounded, &mut weighted_rounded, &mut weighted_unrepresentable)?;
                 for (i, v) in stat_vals.into_iter().enumerate() {
                     if let Some(slot) = attrs.get_mut(first_stat + i) {
                         *slot = v;
@@ -8299,19 +8328,18 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
 
     let (said, mut losses) = rounded_notice(&rounded, out.fields.get(first_stat..).unwrap_or_default());
     messages.extend(said);
-    losses.extend(
-        approximated
-            .into_iter()
-            .map(|text| rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::ApproximatedOverlayShare, text }),
-    );
+    // One notice for each kind of loss, naming each of its causes.
+    let loss = |code, parts: Vec<String>| {
+        (!parts.is_empty()).then(|| rustgis_data::loss::LossMessage { code, text: format!("Summarize Within: {}", parts.join("; ")) })
+    };
+    let approximated = approximated.into_iter().map(|t| t.trim_start_matches("Summarize Within: ").to_string()).collect();
+    losses.extend(loss(rustgis_data::loss::LossCode::ApproximatedOverlayShare, approximated));
+    let mut dropped = Vec::new();
     if dropped_zones > 0 {
-        losses.push(rustgis_data::loss::LossMessage {
-            code: rustgis_data::loss::LossCode::DroppedFeature,
-            text: format!(
-                "Summarize Within: {dropped_zones} feature(s) of '{}' have no polygon with area and were dropped (keepAll is false): no geometry, a point or line, or a polygon with no area",
-                polys.name
-            ),
-        });
+        dropped.push(format!(
+            "{dropped_zones} feature(s) of '{}' have no polygon with area and were dropped (keepAll is false): no geometry, a point or line, or a polygon with no area",
+            polys.name
+        ));
     }
     if left_out_count > 0 {
         let reason = match kind {
@@ -8319,21 +8347,22 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
             SummaryKind::Lines => "no geometry, non-finite or zero-length geometry, or a point or polygon rather than a line",
             SummaryKind::Polygons => "no geometry, non-finite or zero-area geometry, or a point or line rather than a polygon",
         };
-        losses.push(rustgis_data::loss::LossMessage {
-            code: rustgis_data::loss::LossCode::DroppedFeature,
-            text: format!("Summarize Within: {left_out_count} feature(s) of '{}' left out, with their values: {reason}", pts.name),
-        });
+        dropped.push(format!("{left_out_count} feature(s) of '{}' left out, with their values: {reason}", pts.name));
     }
+    losses.extend(loss(rustgis_data::loss::LossCode::DroppedFeature, dropped));
+    let mut unmeasured = Vec::new();
     if unplaced_count > 0 {
-        losses.push(rustgis_data::loss::LossMessage {
-            code: rustgis_data::loss::LossCode::DroppedCalculationResult,
-            text: format!(
-                "Summarize Within: {unplaced_count} feature(s) of '{}' have a place with no longitude/latitude (beyond the poles, or not convertible from {}), so their area/length couldn't be measured: the zones they meet count them, with no area/length, and weighted statistics leave out what couldn't be measured",
-                pts.name,
-                to_lonlat.as_ref().map(|t| t.source().label()).unwrap_or_default()
-            ),
-        });
+        unmeasured.push(format!(
+            "{unplaced_count} feature(s) of '{}' have a place with no longitude/latitude (beyond the poles, or not convertible from {}), so their area/length couldn't be measured: the zones they meet count them, with no area/length, and weighted statistics leave out what couldn't be measured",
+            pts.name,
+            to_lonlat.as_ref().map(|t| t.source().label()).unwrap_or_default()
+        ));
     }
+    let unrepresentable: usize = weighted_unrepresentable.iter().sum();
+    if unrepresentable > 0 {
+        unmeasured.push(format!("{unrepresentable} weighted statistic(s) came out too large for a decimal number and were left empty"));
+    }
+    losses.extend(loss(rustgis_data::loss::LossCode::DroppedCalculationResult, unmeasured));
 
     let output = match group_table {
         Some(table) => Output::Layers(vec![OutputLayer::Vector(out), OutputLayer::Table(table)]),
@@ -8393,38 +8422,25 @@ fn to_lonlat_checked<'a>(to: &rustgis_data::raster::Reprojection, g: &'a Geometr
 }
 
 /// The ground length (metres) of a lon/lat line geometry on the WGS 84 ellipsoid, as Calculate
-/// Geometry Attributes gives it; zero for any other geometry. A step of more than 180° in
-/// longitude (a line not split at the antimeridian) is taken the long way round, as the map
-/// draws it and the overlay clips it, so a part's length and the whole's agree.
+/// Geometry Attributes gives it, the shortest way between each two vertices; zero for any other
+/// geometry. A line's share of a zone follows the map's path instead ([`along_path`]).
 fn ground_line_length(g: &Geometry) -> f64 {
     use geo::{Geodesic, Length};
-    let Geometry::Line(parts) = g else { return 0.0 };
-    let mut total = 0.0;
-    for p in parts {
-        let mut path: Vec<Coord> = Vec::with_capacity(p.len());
-        for (i, c) in p.iter().enumerate() {
-            if let Some(prev) = i.checked_sub(1).and_then(|j| p.get(j))
-                && (c.x - prev.x).abs() > 180.0
-            {
-                // Thirds, each under 120° of longitude, keep each geodesic on the map's side.
-                for t in [1.0 / 3.0, 2.0 / 3.0] {
-                    path.push(Coord::new(prev.x + (c.x - prev.x) * t, prev.y + (c.y - prev.y) * t));
-                }
-            }
-            path.push(*c);
-        }
-        total += Geodesic.length(&lonlat_line(&path));
+    match g {
+        Geometry::Line(parts) => parts.iter().map(|p| Geodesic.length(&lonlat_line(p))).sum::<f64>(),
+        _ => 0.0,
     }
-    total
 }
 
 /// How many steps a line's longer side is cut into for [`along_path`].
 const PATH_STEPS: u32 = 256;
 
-/// The line `g` with each segment cut into steps of at most `step` in the run's coordinates (at
-/// most [`PATH_STEPS`] a segment), so that measured on the ground it follows the path the overlay
-/// clips rather than the shortest way between its vertices.
+/// The line `g` with each segment cut into steps of at most `step` in the run's plane (at most
+/// [`PATH_STEPS`] a segment), each step straight in the plane as the overlay clips it, so that
+/// measured on the ground it follows the overlay's path rather than the shortest way between its
+/// vertices (the long way round for a line not split at the antimeridian).
 fn along_path(g: &Geometry, step: f64) -> Geometry {
+    use crate::convert::{from_plane, to_plane};
     let Geometry::Line(parts) = g else { return g.clone() };
     let parts = parts
         .iter()
@@ -8432,11 +8448,12 @@ fn along_path(g: &Geometry, step: f64) -> Geometry {
             let mut path: Vec<Coord> = Vec::with_capacity(p.len());
             for (i, c) in p.iter().enumerate() {
                 if let Some(prev) = i.checked_sub(1).and_then(|j| p.get(j)) {
-                    let span = (c.x - prev.x).hypot(c.y - prev.y);
+                    let (a, b) = (to_plane(*prev), to_plane(*c));
+                    let span = (b.x - a.x).hypot(b.y - a.y);
                     let n = if step > 0.0 && span.is_finite() { (span / step).ceil().clamp(1.0, f64::from(PATH_STEPS)) as u32 } else { 1 };
                     for k in 1..n {
                         let t = f64::from(k) / f64::from(n);
-                        path.push(Coord::new(prev.x + (c.x - prev.x) * t, prev.y + (c.y - prev.y) * t));
+                        path.push(from_plane(Coord::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)));
                     }
                 }
                 path.push(*c);
@@ -8575,9 +8592,8 @@ fn summarize_line_feature(
     // in the run's coordinates), the whole and its parts alike, so the parts of a line its zones
     // divide share out its value once. Their lengths in the zones stay as Calculate Geometry
     // measures them.
-    // In the line's own coordinates, which the overlay's parts come back in.
-    let own = g.extent();
-    let step = own.width().max(own.height()) / f64::from(PATH_STEPS);
+    // In the run's plane, where the overlay clips (`ext` is the line's extent there).
+    let step = ext.width().max(ext.height()) / f64::from(PATH_STEPS);
     let path_len = |part: &Geometry| {
         to_lonlat_checked(to_lonlat, &along_path(part, step)).map(|ll| ground_line_length(&ll)).filter(|l| *l > 0.0 && l.is_finite())
     };
@@ -9882,6 +9898,13 @@ fn tabulate_intersection(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         1 => messages.push("1 class feature lies partly or wholly outside the zones: its value outside isn't shared out".into()),
         n => messages.push(format!("{n} class features lie partly or wholly outside the zones: their values outside aren't shared out")),
     }
+    // One notice for the kind, naming each case.
+    let losses = if losses.len() > 1 {
+        let text = losses.into_iter().map(|l| l.text).collect::<Vec<_>>().join("; ");
+        vec![rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::ApproximatedOverlayShare, text }]
+    } else {
+        losses
+    };
     Ok(ToolResult { losses, output: Output::Table(out), messages })
 }
 
@@ -17753,8 +17776,9 @@ mod tests {
         let ds = layer(r);
         assert_eq!(ds.value(0, ds.field_index("MEAN_v").unwrap()), &Value::Float(0.0));
         let r = crate::run("countPoints", &m, &serde_json::json!({"polygons": "halves", "points": "pts", "keepAll": false})).unwrap();
+        // One notice for the kind, naming both the zone and the point.
         let said: Vec<_> = r.losses.iter().map(|l| (l.code, l.text.contains("'halves'"), l.text.contains("'pts'"))).collect();
-        assert_eq!(said, [(LossCode::DroppedFeature, true, false), (LossCode::DroppedFeature, false, true)], "{:?}", r.losses);
+        assert_eq!(said, [(LossCode::DroppedFeature, true, true)], "{:?}", r.losses);
         let r = crate::run("countPoints", &m, &serde_json::json!({"polygons": "halves", "points": "pts"})).unwrap();
         assert_eq!(r.losses.len(), 1, "only the point is lost with keepAll: {:?}", r.losses);
     }
