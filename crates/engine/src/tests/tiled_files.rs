@@ -769,6 +769,76 @@ fn band_math_reading_another_layer_refuses_a_file_too_large_to_read_whole() {
     assert!(s.map().layer_by_name("one").is_some());
 }
 
+/// A multi-input function chain (one with a step `input` or a `bandMath` quoted reference) never
+/// streams in blocks: over a file too large to read whole at its full size, it refuses with advice
+/// to clip instead of reading an overview, and `in_blocks::writes_file` agrees.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn function_chain_multi_input_refuses_files_too_large_to_read_whole() {
+    struct Live;
+    impl crate::policy::Revocation for Live {
+        fn allows(&self, _: crate::policy::Effects) -> bool {
+            true
+        }
+    }
+    let d = dir("chain-multi-input");
+    let path = thousandths(&d);
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.path = Some(d.join("Survey.rgis"));
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    s.run("layer.addData", &json!({"path": path, "name": "other"})).unwrap();
+    let _blocks = BlocksPast::at(900_000);
+    let scope = crate::policy::Scope::assistant(8, std::sync::Arc::new(Live));
+
+    for p in [
+        json!({"layer": "checks", "steps": [{"function": "slope", "id": "s"}, {"function": "bandMath", "input": "checks", "expression": "'s' + 'other'"}], "name": "out"}),
+        json!({"layer": "checks", "steps": [{"function": "slope", "input": "other"}], "name": "out"}),
+        json!({"layer": "checks", "steps": [{"function": "bandMath", "expression": "'checks' * 2"}], "name": "out"}),
+    ] {
+        // `in_blocks::writes_file` agrees: multi-input chains never stream to a file in blocks.
+        assert!(matches!(
+            s.review(&scope, &crate::policy::Call::command("raster.functionChain", p.clone())),
+            crate::policy::Outcome::Allowed
+        ));
+        let e = s.run("raster.functionChain", &p).unwrap_err();
+        assert!(e.contains("too large to read whole") && e.contains("clip"), "{e}");
+        assert!(s.map().layer_by_name("out").is_none());
+    }
+    drop(_blocks);
+
+    // Combined file-backed layers past `holds(whole)` are refused before reading.
+    let _blocks = BlocksPast::at(6_000_000);
+    s.run("layer.addData", &json!({"path": path, "name": "third"})).unwrap();
+    s.run("layer.addData", &json!({"path": path, "name": "fourth"})).unwrap();
+    let p = json!({
+        "layer": "checks",
+        "steps": [
+            {"function": "bandMath", "id": "a", "input": "other", "expression": "b1"},
+            {"function": "bandMath", "input": "checks", "expression": "'a' + 'third' + 'fourth'"}
+        ],
+        "name": "too_many"
+    });
+    let e = s.run("raster.functionChain", &p).unwrap_err();
+    assert!(e.contains("the layers this chain reads") && e.contains("clip"), "{e}");
+    assert!(s.map().layer_by_name("too_many").is_none());
+
+    // When the layers fit together, the multi-input chain succeeds.
+    s.run(
+        "raster.functionChain",
+        &json!({
+            "layer": "checks",
+            "steps": [
+                {"function": "bandMath", "id": "a", "expression": "b1"},
+                {"function": "bandMath", "input": "checks", "expression": "'a' + 'other'"}
+            ],
+            "name": "fits"
+        }),
+    )
+    .unwrap();
+    assert!(s.map().layer_by_name("fits").is_some());
+}
+
 /// Indices over a layer read in place whose file is too large to read whole at its full size run
 /// a block at a time (#2865): the result is the index of the file held whole, pixel for pixel, at
 /// its full size. One too large to hold is written to a tiled GeoTIFF in the project's results

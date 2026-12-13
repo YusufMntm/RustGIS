@@ -49,13 +49,29 @@ pub(crate) fn function_halo(function: &str) -> Option<u32> {
     }
 }
 
+/// Whether any step in `steps` reads another input (an explicit non-null `"input"` or a `bandMath`
+/// quoted layer/step reference): such chains read whole rasters and never run a block at a time.
+pub(crate) fn chain_has_multi_input(steps: &[Value]) -> bool {
+    steps.iter().any(|st| {
+        st.get("input").is_some_and(|v| !v.is_null())
+            || (st.get("function").and_then(Value::as_str) == Some("bandMath")
+                && st
+                    .get("expression")
+                    .and_then(Value::as_str)
+                    .is_some_and(|expr| !rustgis_analysis::rasterops::band_math_refs(expr).is_ok_and(|refs| refs.is_empty())))
+    })
+}
+
 /// The cells around a block a chain of raster functions (`steps`) reads with it: what each step
 /// reads, added, as each works on the one before. `None` when a step doesn't work in blocks; when
-/// it remaps or thresholds after a step over neighbours, as its ranges would then be tested on
-/// a block's margin too, whose cells are made from fewer neighbours than in the whole raster; or
-/// when a slope in percent, whose cells past Float32's range are counted where they're kept,
-/// isn't its last step.
+/// any step names an `"input"` or quotes a layer/step in `bandMath`; when it remaps or thresholds
+/// after a step over neighbours, as its ranges would then be tested on a block's margin too, whose
+/// cells are made from fewer neighbours than in the whole raster; or when a slope in percent, whose
+/// cells past Float32's range are counted where they're kept, isn't its last step.
 pub(crate) fn chain_halo(steps: &[Value]) -> Option<u32> {
+    if chain_has_multi_input(steps) {
+        return None;
+    }
     let function = |st: &Value| st.get("function").and_then(Value::as_str).unwrap_or_default().to_string();
     let after = steps.iter().skip_while(|st| function_halo(&function(st)) == Some(0));
     if after.into_iter().any(|st| matches!(function(st).as_str(), "remap" | "threshold")) {
