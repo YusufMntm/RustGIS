@@ -85,31 +85,420 @@ pub struct CogInfo {
     pub bytes: u64,
 }
 
-/// The type of every sample in a file.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Sample {
-    Byte,
-    Short,
-    Float,
+/// The pixel type of every sample in a written GeoTIFF or COG.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelType {
+    UInt8,
+    Int16,
+    UInt16,
+    Int32,
+    Float32,
+    Float64,
 }
 
-impl Sample {
-    fn bytes(self) -> usize {
+impl PixelType {
+    /// Every supported export pixel type.
+    pub const ALL: [PixelType; 6] = [Self::UInt8, Self::Int16, Self::UInt16, Self::Int32, Self::Float32, Self::Float64];
+
+    /// Parses a pixel type name, ignoring surrounding whitespace and ASCII case.
+    pub fn parse(name: &str) -> Option<PixelType> {
+        let trimmed = name.trim();
+        Self::ALL.into_iter().find(|t| t.name().eq_ignore_ascii_case(trimmed))
+    }
+
+    /// Canonical GDAL / RustGIS name of this pixel type.
+    pub const fn name(self) -> &'static str {
         match self {
-            Sample::Byte => 1,
-            Sample::Short => 2,
-            Sample::Float => 4,
+            Self::UInt8 => "UInt8",
+            Self::Int16 => "Int16",
+            Self::UInt16 => "UInt16",
+            Self::Int32 => "Int32",
+            Self::Float32 => "Float32",
+            Self::Float64 => "Float64",
         }
     }
 
-    /// BitsPerSample and SampleFormat (1 unsigned whole numbers, 3 floats).
-    fn tiff_type(self) -> (u16, u16) {
+    /// Bytes per sample.
+    pub(super) const fn bytes(self) -> usize {
         match self {
-            Sample::Byte => (8, 1),
-            Sample::Short => (16, 1),
-            Sample::Float => (32, 3),
+            Self::UInt8 => 1,
+            Self::Int16 | Self::UInt16 => 2,
+            Self::Int32 | Self::Float32 => 4,
+            Self::Float64 => 8,
         }
     }
+
+    /// BitsPerSample and SampleFormat (1 unsigned int, 2 signed int, 3 IEEE float).
+    pub(super) const fn tiff_type(self) -> (u16, u16) {
+        match self {
+            Self::UInt8 => (8, 1),
+            Self::Int16 => (16, 2),
+            Self::UInt16 => (16, 1),
+            Self::Int32 => (32, 2),
+            Self::Float32 => (32, 3),
+            Self::Float64 => (64, 3),
+        }
+    }
+
+    /// Whether this type holds floating-point samples.
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::Float32 | Self::Float64)
+    }
+
+    /// Whether this type holds signed integer samples.
+    pub const fn is_signed_int(self) -> bool {
+        matches!(self, Self::Int16 | Self::Int32)
+    }
+
+    /// Exact inclusive range of an integer pixel type, or `None` for floats.
+    pub const fn int_range(self) -> Option<(f64, f64)> {
+        match self {
+            Self::UInt8 => Some((0.0, 255.0)),
+            Self::Int16 => Some((-32_768.0, 32_767.0)),
+            Self::UInt16 => Some((0.0, 65_535.0)),
+            Self::Int32 => Some((-2_147_483_648.0, 2_147_483_647.0)),
+            Self::Float32 | Self::Float64 => None,
+        }
+    }
+
+    /// Opaque alpha value for this pixel type.
+    pub(super) const fn alpha_max(self) -> f32 {
+        match self {
+            Self::UInt8 => 255.0,
+            Self::Int16 => 32_767.0,
+            Self::UInt16 => 65_535.0,
+            Self::Int32 => 2_147_483_647.0,
+            Self::Float32 | Self::Float64 => 1.0,
+        }
+    }
+
+    /// Whether this pixel type can hold `v` as a NoData value.
+    pub fn holds_nodata(self, v: f64) -> bool {
+        if !v.is_finite() {
+            return false;
+        }
+        match self.int_range() {
+            Some((lo, hi)) => v.fract() == 0.0 && (lo..=hi).contains(&v),
+            None => match self {
+                Self::Float32 => (v as f32).is_finite(),
+                Self::Float64 => true,
+                _ => false,
+            },
+        }
+    }
+
+    /// Error message explaining why `v` cannot be held as NoData by this pixel type.
+    pub fn nodata_refusal(self, v: f64) -> String {
+        match self {
+            Self::UInt8 => format!("noData {v} does not fit UInt8 (whole numbers 0 to 255)"),
+            Self::Int16 => format!("noData {v} does not fit Int16 (whole numbers -32768 to 32767)"),
+            Self::UInt16 => format!("noData {v} does not fit UInt16 (whole numbers 0 to 65535)"),
+            Self::Int32 => format!("noData {v} does not fit Int32 (whole numbers -2147483648 to 2147483647)"),
+            Self::Float32 => format!("noData {v} does not fit Float32 (finite 32-bit floating-point numbers)"),
+            Self::Float64 => format!("noData {v} must be a finite number"),
+        }
+    }
+
+    /// Converts a valid finite `f32` cell to this type's numeric value (rounded to nearest and
+    /// clipped to range for integer types; widened for Float64).
+    pub(super) fn convert_valid(self, v: f32) -> f64 {
+        let d = f64::from(v);
+        match self.int_range() {
+            Some((lo, hi)) => d.round().clamp(lo, hi),
+            None => d,
+        }
+    }
+
+    /// Appends `v` encoded in little-endian bytes for this pixel type.
+    pub(super) fn write_sample(self, v: f64, out: &mut Vec<u8>) {
+        match self {
+            Self::UInt8 => out.push(v as u8),
+            Self::Int16 => out.extend_from_slice(&(v as i16).to_le_bytes()),
+            Self::UInt16 => out.extend_from_slice(&(v as u16).to_le_bytes()),
+            Self::Int32 => out.extend_from_slice(&(v as i32).to_le_bytes()),
+            Self::Float32 => out.extend_from_slice(&(v as f32).to_le_bytes()),
+            Self::Float64 => out.extend_from_slice(&v.to_le_bytes()),
+        }
+    }
+
+    /// Formats a NoData value for the `GDAL_NODATA` ASCII tag.
+    pub(super) fn format_nodata_tag(self, v: f64) -> String {
+        if self.int_range().is_some() {
+            (v as i64).to_string()
+        } else if v == 0.0 {
+            "0".to_string()
+        } else {
+            v.to_string()
+        }
+    }
+}
+
+pub(super) type Sample = PixelType;
+
+/// Explicit pixel-type and NoData choices when exporting a GeoTIFF or COG.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ExportOptions {
+    pub data_type: Option<PixelType>,
+    pub nodata: Option<f64>,
+}
+
+/// What fitting a raster's values and NoData to an export pixel type did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportSummary {
+    pub data_type: PixelType,
+    /// 0-based band indices written into the file.
+    pub bands: Vec<usize>,
+    /// Valid cells across the written bands.
+    pub valid_cells: u64,
+    /// Valid cells rounded to the nearest whole number (inside the type's range).
+    pub rounded_cells: u64,
+    /// Largest rounding delta among rounded (non-clipped) cells.
+    pub max_round: f64,
+    /// Valid cells clipped to the type's range ends.
+    pub clipped_cells: u64,
+    /// The layer's original NoData value, if any.
+    pub original_nodata: Option<f64>,
+    /// The NoData value written into the file, if any.
+    pub written_nodata: Option<f64>,
+    /// Whether the writer chose or dropped NoData automatically to fit the type.
+    pub nodata_fitted: bool,
+    /// Whether the caller passed `noData` explicitly.
+    pub nodata_explicit: bool,
+    /// Valid converted cells equal to `written_nodata` (possible only with explicit `noData`).
+    pub nodata_collisions: u64,
+}
+
+/// Priority fallback candidates for Int32 NoData (all exact in `f32` except `i32::MAX`, checked in order).
+const INT32_CANDIDATES: [i32; 7] = [i32::MIN, i32::MAX, -9999, -99999, -999999, -16_777_216, 0];
+/// Start of a 65,536-value Int32 fallback window whose values are all exact in `f32`.
+const INT32_FALLBACK_BASE: i32 = -16_777_216;
+/// Priority fallback candidates for Float32 NoData when the layer's NoData overflows `f32`.
+const FLOAT32_CANDIDATES: [f32; 4] = [-3.4e38, -9999.0, -1e38, 0.0];
+
+/// Scans `bands` of `r` once (with Cancel checks and at most 8 KiB of occupancy state) to count
+/// rounded and clipped cells and pick or validate the NoData value for `target`.
+pub(super) fn plan_export(
+    r: &Raster,
+    bands: &[usize],
+    alpha_band: Option<usize>,
+    alpha_replaces_nodata: bool,
+    target: PixelType,
+    explicit_nodata: Option<f64>,
+    wrap_err: fn(String) -> DataError,
+) -> Result<ExportSummary> {
+    if let Some(nd) = explicit_nodata {
+        if alpha_replaces_nodata {
+            return Err(wrap_err("a cloud-optimised GeoTIFF with an alpha channel uses alpha for empty pixels, not noData".into()));
+        }
+        if !target.holds_nodata(nd) {
+            return Err(wrap_err(target.nodata_refusal(nd)));
+        }
+    }
+    let src_opaque = super::alpha_max(&r.data_type);
+    let dst_opaque = target.alpha_max();
+    let scale_alpha = alpha_band.is_some() && src_opaque != dst_opaque;
+    let track_auto = !alpha_replaces_nodata && explicit_nodata.is_none();
+
+    let mut used_u8 = [0u64; 4];
+    let mut used_16 =
+        if track_auto && matches!(target, PixelType::UInt16 | PixelType::Int16 | PixelType::Int32) { vec![0u64; 1024] } else { Vec::new() };
+    let mut orig_hit = false;
+    let orig_fits = r.nodata.filter(|&d| target.holds_nodata(d));
+    let mut i32_cand_hit = [false; INT32_CANDIDATES.len()];
+    let mut f32_cand_hit = [false; FLOAT32_CANDIDATES.len()];
+
+    let mut valid_cells = 0u64;
+    let mut rounded_cells = 0u64;
+    let mut max_round = 0.0f64;
+    let mut clipped_cells = 0u64;
+    let mut has_invalid = false;
+    let mut nodata_collisions = 0u64;
+    let mut seen = 0usize;
+
+    for &bi in bands {
+        let band = r.bands.get(bi).ok_or_else(|| wrap_err(format!("the raster has no band {}", bi + 1)))?;
+        let is_alpha = alpha_band == Some(bi);
+        for &v in &band.data {
+            if seen.is_multiple_of(1 << 20) {
+                crate::progress::check()?;
+            }
+            seen += 1;
+            let valid = if alpha_replaces_nodata && !is_alpha { v.is_finite() } else { r.is_valid(v) };
+            if !valid {
+                has_invalid = true;
+                continue;
+            }
+            valid_cells += 1;
+            let d = if is_alpha && scale_alpha {
+                ((f64::from(v) / f64::from(src_opaque)).clamp(0.0, 1.0)) * f64::from(dst_opaque)
+            } else {
+                f64::from(v)
+            };
+            let out_val = if let Some((lo, hi)) = target.int_range() {
+                let rounded = d.round();
+                let clamped = rounded.clamp(lo, hi);
+                if clamped != rounded {
+                    clipped_cells += 1;
+                } else if rounded != d {
+                    rounded_cells += 1;
+                    let diff = (rounded - d).abs();
+                    if diff > max_round {
+                        max_round = diff;
+                    }
+                }
+                clamped
+            } else {
+                d
+            };
+            if let Some(nd) = explicit_nodata {
+                let hits = match target {
+                    PixelType::Float32 => (out_val as f32) == (nd as f32),
+                    _ => out_val == nd,
+                };
+                if hits {
+                    nodata_collisions += 1;
+                }
+            } else if track_auto {
+                match target {
+                    PixelType::UInt8 => {
+                        let idx = out_val as usize;
+                        if let Some(word) = used_u8.get_mut(idx / 64) {
+                            *word |= 1u64 << (idx % 64);
+                        }
+                    }
+                    PixelType::UInt16 => {
+                        let idx = out_val as usize;
+                        if let Some(word) = used_16.get_mut(idx / 64) {
+                            *word |= 1u64 << (idx % 64);
+                        }
+                    }
+                    PixelType::Int16 => {
+                        let idx = (out_val as i32 - i32::from(i16::MIN)) as usize;
+                        if let Some(word) = used_16.get_mut(idx / 64) {
+                            *word |= 1u64 << (idx % 64);
+                        }
+                    }
+                    PixelType::Int32 => {
+                        let iv = out_val as i32;
+                        if orig_fits.is_some_and(|o| o as i32 == iv) {
+                            orig_hit = true;
+                        }
+                        for (hit, &cand) in i32_cand_hit.iter_mut().zip(&INT32_CANDIDATES) {
+                            if iv == cand {
+                                *hit = true;
+                            }
+                        }
+                        if (INT32_FALLBACK_BASE..INT32_FALLBACK_BASE + 65_536).contains(&iv) {
+                            let idx = (iv - INT32_FALLBACK_BASE) as usize;
+                            if let Some(word) = used_16.get_mut(idx / 64) {
+                                *word |= 1u64 << (idx % 64);
+                            }
+                        }
+                    }
+                    PixelType::Float32 => {
+                        let fv = out_val as f32;
+                        if orig_fits.is_some_and(|o| o as f32 == fv) {
+                            orig_hit = true;
+                        }
+                        for (hit, &cand) in f32_cand_hit.iter_mut().zip(&FLOAT32_CANDIDATES) {
+                            if fv == cand {
+                                *hit = true;
+                            }
+                        }
+                    }
+                    PixelType::Float64 => {
+                        if orig_fits.is_some_and(|o| o == out_val) {
+                            orig_hit = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let bit_used = |bits: &[u64], idx: usize| bits.get(idx / 64).is_some_and(|w| (w >> (idx % 64)) & 1 == 1);
+    let orig_used = |orig: f64| -> bool {
+        match target {
+            PixelType::UInt8 => bit_used(&used_u8, orig as usize),
+            PixelType::UInt16 => bit_used(&used_16, orig as usize),
+            PixelType::Int16 => bit_used(&used_16, (orig as i32 - i32::from(i16::MIN)) as usize),
+            PixelType::Int32 | PixelType::Float32 | PixelType::Float64 => orig_hit,
+        }
+    };
+
+    let (written_nodata, nodata_fitted) = if alpha_replaces_nodata {
+        (None, false)
+    } else if let Some(nd) = explicit_nodata {
+        (Some(if nd == 0.0 { 0.0 } else { nd }), false)
+    } else if r.nodata.is_none() && !has_invalid {
+        (None, false)
+    } else if let Some(orig) = orig_fits.filter(|&o| !orig_used(o)) {
+        (Some(if orig == 0.0 { 0.0 } else { orig }), false)
+    } else if target.is_float() && r.nodata.is_none() {
+        // Float types keep NaN for empty pixels when no numeric NoData was declared.
+        (None, false)
+    } else {
+        let chosen = match target {
+            PixelType::UInt8 => {
+                if !bit_used(&used_u8, 0) {
+                    Some(0.0)
+                } else if !bit_used(&used_u8, 255) {
+                    Some(255.0)
+                } else {
+                    (1..=254usize).rev().find(|&i| !bit_used(&used_u8, i)).map(|i| i as f64)
+                }
+            }
+            PixelType::UInt16 => {
+                if !bit_used(&used_16, 0) {
+                    Some(0.0)
+                } else if !bit_used(&used_16, 65_535) {
+                    Some(65_535.0)
+                } else {
+                    (1..=65_534usize).rev().find(|&i| !bit_used(&used_16, i)).map(|i| i as f64)
+                }
+            }
+            PixelType::Int16 => {
+                let free = |v: i16| !bit_used(&used_16, (i32::from(v) - i32::from(i16::MIN)) as usize);
+                [i16::MIN, i16::MAX, -9999, 0]
+                    .into_iter()
+                    .find(|&v| free(v))
+                    .or_else(|| (i16::MIN..=i16::MAX).find(|&v| free(v)))
+                    .map(f64::from)
+            }
+            PixelType::Int32 => INT32_CANDIDATES
+                .iter()
+                .zip(&i32_cand_hit)
+                .find(|&(_, &hit)| !hit)
+                .map(|(&c, _)| f64::from(c))
+                .or_else(|| (0..65_536usize).find(|&i| !bit_used(&used_16, i)).map(|i| f64::from(INT32_FALLBACK_BASE + i as i32))),
+            PixelType::Float32 => FLOAT32_CANDIDATES.iter().zip(&f32_cand_hit).find(|&(_, &hit)| !hit).map(|(&c, _)| f64::from(c)),
+            PixelType::Float64 => Some(f64::from(-3.4e38_f32)),
+        };
+        match chosen {
+            Some(c) => (Some(c), true),
+            None if target.is_float() || !has_invalid => (None, true),
+            None => {
+                return Err(wrap_err(format!(
+                    "all {} values are used by valid cells, so none is left for NoData; pass \"noData\" to choose one or export a wider dataType",
+                    target.name()
+                )));
+            }
+        }
+    };
+
+    Ok(ExportSummary {
+        data_type: target,
+        bands: bands.to_vec(),
+        valid_cells,
+        rounded_cells,
+        max_round,
+        clipped_cells,
+        original_nodata: r.nodata,
+        written_nodata,
+        nodata_fitted,
+        nodata_explicit: explicit_nodata.is_some(),
+        nodata_collisions,
+    })
 }
 
 /// Whether a band holds classes: it names them, or holds a few distinct values. Their codes don't
@@ -125,8 +514,8 @@ struct Plan {
     rgb: bool,
     /// Which of `bands` is alpha, if one is.
     alpha: Option<usize>,
-    /// The no-data value of whole-number samples.
-    nodata_int: Option<u16>,
+    /// The no-data value written into the file (for whole-number samples, and float samples).
+    nodata: Option<f64>,
     /// The colour table of a palette raster, whose pixels are indexes.
     palette: Option<Vec<[u8; 4]>>,
     /// Classes (a palette's, or few whole numbers): overviews take a pixel, never an average.
@@ -149,15 +538,15 @@ fn fits_shorts(r: &Raster, b: usize) -> bool {
 /// otherwise `band` alone. 16-bit rasters stay 16-bit, and a grey byte raster is written as bytes
 /// when no pixel needs a no-data value the bytes can't hold. Grey with alpha keeps both bands; a palette raster keeps its colour table.
 fn plan(r: &Raster, band: usize) -> Result<Plan> {
-    let int_nodata = |max: f64| r.nodata.filter(|d| (0.0..=max).contains(d) && d.fract() == 0.0).map(|d| d as u16);
+    let int_nodata = |max: f64| r.nodata.filter(|d| (0.0..=max).contains(d) && d.fract() == 0.0).map(|d| f64::from(d as u16));
     // The type of a set of bands: bytes, else 16-bit when that is what they are, else floats.
     let sample_of = |bands: &[usize]| {
         let bytes = bands.iter().all(|b| fits_bytes(r, *b));
         let shorts = bands.iter().all(|b| fits_shorts(r, *b));
         if r.data_type == "UInt16" && shorts {
-            Some(Sample::Short)
+            Some(Sample::UInt16)
         } else if bytes {
-            Some(Sample::Byte)
+            Some(Sample::UInt8)
         } else {
             None
         }
@@ -169,7 +558,7 @@ fn plan(r: &Raster, band: usize) -> Result<Plan> {
         let color_bands: Vec<usize> = (0..if rgbi { 4 } else { 3 }).collect();
         if let Some(sample) = sample_of(&color_bands) {
             let alpha = has_alpha && sample_of(&[0, 1, 2, 3]) == Some(sample);
-            let max = if sample == Sample::Byte { 255.0 } else { 65_535.0 };
+            let max = if sample == Sample::UInt8 { 255.0 } else { 65_535.0 };
             // Pixels with no value need a way to say so: alpha (see-through, in tile_samples), or a
             // no-data value the samples hold. Otherwise they are written as floats, with NaN.
             let n = r.width as usize * r.height as usize;
@@ -182,7 +571,7 @@ fn plan(r: &Raster, band: usize) -> Result<Plan> {
                     sample,
                     rgb: true,
                     alpha: alpha.then_some(3),
-                    nodata_int: int_nodata(max),
+                    nodata: int_nodata(max),
                     palette: None,
                     categorical: false,
                     white_is_zero: false,
@@ -193,25 +582,25 @@ fn plan(r: &Raster, band: usize) -> Result<Plan> {
         let n = if alpha || rgbi { 4 } else { 3 };
         return Ok(Plan {
             bands: (0..n).collect(),
-            sample: Sample::Float,
+            sample: Sample::Float32,
             rgb: true,
             alpha: alpha.then_some(3),
-            nodata_int: None,
+            nodata: r.nodata,
             palette: None,
             categorical: false,
             white_is_zero: false,
         });
     }
     if matches!(r.color, ColorHint::GrayAlpha) && r.bands.len() >= 2 {
-        let sample = sample_of(&[0, 1]).unwrap_or(Sample::Float);
-        let max = if sample == Sample::Byte { 255.0 } else { 65_535.0 };
-        let nodata_int = if sample == Sample::Float { None } else { int_nodata(max) };
+        let sample = sample_of(&[0, 1]).unwrap_or(Sample::Float32);
+        let max = if sample == Sample::UInt8 { 255.0 } else { 65_535.0 };
+        let nodata = if sample.is_float() { r.nodata } else { int_nodata(max) };
         return Ok(Plan {
             bands: vec![0, 1],
             sample,
             rgb: false,
             alpha: Some(1),
-            nodata_int,
+            nodata,
             palette: None,
             categorical: false,
             white_is_zero: r.white_is_zero,
@@ -227,17 +616,17 @@ fn plan(r: &Raster, band: usize) -> Result<Plan> {
         // Pixels with no value (a warp's collar) take an index the raster doesn't use, as its
         // no-data value, so no class is invented for them.
         let n = r.width as usize * r.height as usize;
-        let unused = || (0..=255u16).find(|v| !b.stats.categories.as_ref().is_some_and(|c| c.contains(&f64::from(*v))));
-        let nodata_int = int_nodata(255.0).or_else(|| if b.stats.count < n { unused() } else { None });
-        if nodata_int.is_none() && b.stats.count < n {
+        let unused = || (0..=255u16).find(|v| !b.stats.categories.as_ref().is_some_and(|c| c.contains(&f64::from(*v)))).map(f64::from);
+        let nodata = int_nodata(255.0).or_else(|| if b.stats.count < n { unused() } else { None });
+        if nodata.is_none() && b.stats.count < n {
             return Err(err("the palette's 256 indexes are all used, so none is left for the cells with no value"));
         }
         return Ok(Plan {
             bands: vec![0],
-            sample: Sample::Byte,
+            sample: Sample::UInt8,
             rgb: false,
             alpha: None,
-            nodata_int,
+            nodata,
             palette: Some(colors.clone()),
             categorical: true,
             white_is_zero: false,
@@ -245,23 +634,134 @@ fn plan(r: &Raster, band: usize) -> Result<Plan> {
     }
     let all_valid = b.stats.count == r.width as usize * r.height as usize;
     let sample = match sample_of(&[band]) {
-        Some(Sample::Byte) if r.data_type == "UInt8" && (int_nodata(255.0).is_some() || all_valid) => Sample::Byte,
-        Some(Sample::Short) if int_nodata(65_535.0).is_some() || all_valid => Sample::Short,
-        _ => Sample::Float,
+        Some(Sample::UInt8) if r.data_type == "UInt8" && (int_nodata(255.0).is_some() || all_valid) => Sample::UInt8,
+        Some(Sample::UInt16) if int_nodata(65_535.0).is_some() || all_valid => Sample::UInt16,
+        _ => Sample::Float32,
     };
-    let max = if sample == Sample::Byte { 255.0 } else { 65_535.0 };
+    let max = if sample == Sample::UInt8 { 255.0 } else { 65_535.0 };
     // A few distinct whole numbers are classes; photographs and rasters with a range are not.
-    let categorical = !b.classes.is_empty() || (sample != Sample::Float && few_classes(b));
+    let categorical = !b.classes.is_empty() || (!sample.is_float() && few_classes(b));
     Ok(Plan {
         bands: vec![band],
         sample,
         rgb: false,
         alpha: None,
-        nodata_int: if sample == Sample::Float { None } else { int_nodata(max) },
+        nodata: if sample.is_float() { r.nodata } else { int_nodata(max) },
         palette: None,
         categorical,
         white_is_zero: r.white_is_zero,
     })
+}
+
+/// Builds a COG [`Plan`] for an explicit `dataType` or `noData` choice, returning both the plan
+/// and its [`ExportSummary`].
+fn plan_with(r: &Raster, band: usize, options: ExportOptions) -> Result<(Plan, ExportSummary)> {
+    let default_target = || -> Result<PixelType> { Ok(plan(r, band)?.sample) };
+    if matches!(r.color, ColorHint::Rgb { .. }) && r.bands.len() >= 3 {
+        let has_alpha = r.bands.len() >= 4 && matches!(r.color, ColorHint::Rgb { alpha: true });
+        let rgbi = r.bands.len() == 4 && !has_alpha;
+        let bands: Vec<usize> = (0..if has_alpha || rgbi { 4 } else { 3 }).collect();
+        let target = match options.data_type {
+            Some(dt) => dt,
+            None => default_target()?,
+        };
+        if has_alpha && target.is_signed_int() {
+            return Err(err(format!(
+                "a raster with an alpha channel cannot be exported as {} (use UInt8, UInt16, Float32 or Float64)",
+                target.name()
+            )));
+        }
+        let alpha = has_alpha.then_some(3);
+        let summary = plan_export(r, &bands, alpha, has_alpha, target, options.nodata, err)?;
+        return Ok((
+            Plan {
+                bands,
+                sample: target,
+                rgb: true,
+                alpha,
+                nodata: summary.written_nodata,
+                palette: None,
+                categorical: false,
+                white_is_zero: false,
+            },
+            summary,
+        ));
+    }
+    if matches!(r.color, ColorHint::GrayAlpha) && r.bands.len() >= 2 {
+        let target = match options.data_type {
+            Some(dt) => dt,
+            None => default_target()?,
+        };
+        if target.is_signed_int() {
+            return Err(err(format!(
+                "a raster with an alpha channel cannot be exported as {} (use UInt8, UInt16, Float32 or Float64)",
+                target.name()
+            )));
+        }
+        let bands = vec![0, 1];
+        let summary = plan_export(r, &bands, Some(1), true, target, options.nodata, err)?;
+        return Ok((
+            Plan {
+                bands,
+                sample: target,
+                rgb: false,
+                alpha: Some(1),
+                nodata: summary.written_nodata,
+                palette: None,
+                categorical: false,
+                white_is_zero: r.white_is_zero,
+            },
+            summary,
+        ));
+    }
+    let b = r.bands.get(band).ok_or_else(|| err(format!("the raster has no band {}", band + 1)))?;
+    if let ColorHint::Palette(colors) = &r.color {
+        if band != 0 {
+            return Err(err("a palette raster's indexes must be whole numbers from 0 to 255 to keep its colour table"));
+        }
+        let target = options.data_type.unwrap_or(PixelType::UInt8);
+        if target != PixelType::UInt8 {
+            return Err(err(format!(
+                "a palette raster keeps its colour table only as UInt8, not {} (leave out cog to export its indexes as {})",
+                target.name(),
+                target.name()
+            )));
+        }
+        let summary = plan_export(r, &[0], None, false, PixelType::UInt8, options.nodata, err)?;
+        return Ok((
+            Plan {
+                bands: vec![0],
+                sample: PixelType::UInt8,
+                rgb: false,
+                alpha: None,
+                nodata: summary.written_nodata,
+                palette: Some(colors.clone()),
+                categorical: true,
+                white_is_zero: false,
+            },
+            summary,
+        ));
+    }
+    let target = match options.data_type {
+        Some(dt) => dt,
+        None => default_target()?,
+    };
+    let bands = vec![band];
+    let summary = plan_export(r, &bands, None, false, target, options.nodata, err)?;
+    let categorical = !b.classes.is_empty() || (!target.is_float() && few_classes(b));
+    Ok((
+        Plan {
+            bands,
+            sample: target,
+            rgb: false,
+            alpha: None,
+            nodata: summary.written_nodata,
+            palette: None,
+            categorical,
+            white_is_zero: r.white_is_zero,
+        },
+        summary,
+    ))
 }
 
 /// The bands [`write`] keeps of `r` with `band` asked for, 0-based: the colour bands, grey and
@@ -349,9 +849,9 @@ fn tile_samples(r: &Raster, plan: &Plan, lv: &Level, tx: u32, ty: u32) -> Vec<u8
     let t = TILE as usize;
     let bps = plan.sample.bytes();
     let mut raw = Vec::with_capacity(t * t * spp * bps);
-    let float_pad = r.nodata.map_or(f32::NAN, |d| d as f32);
-    let int_pad = plan.nodata_int.unwrap_or(0);
-    let opaque = super::alpha_max(&r.data_type);
+    let pad = plan.nodata.unwrap_or(if plan.sample.is_float() { f64::NAN } else { 0.0 });
+    let src_opaque = super::alpha_max(&r.data_type);
+    let dst_opaque = plan.sample.alpha_max();
     let mut px = vec![f32::NAN; spp];
     for y in 0..t {
         let oy = ty as usize * t + y;
@@ -370,21 +870,20 @@ fn tile_samples(r: &Raster, plan: &Plan, lv: &Level, tx: u32, ty: u32) -> Vec<u8
             {
                 *alpha = 0.0;
             }
-            // A float file's alpha is opaque at 1: an integer raster's is divided by its opaque value.
-            if plan.sample == Sample::Float
+            // Rescale alpha when the target pixel type's opaque value differs from the source's
+            // (a float file's alpha is opaque at 1; UInt8 at 255; UInt16 at 65535).
+            if src_opaque != dst_opaque
                 && let Some(alpha) = plan.alpha.and_then(|a| px.get_mut(a))
             {
-                *alpha /= opaque;
+                if plan.sample.is_float() {
+                    *alpha /= src_opaque;
+                } else {
+                    *alpha = ((*alpha / src_opaque).clamp(0.0, 1.0)) * dst_opaque;
+                }
             }
             for v in &px {
-                match plan.sample {
-                    Sample::Byte => raw.push(if v.is_nan() { int_pad as u8 } else { v.round().clamp(0.0, 255.0) as u8 }),
-                    Sample::Short => {
-                        let n = if v.is_nan() { int_pad } else { v.round().clamp(0.0, 65_535.0) as u16 };
-                        raw.extend_from_slice(&n.to_le_bytes());
-                    }
-                    Sample::Float => raw.extend_from_slice(&(if v.is_nan() { float_pad } else { *v }).to_le_bytes()),
-                }
+                let out_val = if v.is_nan() { pad } else { plan.sample.convert_valid(*v) };
+                plan.sample.write_sample(out_val, &mut raw);
             }
         }
     }
@@ -400,11 +899,10 @@ fn predictor(plan: &Plan) -> u16 {
 /// The TIFF predictor for samples of type `sample`: none (1) for classes, differences along the row
 /// (2) for whole numbers, the floating-point one (3) for floats.
 fn predictor_of(sample: Sample, classes: bool) -> u16 {
-    match sample {
-        _ if classes => 1,
-        Sample::Byte | Sample::Short => 2,
-        Sample::Float => 3,
+    if classes {
+        return 1;
     }
+    if sample.is_float() { 3 } else { 2 }
 }
 
 /// Applies `plan`'s predictor to a tile's samples (as [`tile_samples`] makes them); `row` is
@@ -424,8 +922,8 @@ fn predict_rows(raw: &mut [u8], line: usize, spp: usize, sample: Sample, predict
     }
     for line in raw.chunks_exact_mut(line) {
         match (predictor, sample) {
-            (2, Sample::Byte) => differ(line, spp),
-            (2, Sample::Short) => {
+            (2, Sample::UInt8) => differ(line, spp),
+            (2, Sample::UInt16 | Sample::Int16) => {
                 // Each 16-bit sample less the one a pixel before it, wrapping; last first, so each
                 // takes away a value not yet changed.
                 for i in (spp..line.len() / 2).rev() {
@@ -433,6 +931,17 @@ fn predict_rows(raw: &mut [u8], line: usize, spp: usize, sample: Sample, predict
                         |l: &[u8], j: usize| l.get(2 * j..2 * j + 2).map_or(0, |b| u16::from_le_bytes(b.try_into().unwrap_or([0; 2])));
                     let v = word(line, i).wrapping_sub(word(line, i - spp));
                     if let Some(b) = line.get_mut(2 * i..2 * i + 2) {
+                        b.copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+            (2, Sample::Int32) => {
+                // Each 32-bit sample less the one a pixel before it, wrapping; last first.
+                for i in (spp..line.len() / 4).rev() {
+                    let word =
+                        |l: &[u8], j: usize| l.get(4 * j..4 * j + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])));
+                    let v = word(line, i).wrapping_sub(word(line, i - spp));
+                    if let Some(b) = line.get_mut(4 * i..4 * i + 4) {
                         b.copy_from_slice(&v.to_le_bytes());
                     }
                 }
@@ -560,16 +1069,14 @@ fn entries(r: &Raster, plan: &Plan, lv: &Level, first: bool, geo: &GeoKeys, big:
     e.push(shorts(339, &vec![format; spp]));
     if first {
         let n = r.width as usize * r.height as usize;
-        let nodata = match (plan.sample, r.nodata) {
+        let nodata = match (plan.sample.is_float(), plan.nodata) {
             // Alpha says which pixels have no value; a no-data tag would make readers that apply it
             // per channel take a real colour (a black red channel) for an empty one.
             _ if plan.alpha.is_some() => None,
-            (Sample::Byte | Sample::Short, _) => plan.nodata_int.map(|b| b.to_string()),
-            (Sample::Float, Some(d)) => Some(d.to_string()),
+            (false, nd) => nd.map(|d| plan.sample.format_nodata_tag(d)),
+            (true, Some(d)) => Some(plan.sample.format_nodata_tag(d)),
             // NaN marks the pixels with no value; say so for readers that don't assume it.
-            (Sample::Float, None) => {
-                plan.bands.iter().any(|b| r.bands.get(*b).is_some_and(|b| b.stats.count < n)).then(|| "nan".to_string())
-            }
+            (true, None) => plan.bands.iter().any(|b| r.bands.get(*b).is_some_and(|b| b.stats.count < n)).then(|| "nan".to_string()),
         };
         e.extend(geo_entries(r, geo, &plan.bands, nodata));
     }
@@ -701,6 +1208,29 @@ pub fn write_to<W: Write + Seek>(r: &Raster, band: usize, flavour: Flavour, out:
         return Err(err("only north-up rasters can be exported for now"));
     }
     let plan = plan(r, band)?;
+    write_plan_to(r, &plan, flavour, out)
+}
+
+/// [`write_to`] with an explicit pixel type and/or NoData value, returning the file info and the
+/// conversion summary.
+pub fn write_to_as<W: Write + Seek>(
+    r: &Raster,
+    band: usize,
+    options: ExportOptions,
+    flavour: Flavour,
+    out: &mut W,
+) -> Result<(CogInfo, ExportSummary)> {
+    r.require_coordinates().map_err(err)?;
+    let gt = r.transform;
+    if gt.pixel_height > 0.0 || gt.pixel_width < 0.0 {
+        return Err(err("only north-up rasters can be exported for now"));
+    }
+    let (plan, summary) = plan_with(r, band, options)?;
+    let info = write_plan_to(r, &plan, flavour, out)?;
+    Ok((info, summary))
+}
+
+fn write_plan_to<W: Write + Seek>(r: &Raster, plan: &Plan, flavour: Flavour, out: &mut W) -> Result<CogInfo> {
     let geo = geo_keys(r)?;
     let spp = plan.bands.len();
     let bps = plan.sample.bytes();
@@ -725,7 +1255,7 @@ pub fn write_to<W: Write + Seek>(r: &Raster, band: usize, flavour: Flavour, out:
         Flavour::Big => true,
     };
 
-    let ifds: Vec<Vec<Entry>> = levels.iter().enumerate().map(|(i, lv)| entries(r, &plan, lv, i == 0, &geo, big)).collect();
+    let ifds: Vec<Vec<Entry>> = levels.iter().enumerate().map(|(i, lv)| entries(r, plan, lv, i == 0, &geo, big)).collect();
     let head = build_head(&ifds, big);
     out.seek(SeekFrom::Start(0)).map_err(err)?;
     out.write_all(&head.bytes).map_err(err)?;
@@ -749,8 +1279,8 @@ pub fn write_to<W: Write + Seek>(r: &Raster, band: usize, flavour: Flavour, out:
         |row, k| {
             let (i, tx, ty) = order.get(k).copied().ok_or_else(|| err("a tile past the image"))?;
             let lv = levels.get(i).ok_or_else(|| err("a tile past the image"))?;
-            let mut raw = tile_samples(r, &plan, lv, tx, ty);
-            predict(&mut raw, &plan, row);
+            let mut raw = tile_samples(r, plan, lv, tx, ty);
+            predict(&mut raw, plan, row);
             Ok(miniz_oxide::deflate::compress_to_vec_zlib(&raw, effort))
         },
         |k, zipped| {
@@ -1125,16 +1655,43 @@ pub fn write_with_info_within(r: &Raster, band: usize, limit: &Limit) -> Result<
     limit.whole(info.map(|info| (out.into_inner(), info)))
 }
 
+/// [`write`] with explicit pixel-type / NoData options.
+pub fn write_as(r: &Raster, band: usize, options: ExportOptions) -> Result<(Vec<u8>, ExportSummary)> {
+    let (bytes, _, summary) = write_with_info_as_within(r, band, options, &Limit::none())?;
+    Ok((bytes, summary))
+}
+
+/// [`write_with_info_within`] with explicit pixel-type / NoData options.
+pub fn write_with_info_as_within(
+    r: &Raster,
+    band: usize,
+    options: ExportOptions,
+    limit: &Limit,
+) -> Result<(Vec<u8>, CogInfo, ExportSummary)> {
+    let mut out = limit.buffer();
+    let made = write_to_as(r, band, options, Flavour::Auto, &mut out);
+    limit.whole(made.map(|(info, summary)| (out.into_inner(), info, summary)))
+}
+
 /// Writes a cloud-optimised GeoTIFF to `path` through a temporary file beside it, synced and
 /// renamed into place, so an interrupted write never truncates an existing file.
 pub fn write_file(r: &Raster, band: usize, path: &Path) -> Result<CogInfo> {
+    write_file_with(path, |w| write_to(r, band, Flavour::Auto, w))
+}
+
+/// [`write_file`] with explicit pixel-type / NoData options.
+pub fn write_file_as(r: &Raster, band: usize, options: ExportOptions, path: &Path) -> Result<(CogInfo, ExportSummary)> {
+    write_file_with(path, |w| write_to_as(r, band, options, Flavour::Auto, w))
+}
+
+fn write_file_with<T>(path: &Path, encode: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<T>) -> Result<T> {
     // A destination a run's admission let through is checked again as it is written (#4005).
     crate::open_guard::check(path)?;
     let tmp = crate::io::temp_beside(path)?;
-    let res = (|| -> Result<CogInfo> {
+    let res = (|| -> Result<T> {
         let f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
-        let info = write_to(r, band, Flavour::Auto, &mut w)?;
+        let info = encode(&mut w)?;
         let f = w.into_inner().map_err(|e| err(e.error()))?;
         f.sync_all()?;
         drop(f);
@@ -1626,16 +2183,16 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
 /// RGB `color` of three bands or more (the fourth alpha when it says so), grey and alpha first for
 /// grey and alpha, else grey (0 as white with `white_is_zero`), the further bands nothing in particular.
 fn stream_plan(bytes: bool, nodata: Option<f64>, n: usize, color: &ColorHint, white_is_zero: bool) -> Plan {
-    let (sample, nodata_int) = match bytes {
-        true => (Sample::Byte, nodata.filter(|d| (0.0..=255.0).contains(d)).map(|d| d as u16)),
-        false => (Sample::Float, None),
+    let (sample, nodata) = match bytes {
+        true => (Sample::UInt8, nodata.filter(|d| (0.0..=255.0).contains(d)).map(|d| f64::from(d as u16))),
+        false => (Sample::Float32, nodata),
     };
     let (rgb, alpha) = match color {
         ColorHint::Rgb { alpha } if n >= 3 => (true, (*alpha && n >= 4).then_some(3)),
         ColorHint::GrayAlpha if n >= 2 => (false, Some(1)),
         _ => (false, None),
     };
-    Plan { bands: (0..n).collect(), sample, rgb, alpha, nodata_int, palette: None, categorical: false, white_is_zero }
+    Plan { bands: (0..n).collect(), sample, rgb, alpha, nodata, palette: None, categorical: false, white_is_zero }
 }
 
 /// How a [`TileStream`] holds a pixel's value in its file: `given` (the template's no-data, or
@@ -2639,7 +3196,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let probe = std::sync::Arc::new(Counted::default());
         let _g = install(Some(probe.clone()));
-        let img = Strips { w: 4, h: 3, spp: 1, sample: Sample::Byte, photometric: 1, extra: Vec::new(), classes: false, tags: Vec::new() };
+        let img = Strips { w: 4, h: 3, spp: 1, sample: Sample::UInt8, photometric: 1, extra: Vec::new(), classes: false, tags: Vec::new() };
         let res = write_strips(img, &mut Cursor::new(Vec::new()), |rows, buf| {
             if rows.end == 3 {
                 probe.cancel.store(true, Ordering::Relaxed);
@@ -2648,5 +3205,79 @@ mod tests {
             Ok(())
         });
         assert!(matches!(res, Err(DataError::Cancelled)));
+    }
+
+    /// Every export pixel type (UInt8, Int16, UInt16, Int32, Float32, Float64) round-trips through
+    /// the COG writer and its predictor, keeping values at the type's ends and NoData.
+    #[test]
+    fn cogwrite_every_pixel_type_round_trips_through_its_predictor() {
+        // Wider than one 512 px tile so rows cross tile boundaries and exercise the predictor.
+        let (w, h) = (600u32, 3u32);
+        let n = (w * h) as usize;
+        let cases: Vec<(PixelType, Vec<f32>, Option<f64>, u16)> = vec![
+            (PixelType::UInt8, (0..n).map(|i| if i == 5 { 0.0 } else { (1 + i % 255) as f32 }).collect(), Some(0.0), 2),
+            (
+                PixelType::Int16,
+                (0..n)
+                    .map(|i| match i {
+                        0 => -32_768.0,
+                        1 => -32_767.0,
+                        2 => 32_767.0,
+                        3 => 0.0,
+                        _ => ((i as i32 * 53) % 65_535 - 32_767) as f32,
+                    })
+                    .collect(),
+                Some(-32_768.0),
+                2,
+            ),
+            (
+                PixelType::UInt16,
+                (0..n)
+                    .map(|i| match i {
+                        0 => 0.0,
+                        1 => 1.0,
+                        2 => 65_535.0,
+                        _ => (1 + (i * 97) % 65_535) as f32,
+                    })
+                    .collect(),
+                Some(0.0),
+                2,
+            ),
+            (
+                PixelType::Int32,
+                (0..n)
+                    .map(|i| match i {
+                        0 => -2_147_483_648.0,
+                        1 => -16_777_216.0,
+                        2 => 16_777_216.0,
+                        // Largest f32 strictly <= i32::MAX.
+                        3 => 2_147_483_520.0,
+                        _ => ((i as i32 - 900) * 10_000) as f32,
+                    })
+                    .collect(),
+                Some(-2_147_483_648.0),
+                2,
+            ),
+            (PixelType::Float32, (0..n).map(|i| if i == 4 { -9999.0 } else { (i as f32 - 500.0) * 0.25 }).collect(), Some(-9999.0), 3),
+            (PixelType::Float64, (0..n).map(|i| if i == 4 { -9999.0 } else { (i as f32 - 500.0) * 0.125 }).collect(), Some(-9999.0), 3),
+        ];
+        for (dt, data, nodata, want_predictor) in cases {
+            let r = utm(w, h, vec![data.clone()], ColorHint::Gray, "Float32", nodata);
+            let (bytes, summary) = write_as(&r, 0, ExportOptions { data_type: Some(dt), nodata: None }).unwrap();
+            assert_eq!(summary.data_type, dt);
+            assert_eq!((summary.rounded_cells, summary.clipped_cells, summary.nodata_fitted), (0, 0, false), "{dt:?}");
+            let mut dec = Decoder::new(Cursor::new(bytes.as_slice())).unwrap();
+            assert_eq!(dec.find_tag_unsigned::<u16>(Tag::Predictor).unwrap(), Some(want_predictor), "{dt:?}");
+            let (want_bits, want_fmt) = dt.tiff_type();
+            assert_eq!(dec.find_tag_unsigned_vec::<u16>(Tag::BitsPerSample).unwrap(), Some(vec![want_bits]), "{dt:?}");
+            assert_eq!(dec.find_tag_unsigned_vec::<u16>(Tag::SampleFormat).unwrap(), Some(vec![want_fmt]), "{dt:?}");
+            let back = geotiff::read(Cursor::new(bytes), "back").unwrap();
+            assert_eq!((back.data_type.as_str(), back.nodata), (dt.name(), nodata), "{dt:?}");
+            for (i, &v) in data.iter().enumerate() {
+                let (x, y) = ((i % w as usize) as i64, (i / w as usize) as i64);
+                let expected = r.is_valid(v).then_some(v);
+                assert_eq!(back.value(0, x, y), expected, "{dt:?} at ({x}, {y})");
+            }
+        }
     }
 }
