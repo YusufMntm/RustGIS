@@ -7709,7 +7709,7 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     for batch in feature_rows.chunks(batch_len) {
         let met_by: Vec<FeatureSummaryMatch> = crate::parallel::try_map_on(batch, threads, Vec::new, |cand_buf, _, &r| match kind {
             SummaryKind::Points => {
-                let Some(g) = pts.features.geometry(r).filter(|g| is_points(g)) else {
+                let Some(g) = pts.features.geometry(r).filter(|g| is_points(g) && !no_finite_point(g)) else {
                     return Ok::<_, String>(FeatureSummaryMatch { met: Vec::new(), left_out: true, unplaced: false, unresolved: false });
                 };
                 let pg = to_geo(g);
@@ -7783,7 +7783,9 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
                         }
                         std::collections::btree_map::Entry::Vacant(e) => {
                             // Each cell's row copies its group's key, text and all.
-                            let key_bytes = group_list.get(gi).map_or(0, |g| g.key.iter().map(value_text_bytes).sum());
+                            let key_bytes = group_list.get(gi).map_or(0, |g| {
+                                g.key.iter().map(|v| std::mem::size_of::<Value>().saturating_add(value_text_bytes(v))).sum::<usize>()
+                            });
                             charge(&mut held_bytes, GROUP_CELL_BYTES.saturating_add(key_bytes))?;
                             e.insert((1, if measure_ok { measure_m } else { 0.0 }, !measure_ok));
                         }
@@ -7794,7 +7796,9 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
                         let value = pts.value(r, req.field);
                         let past_2_53 = matches!(value, Value::Int(i) if i.unsigned_abs() > 1 << 53);
                         if let Some(slot) = weighted_sum_slots.get(req_i).and_then(|s| *s) {
-                            if let Some(v) = value.as_f64()
+                            // A part that couldn't be measured is left out, as the loss says.
+                            if measure_ok
+                                && let Some(v) = value.as_f64()
                                 && let Some(cell) = w_sums.get_mut(row).and_then(|r| r.get_mut(slot))
                             {
                                 cell.0 += v * share;
@@ -7807,8 +7811,11 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
                             && let Some(v) = value.as_f64()
                             && let Some(cell) = w_means.get_mut(row).and_then(|r| r.get_mut(slot))
                         {
-                            cell.1 += measure_m;
-                            cell.0 += (v - cell.0) * (measure_m / cell.1);
+                            // Each term scaled before they are added: no difference of two values,
+                            // nor product of a value and its weight, that could overflow.
+                            let weight = cell.1 + measure_m;
+                            cell.0 = cell.0 * (cell.1 / weight) + v * (measure_m / weight);
+                            cell.1 = weight;
                             cell.2 |= past_2_53;
                         }
                     }
@@ -8058,6 +8065,8 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     if let Some(table) = &group_table {
         messages.push(format!("Summarize Within: group table '{}' has {} rows", table.name, table.features.len()));
     }
+    // Zones `keepAll: false` drops for having no polygon: a loss, said below.
+    let mut dropped_zones = 0;
     if no_polygon > 0 {
         match kind {
             SummaryKind::Points if keep_all => messages.push(format!(
@@ -8065,13 +8074,10 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
                 polys.name
             )),
             _ if keep_all => messages.push(format!(
-                "Summarize Within: {no_polygon} feature(s) of '{}' hold no feature, with a {count_field_name} of 0: no geometry, or a point or line rather than a polygon",
+                "Summarize Within: {no_polygon} feature(s) of '{}' hold no feature, with a {count_field_name} of 0: no geometry, a point or line rather than a polygon, or a polygon with no area",
                 polys.name
             )),
-            _ => messages.push(format!(
-                "Summarize Within: {no_polygon} feature(s) of '{}' have no polygon and were dropped",
-                polys.name
-            )),
+            _ => dropped_zones = no_polygon,
         }
     }
     if kind == SummaryKind::Points {
@@ -8144,9 +8150,18 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
             .into_iter()
             .map(|text| rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::ApproximatedOverlayShare, text }),
     );
+    if dropped_zones > 0 {
+        losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedFeature,
+            text: format!(
+                "Summarize Within: {dropped_zones} feature(s) of '{}' have no polygon with area and were dropped (keepAll is false): no geometry, a point or line, or a polygon with no area",
+                polys.name
+            ),
+        });
+    }
     if left_out_count > 0 {
         let reason = match kind {
-            SummaryKind::Points => "no geometry, or a line or polygon rather than a point",
+            SummaryKind::Points => "no geometry or no finite point, or a line or polygon rather than a point",
             SummaryKind::Lines => "no geometry, non-finite or zero-length geometry, or a point or polygon rather than a line",
             SummaryKind::Polygons => "no geometry, non-finite or zero-area geometry, or a point or line rather than a polygon",
         };
@@ -8171,6 +8186,14 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
         None => Output::Layer(out),
     };
     Ok(ToolResult { losses, output, messages })
+}
+
+/// Whether a point, or every one of several, has a coordinate that isn't finite: nothing to count.
+/// A multipoint with some finite points counts those.
+fn no_finite_point(g: &Geometry) -> bool {
+    let mut any = false;
+    g.for_each_coord(|c| any |= !crate::convert::not_finite(&c));
+    !any
 }
 
 /// Whether a feature of Summarize Within's point layer is a point, or several (a multipoint).
@@ -8239,6 +8262,35 @@ fn ground_line_length(g: &Geometry) -> f64 {
         total += Geodesic.length(&lonlat_line(&path));
     }
     total
+}
+
+/// How many steps a line's longer side is cut into for [`along_path`].
+const PATH_STEPS: u32 = 256;
+
+/// The line `g` with each segment cut into steps of at most `step` in the run's coordinates (at
+/// most [`PATH_STEPS`] a segment), so that measured on the ground it follows the path the overlay
+/// clips rather than the shortest way between its vertices.
+fn along_path(g: &Geometry, step: f64) -> Geometry {
+    let Geometry::Line(parts) = g else { return g.clone() };
+    let parts = parts
+        .iter()
+        .map(|p| {
+            let mut path: Vec<Coord> = Vec::with_capacity(p.len());
+            for (i, c) in p.iter().enumerate() {
+                if let Some(prev) = i.checked_sub(1).and_then(|j| p.get(j)) {
+                    let span = (c.x - prev.x).hypot(c.y - prev.y);
+                    let n = if step > 0.0 && span.is_finite() { (span / step).ceil().clamp(1.0, f64::from(PATH_STEPS)) as u32 } else { 1 };
+                    for k in 1..n {
+                        let t = f64::from(k) / f64::from(n);
+                        path.push(Coord::new(prev.x + (c.x - prev.x) * t, prev.y + (c.y - prev.y) * t));
+                    }
+                }
+                path.push(*c);
+            }
+            path
+        })
+        .collect();
+    Geometry::Line(parts)
 }
 
 /// Whether a lon/lat line has a step of more than 180° in longitude: not split at the antimeridian.
@@ -8365,40 +8417,51 @@ fn summarize_line_feature(
     if whole_ground_len.is_some_and(|len| len <= 0.0 || !len.is_finite()) {
         return Ok(FeatureSummaryMatch { met: Vec::new(), left_out: true, unplaced: false, unresolved: false });
     }
+    // Shares are measured on the ground along the path the overlay clips (each segment straight
+    // in the run's coordinates), the whole and its parts alike, so the parts of a line its zones
+    // divide share out its value once. Their lengths in the zones stay as Calculate Geometry
+    // measures them.
+    // In the line's own coordinates, which the overlay's parts come back in.
+    let own = g.extent();
+    let step = own.width().max(own.height()) / f64::from(PATH_STEPS);
+    let path_len = |part: &Geometry| {
+        to_lonlat_checked(to_lonlat, &along_path(part, step)).map(|ll| ground_line_length(&ll)).filter(|l| *l > 0.0 && l.is_finite())
+    };
+    let whole_path_len = if whole_ground_len.is_some() { path_len(g) } else { None };
     let mut met = Vec::new();
     let mut unplaced = whole_ground_len.is_none();
     for &zi in &near {
         crate::control::check()?;
         let Some(zone) = zones.get(zi) else { continue };
         let piece_len = match own_line_part(g, g, &zone.mask, true) {
-            Some(_) if whole_ground_len.is_none() => Some(f64::NAN),
+            Some(_) if whole_ground_len.is_none() => Some((f64::NAN, 0.0)),
             Some((piece, _)) => match to_lonlat_checked(to_lonlat, &piece) {
                 Some(ll) => {
                     let len = ground_line_length(&ll);
-                    if len > 0.0 && len.is_finite() { Some(len) } else { None }
+                    let share = match (path_len(&piece), whole_path_len) {
+                        (Some(part), Some(whole)) => (part / whole).min(1.0),
+                        _ => 0.0,
+                    };
+                    if len > 0.0 && len.is_finite() { Some((len, share)) } else { None }
                 }
                 None => {
                     unplaced = true;
-                    Some(f64::NAN)
+                    Some((f64::NAN, 0.0))
                 }
             },
             None => {
                 // A very short line wholly inside a large zone can collapse on the overlay grid:
                 // only check `relate` when the line's span is within a few grid steps of the zone.
                 let dom = zone.ext.union(&ext);
-                let step = dom.width().max(dom.height()) / f64::from(1_u32 << 30);
-                if ext.width().max(ext.height()) <= step * 8.0 && zone.mask.relate(&mls).is_covers() {
-                    Some(whole_ground_len.unwrap_or(f64::NAN))
+                let grid = dom.width().max(dom.height()) / f64::from(1_u32 << 30);
+                if ext.width().max(ext.height()) <= grid * 8.0 && zone.mask.relate(&mls).is_covers() {
+                    Some(whole_ground_len.map_or((f64::NAN, 0.0), |len| (len, 1.0)))
                 } else {
                     None
                 }
             }
         };
-        if let Some(len) = piece_len {
-            let share = match whole_ground_len {
-                Some(whole) if len.is_finite() => (len / whole).min(1.0),
-                _ => 0.0,
-            };
+        if let Some((len, share)) = piece_len {
             met.try_reserve(1).map_err(|e| format!("Summarize Within: not enough memory to keep each line's zones: {e}"))?;
             met.push((zi, len, share));
         }
@@ -16864,7 +16927,7 @@ mod tests {
         assert_eq!(run("zones", "census"), (none_counted.clone(), vec![], vec![Value::Int(0), Value::Int(0)]));
         let unplaced_lost = (
             rustgis_data::loss::LossCode::DroppedFeature,
-            "Summarize Within: 1 feature(s) of 'unplaced' left out, with their values: no geometry, or a line or polygon rather than a point"
+            "Summarize Within: 1 feature(s) of 'unplaced' left out, with their values: no geometry or no finite point, or a line or polygon rather than a point"
                 .to_string(),
         );
         assert_eq!(run("zones", "unplaced"), (none_counted.clone(), vec![unplaced_lost], vec![Value::Int(0), Value::Int(0)]));
@@ -16914,7 +16977,7 @@ mod tests {
             lost,
             [(
                 rustgis_data::loss::LossCode::DroppedFeature,
-                "Summarize Within: 3 feature(s) of 'mixed' left out, with their values: no geometry, or a line or polygon rather than a point"
+                "Summarize Within: 3 feature(s) of 'mixed' left out, with their values: no geometry or no finite point, or a line or polygon rather than a point"
             )]
         );
         let Output::Layer(out) = r.output else { panic!("a layer") };
@@ -17361,7 +17424,7 @@ mod tests {
         assert!(rl.losses[0].text.contains("4 feature(s) of 'bad_lines'"), "{}", rl.losses[0].text);
     }
 
-    /// Summarize Within's review cases (#4414): overlapping summary polygons each count their
+    /// Summarize Within's harder cases: overlapping summary polygons each count their
     /// overlap; a shell its hole fills is left out with a loss; a line not split at the
     /// antimeridian is taken the long way round for both its share and its length, with a loss; a
     /// weighted MEAN of huge values stays finite; and a weighted SUM of a whole number past 2^53
@@ -17433,6 +17496,39 @@ mod tests {
         // A clean run says nothing of the kind.
         let clean = run("one", serde_json::json!({}));
         assert!(clean.losses.is_empty(), "{:?}", clean.losses);
+
+        // Zones that divide a long line at 80°N share its value out once, though the ground's
+        // shortest way between its ends is shorter than the map's path.
+        let mut halves = Dataset::new("halves", GeometryType::Polygon, vec![]);
+        halves.push(Some(Geometry::Polygon(vec![vec![rect(-61.0, 79.0, 0.0, 81.0)]])), vec![]);
+        halves.push(Some(Geometry::Polygon(vec![vec![rect(0.0, 79.0, 61.0, 81.0)]])), vec![]);
+        // No polygon: kept with keepAll, dropped with a loss without it.
+        halves.push(None, vec![]);
+        let mut far = Dataset::new("far", GeometryType::Polyline, vec![Field::new("v", FieldType::Double)]);
+        far.push(Some(line(&[(-60.0, 80.0), (60.0, 80.0)])), vec![Value::Float(100.0)]);
+        // Equal weights of opposite huge values: a mean of 0, not an overflow.
+        let mut huge = Dataset::new("huge", GeometryType::Polyline, vec![Field::new("v", FieldType::Double)]);
+        huge.push(Some(line(&[(-50.0, 79.5), (-40.0, 79.5)])), vec![Value::Float(1e308)]);
+        huge.push(Some(line(&[(-50.0, 79.5), (-40.0, 79.5)])), vec![Value::Float(-1e308)]);
+        let mut pts = Dataset::new("pts", GeometryType::Point, vec![]);
+        pts.push(Some(Geometry::Point(Coord::new(10.0, 80.0))), vec![]);
+        pts.push(Some(Geometry::Point(Coord::new(f64::NAN, 80.0))), vec![]);
+        let m = Map([halves, far, huge, pts].into_iter().map(|d| (d.name.clone(), d)).collect());
+        let stats = serde_json::json!([{"field": "v", "statistic": "SUM"}]);
+        let r = crate::run("countPoints", &m, &serde_json::json!({"polygons": "halves", "points": "far", "statistics": stats})).unwrap();
+        assert!(r.losses.is_empty(), "{:?}", r.losses);
+        let ds = layer(r);
+        let sum = |row| ds.value(row, ds.field_index("SUM_v").unwrap()).as_f64().unwrap();
+        assert!((sum(0) - 50.0).abs() < 1e-6 && (sum(1) - 50.0).abs() < 1e-6, "{} {}", sum(0), sum(1));
+        let mean = serde_json::json!([{"field": "v", "statistic": "MEAN"}]);
+        let r = crate::run("countPoints", &m, &serde_json::json!({"polygons": "halves", "points": "huge", "statistics": mean})).unwrap();
+        let ds = layer(r);
+        assert_eq!(ds.value(0, ds.field_index("MEAN_v").unwrap()), &Value::Float(0.0));
+        let r = crate::run("countPoints", &m, &serde_json::json!({"polygons": "halves", "points": "pts", "keepAll": false})).unwrap();
+        let said: Vec<_> = r.losses.iter().map(|l| (l.code, l.text.contains("'halves'"), l.text.contains("'pts'"))).collect();
+        assert_eq!(said, [(LossCode::DroppedFeature, true, false), (LossCode::DroppedFeature, false, true)], "{:?}", r.losses);
+        let r = crate::run("countPoints", &m, &serde_json::json!({"polygons": "halves", "points": "pts"})).unwrap();
+        assert_eq!(r.losses.len(), 1, "only the point is lost with keepAll: {:?}", r.losses);
     }
 
     /// Summarize Within checks Cancel in polygon and line loops, refuses past its memory budget

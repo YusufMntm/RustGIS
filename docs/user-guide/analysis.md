@@ -1264,10 +1264,16 @@ a zone, the overlap counts once for each of them, as each one's share of a `SUM`
 can be more than the zone's own area. To measure the area the summary polygons cover once, dissolve
 them first. A line not split at the antimeridian is taken the long way round, as the map draws it,
 and the tool says so ([`approximated.overlay-share`](loss-codes.md#approximated.overlay-share)).
+A feature's share of a zone, which weights `SUM`, is measured as the overlay cuts it: a polygon's
+by its area with edges straight on the map, as in Tabulate Intersection, and a line's by its length
+on the ground along its segments as the map draws them, so the zones that divide a feature share
+out its value once. `area_<unit>` and `length_<unit>` measure each part on the ground between its
+vertices, as Calculate Geometry does, so for a feature with long east-west edges a zone's share
+can differ from its part of the feature's ground area or length.
 
-A feature in the summary layer with no geometry, non-finite or zero-area/zero-length geometry, or a
-geometry of another kind (read from a file of mixed geometries) is left out, with its values, and
-the tool says how many. A zone with no geometry, or a point or line, holds no feature: with
+A feature in the summary layer with no geometry, coordinates that aren't finite (for points, none
+that is), no length or area, or a geometry of another kind (read from a file of mixed geometries) is left out, with its values,
+and the tool says how many. A zone with no geometry, or a point or line, holds no feature: with
 `keepAll: true` (the default) it keeps a count of 0 and area/length of 0, and the tool says how
 many such zones there are; `keepAll: false` drops zones that meet no summary feature. Give
 `groupField` (a field or list of fields of the summary features) to also produce a standalone table
