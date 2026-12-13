@@ -404,6 +404,8 @@ fn square_segments(z: [f64; 4], edges: [u64; 4], level: f64) -> ([(u64, u64); 2]
                 let (edge, leaves) = cuts[j];
                 if leaves {
                     let partner = if joined { cuts[(j + 1) % 4].0 } else { cuts[(j + 3) % 4].0 };
+                    // Four cut edges alternate between leaving and entering the higher side, so
+                    // exactly two of them leave it: the slot is always there.
                     if let Some(slot) = out.get_mut(made) {
                         *slot = (edge, partner);
                         made += 1;
@@ -455,7 +457,8 @@ fn too_much(name: &str, cap: usize, what: &str) -> String {
 
 /// Appends `item` to `list`, charging the allocated capacity across all marched lists (`held`)
 /// against `cap` before growing: when doubling would pass `cap`, reserves only what fits, and
-/// refuses when no slot is left or the allocation fails.
+/// refuses when no slot is left or the allocation fails (with its own message, as no cap was
+/// passed then).
 fn push_within<T>(list: &mut Vec<T>, item: T, held: &mut usize, cap: usize, name: &str, what: &str) -> Result<(), String> {
     if list.len() == list.capacity() {
         let room = cap.saturating_sub(*held);
@@ -464,7 +467,11 @@ fn push_within<T>(list: &mut Vec<T>, item: T, held: &mut usize, cap: usize, name
         }
         let before = list.capacity();
         let grow = before.max(1).min(room);
-        list.try_reserve_exact(grow).map_err(|_| too_much(name, cap, what))?;
+        list.try_reserve_exact(grow).map_err(|_| {
+            format!(
+                "the contours of '{name}' at these levels could not get the memory for more {what}: use a larger interval or fewer levels, or clip the raster to the area you need first"
+            )
+        })?;
         *held = held.saturating_sub(before).saturating_add(list.capacity());
         if *held > cap {
             return Err(too_much(name, cap, what));
@@ -587,15 +594,17 @@ fn line_points(s: &Surface<'_>, keys: &[u64], level: f64) -> Option<Vec<Coord>> 
     (distinct >= if closed { 3 } else { 2 }).then_some(pts)
 }
 
-/// Refuses a Lines run whose allocated segment slots, and the index that joins those of its
-/// biggest level into lines ([`LINE_ASSEMBLY_BYTES`] for each), would hold more than `cap`
-/// records: before the index is built, with the same way out as the march gives. A run of many
-/// levels that each fit is fine.
+/// Refuses a Lines run whose allocated segment slots (at their own size, as [`write_lines`] charges
+/// them), and the index that joins those of its biggest level into lines ([`LINE_ASSEMBLY_BYTES`]
+/// for each), would hold more than the bytes of `cap` records: before the index is built, with the
+/// same way out as the march gives. It is [`write_lines`]'s check of that level before any line is
+/// written, so a run it refuses would be refused there too. A run of many levels that each fit is
+/// fine.
 fn lines_within(segs: &[Vec<(u64, u64)>], cap: usize, name: &str) -> Result<(), String> {
-    let held: usize = segs.iter().map(Vec::capacity).sum();
+    let held = segs.iter().map(|v| (v.capacity() as u64).saturating_mul(size_of::<(u64, u64)>() as u64)).fold(0u64, u64::saturating_add);
     let biggest = segs.iter().map(Vec::len).max().unwrap_or(0);
-    let index = (biggest as u64).saturating_mul(LINE_ASSEMBLY_BYTES).div_ceil(LINE_RECORD_BYTES);
-    if (held as u64).saturating_add(index) > cap as u64 {
+    let index = (biggest as u64).saturating_mul(LINE_ASSEMBLY_BYTES);
+    if held.saturating_add(index) > (cap as u64).saturating_mul(LINE_RECORD_BYTES) {
         return Err(too_much(
             name,
             cap,
@@ -649,8 +658,16 @@ fn repeated_ridges(s: &Surface<'_>, segs: &[(u64, u64)], at: usize, levels: &[f6
 /// point at a cell exactly at the level) or for an end that couldn't be placed.
 ///
 /// It holds an index of where the segments start and end ([`LINE_ASSEMBLY_BYTES`] each): [`run`]
-/// checks the memory for it before it joins a level.
-fn polylines(s: &Surface<'_>, segs: &[(u64, u64)], at: usize, levels: &[f64]) -> Result<(Vec<Vec<Coord>>, usize), String> {
+/// checks the memory for it before it joins a level. The lines it makes are charged as they are
+/// made, while that index is still held: past `room` bytes, it refuses with `refuse`.
+fn polylines(
+    s: &Surface<'_>,
+    segs: &[(u64, u64)],
+    at: usize,
+    levels: &[f64],
+    room: u64,
+    refuse: &dyn Fn() -> String,
+) -> Result<(Vec<Vec<Coord>>, usize), String> {
     let level = levels.get(at).copied().unwrap_or(f64::NAN);
     let mut seen = vec![false; segs.len()];
     for twice in repeated_ridges(s, segs, at, levels)? {
@@ -662,7 +679,7 @@ fn polylines(s: &Surface<'_>, segs: &[(u64, u64)], at: usize, levels: &[f64]) ->
         starts.entry(*a).or_insert(i);
         ends.insert(*b);
     }
-    let (mut lines, mut left_out) = (Vec::new(), 0usize);
+    let (mut lines, mut left_out, mut pending) = (Vec::new(), 0usize, 0u64);
     let mut pace = crate::control::Pace::default();
     for open in [true, false] {
         for first in 0..segs.len() {
@@ -683,7 +700,13 @@ fn polylines(s: &Surface<'_>, segs: &[(u64, u64)], at: usize, levels: &[f64]) ->
                 }
             }
             match line_points(s, &keys, level) {
-                Some(pts) => lines.push(pts),
+                Some(pts) => {
+                    pending = pending.saturating_add(line_feature_bytes(pts.capacity()));
+                    if pending > room {
+                        return Err(refuse());
+                    }
+                    lines.push(pts);
+                }
                 None => left_out += 1,
             }
         }
@@ -714,10 +737,12 @@ fn write_lines(
         crate::control::check()?;
         crate::control::reached(at);
         let assembly_bytes = (segs.len() as u64).saturating_mul(LINE_ASSEMBLY_BYTES);
-        if remaining_segs_bytes.saturating_add(assembly_bytes).saturating_add(written_bytes) > budget {
-            return Err(too_much(name, cap, "segments, written lines and the index that joins them into lines"));
+        let refuse = || too_much(name, cap, "segments, written lines and the index that joins them into lines");
+        let held = remaining_segs_bytes.saturating_add(assembly_bytes).saturating_add(written_bytes);
+        if held > budget {
+            return Err(refuse());
         }
-        let (lines, gone) = polylines(s, &segs, at, levels)?;
+        let (lines, gone) = polylines(s, &segs, at, levels, budget - held, &refuse)?;
         let seg_bytes = (segs.capacity() as u64).saturating_mul(size_of::<(u64, u64)>() as u64);
         drop(segs);
         remaining_segs_bytes = remaining_segs_bytes.saturating_sub(seg_bytes);
@@ -1160,6 +1185,9 @@ struct BigIndex {
 }
 
 impl BigIndex {
+    /// The tree over `entries`. Building it (a partition at each level, O(n log n) in the number of
+    /// big rings) has no look at Cancel: it is one step, on rings already traced, and short next to
+    /// the hole search that follows, which looks.
     fn build(mut entries: Vec<BigEntry>) -> Self {
         if entries.is_empty() {
             return Self::default();
@@ -1335,6 +1363,9 @@ impl ShellGrid {
 /// a [`ShellGrid`], and in the order of their area, so the result is that of looking through all of
 /// them. Cancel is looked at by the points of the outlines that are scanned.
 fn assign_holes(shells: &[Loop], holes: &[Loop], pace: &mut crate::control::Pace) -> Result<(Vec<Vec<usize>>, usize), String> {
+    if holes.is_empty() {
+        return Ok((vec![Vec::new(); shells.len()], 0));
+    }
     let mut by_size: Vec<usize> = (0..shells.len()).collect();
     by_size.sort_by(|a, b| shells[*a].area.abs().total_cmp(&shells[*b].area.abs()));
     let grid = ShellGrid::new(shells, &by_size);
@@ -1594,7 +1625,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             if bands == 0 {
                 if flat > 0 || broken > 0 {
                     return Err(format!(
-                        "band {} of '{name}' made no polygon that fits at the raster's precision ({} ring(s) collapsed or could not be placed)",
+                        "band {} of '{name}' made no polygon: its {} ring(s) had no area, collapsed at the raster's precision or could not be placed",
                         plan.band + 1,
                         flat + broken
                     ));
@@ -2489,14 +2520,14 @@ mod tests {
     #[test]
     fn the_index_that_joins_lines_is_charged_before_it_is_built() {
         let level = |n: usize| vec![(0u64, 1u64); n];
-        // 100 segments, and their index at 109 bytes each in records of 32: 100 + 341.
-        assert!(lines_within(&[level(100)], 441, "dem").is_ok());
-        let err = lines_within(&[level(100)], 440, "dem").unwrap_err();
-        assert!(err.contains("index that joins them into lines") && err.contains("more than 440"), "{err}");
-        // The same segments in ten levels join one level at a time: 100 + 35.
+        // 100 segments of 16 bytes, and their index at 109 bytes each: 12,500 bytes, 391 records of 32.
+        assert!(lines_within(&[level(100)], 391, "dem").is_ok());
+        let err = lines_within(&[level(100)], 390, "dem").unwrap_err();
+        assert!(err.contains("index that joins them into lines") && err.contains("more than 390"), "{err}");
+        // The same segments in ten levels join one level at a time: 1,600 + 1,090 bytes, 85 records.
         let many = vec![level(10); 10];
-        assert!(lines_within(&many, 135, "dem").is_ok());
-        assert!(lines_within(&many, 134, "dem").is_err());
+        assert!(lines_within(&many, 85, "dem").is_ok());
+        assert!(lines_within(&many, 84, "dem").is_err());
         assert!(lines_within(&[], 0, "dem").is_ok());
     }
 
@@ -2636,6 +2667,16 @@ mod tests {
         let mut out = Dataset::new("out", GeometryType::Polyline, vec![Field::new("ELEV", FieldType::Double)]);
         let (count, left_out) = write_lines(&s, &levels, marched.segs, false, fit_cap, "dem", &mut out).unwrap();
         assert_eq!((count, left_out, out.features.len()), (10_000, 0, 10_000));
+
+        // A level's lines are charged while its index is held: 100 two-point lines at one level.
+        let one = [50.0];
+        let marched = march_within(&s, &one, false, "dem", fit_cap).unwrap();
+        let segs = marched.segs.first().cloned().unwrap_or_default();
+        let lines_bytes = 100 * line_feature_bytes(2);
+        let refuse = || "refused".to_string();
+        let (lines, _) = polylines(&s, &segs, 0, &one, lines_bytes, &refuse).unwrap();
+        assert_eq!(lines.len(), 100);
+        assert_eq!(polylines(&s, &segs, 0, &one, lines_bytes - 1, &refuse).unwrap_err(), "refused");
     }
 
     #[test]
@@ -2854,9 +2895,11 @@ mod tests {
         }
         assert_eq!((c.len(), c.capacity(), held), (6, 6, 6));
         assert!(push_within(&mut c, 6, &mut held, 6, "dem", "segments").is_err());
-        // `lines_within` counts allocated capacity, not just length.
+        // `lines_within` counts allocated capacity, not just length: 500 slots of 16 bytes and the
+        // index of 10 segments (1,090) are 9,090 bytes, 285 records, where the length alone needs 40.
         let mut sparse: Vec<(u64, u64)> = Vec::with_capacity(500);
         sparse.extend((0..10).map(|i| (i, i + 1)));
-        assert!(lines_within(&[sparse], 400, "dem").is_err());
+        assert!(lines_within(std::slice::from_ref(&sparse), 284, "dem").is_err());
+        assert!(lines_within(&[sparse], 285, "dem").is_ok());
     }
 }
