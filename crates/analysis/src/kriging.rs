@@ -361,7 +361,8 @@ fn kriging_on(
     // Each row on its own, on several threads when the work is large (#1252), and as many times
     // the work (#1291); the spatial index is built once and shared across threads, so each thread
     // only holds k candidates and its small linear-system buffers.
-    let index_bytes = crate::knn::index_bytes(points.len());
+    // The filtered copy of the points, when there is one, stays alive with the index.
+    let index_bytes = crate::knn::index_bytes(points.len()).saturating_add(finite.retained_bytes());
     let per_thread_scratch = k
         .saturating_mul(std::mem::size_of::<crate::knn::Candidate>().saturating_add(std::mem::size_of::<(f64, f64, Coord)>()))
         .saturating_add(std::mem::size_of::<KrigingBuffers>() + 33 * 35 * std::mem::size_of::<f64>());

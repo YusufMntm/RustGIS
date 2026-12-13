@@ -1375,7 +1375,8 @@ fn idw_on(
     } else {
         // The spatial index is built once and shared read-only across row threads; each thread
         // keeps only its k nearest candidates.
-        let index_bytes = crate::knn::index_bytes(points.len());
+        // The filtered copy of the points, when there is one, stays alive with the index.
+        let index_bytes = crate::knn::index_bytes(points.len()).saturating_add(finite.retained_bytes());
         let per_thread = k.saturating_mul(std::mem::size_of::<crate::knn::Candidate>());
         if index_bytes.saturating_add(per_thread) > budget {
             return Err(format!(

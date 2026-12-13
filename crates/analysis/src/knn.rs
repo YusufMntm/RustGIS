@@ -66,6 +66,15 @@ impl<'a> FinitePoints<'a> {
         }
     }
 
+    /// Bytes held by the filtered copy of the points, kept while the index and rows run; nothing
+    /// when every point was finite and the input is borrowed.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        match &self.points {
+            Cow::Borrowed(_) => 0,
+            Cow::Owned(v) => v.len().saturating_mul(std::mem::size_of::<(Coord, f64)>()),
+        }
+    }
+
     /// Plain summary of left-out points for an error when too few finite points remain, or `None`
     /// when every input point was finite.
     pub(crate) fn left_out_summary(&self) -> Option<String> {
@@ -140,7 +149,8 @@ pub(crate) fn max_nodes(n: usize) -> usize {
 
 /// Estimated heap memory (bytes) held by a [`KnnIndex`] over `n` points.
 pub(crate) fn index_bytes(n: usize) -> usize {
-    n.saturating_mul(std::mem::size_of::<PointEntry>()).saturating_add(max_nodes(n).saturating_mul(std::mem::size_of::<Node>()))
+    let per_node = std::mem::size_of::<Node>().saturating_add(std::mem::size_of::<usize>());
+    n.saturating_mul(std::mem::size_of::<PointEntry>()).saturating_add(max_nodes(n).saturating_mul(per_node))
 }
 
 /// Estimated tree depth for `n` points.
@@ -164,6 +174,17 @@ pub(crate) fn query_work(n: usize, k: usize) -> usize {
 pub(crate) struct KnnIndex {
     entries: Vec<PointEntry>,
     nodes: Vec<Node>,
+    /// The smallest original point index under each node (parallel to `nodes`), so a subtree whose
+    /// lower bound only ties the k-th distance is skipped when none of its points can win the tie.
+    first: Vec<usize>,
+}
+
+/// Whether a subtree with lower bound `lower_d2` and smallest point index `first` can hold no
+/// point that beats `worst` under [`cmp_candidate`]. Exact ties are kept only when the subtree
+/// holds a smaller index, so many coincident points don't force a scan of every one of them.
+#[inline(always)]
+fn beyond(lower_d2: f64, first: usize, worst: &Candidate) -> bool {
+    lower_d2 > worst.d2 || (lower_d2 == worst.d2 && first > worst.index)
 }
 
 struct BuildTask {
@@ -187,7 +208,7 @@ impl KnnIndex {
             ));
         }
         if n == 0 {
-            return Ok(Self { entries: Vec::new(), nodes: Vec::new() });
+            return Ok(Self { entries: Vec::new(), nodes: Vec::new(), first: Vec::new() });
         }
 
         let mut entries = Vec::new();
@@ -198,6 +219,8 @@ impl KnnIndex {
 
         let mut nodes = Vec::new();
         nodes.try_reserve_exact(max_nodes(n)).map_err(|_| format!("not enough memory to index {n} points"))?;
+        let mut first = Vec::new();
+        first.try_reserve_exact(max_nodes(n)).map_err(|_| format!("not enough memory to index {n} points"))?;
 
         let mut stack = Vec::with_capacity(MAX_DEPTH);
         stack.push(BuildTask { start: 0, len: n, patch_right: None, depth: 0 });
@@ -213,17 +236,21 @@ impl KnnIndex {
             {
                 *right = node_idx;
             }
-            if task.len <= LEAF_SIZE || task.depth + 1 >= MAX_DEPTH {
-                nodes.push(Node::Leaf { start: task.start, len: task.len });
-                continue;
-            }
             let Some(slice) = entries.get_mut(task.start..task.start + task.len) else {
                 nodes.push(Node::Leaf { start: task.start, len: 0 });
+                first.push(usize::MAX);
                 continue;
             };
+            if task.len <= LEAF_SIZE || task.depth + 1 >= MAX_DEPTH {
+                nodes.push(Node::Leaf { start: task.start, len: task.len });
+                first.push(slice.iter().map(|p| p.index).min().unwrap_or(usize::MAX));
+                continue;
+            }
             let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
             let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+            let mut min_index = usize::MAX;
             for p in slice.iter() {
+                min_index = min_index.min(p.index);
                 if p.x < min_x {
                     min_x = p.x;
                 }
@@ -256,13 +283,14 @@ impl KnnIndex {
             } else {
                 nodes.push(Node::SplitY { split, right: 0 });
             }
+            first.push(min_index);
 
             // Push right first so left is popped next and lands at `node_idx + 1` (pre-order).
             stack.push(BuildTask { start: task.start + mid, len: task.len - mid, patch_right: Some(node_idx), depth: task.depth + 1 });
             stack.push(BuildTask { start: task.start, len: mid, patch_right: None, depth: task.depth + 1 });
         }
 
-        Ok(Self { entries, nodes })
+        Ok(Self { entries, nodes, first })
     }
 
     /// Finds the `k` nearest points to `query` under squared distance
@@ -293,10 +321,11 @@ impl KnnIndex {
                 break;
             };
             // Re-check lower bound on pop: the k-th distance may have shrunk while visiting the near subtree.
-            // Strict `>` keeps exact ties so tie-breaking by original index matches brute force.
+            // An exact tie is kept while the subtree holds a smaller index, so tie-breaking by original
+            // index matches brute force.
             if out.len() == k
                 && let Some(worst) = out.first()
-                && frame.lower_d2 > worst.d2
+                && beyond(frame.lower_d2, self.first.get(frame.node).copied().unwrap_or(0), worst)
             {
                 continue;
             }
@@ -340,7 +369,8 @@ impl KnnIndex {
                     let plane_d = if kx == 0.0 { 0.0 } else { ((split - query.x) * kx).abs() };
                     let far_dx = frame.dx_min.max(plane_d);
                     let far_lower = far_dx * far_dx + frame.dy_min * frame.dy_min;
-                    let prune_far = out.len() == k && out.first().is_some_and(|worst| far_lower > worst.d2);
+                    let far_first = self.first.get(far).copied().unwrap_or(0);
+                    let prune_far = out.len() == k && out.first().is_some_and(|worst| beyond(far_lower, far_first, worst));
                     if !prune_far && let Some(slot) = stack.get_mut(sp) {
                         *slot = Frame { node: far, dx_min: far_dx, dy_min: frame.dy_min, lower_d2: far_lower };
                         sp += 1;
@@ -357,7 +387,8 @@ impl KnnIndex {
                     let plane_d = (split - query.y).abs();
                     let far_dy = frame.dy_min.max(plane_d);
                     let far_lower = frame.dx_min * frame.dx_min + far_dy * far_dy;
-                    let prune_far = out.len() == k && out.first().is_some_and(|worst| far_lower > worst.d2);
+                    let far_first = self.first.get(far).copied().unwrap_or(0);
+                    let prune_far = out.len() == k && out.first().is_some_and(|worst| beyond(far_lower, far_first, worst));
                     if !prune_far && let Some(slot) = stack.get_mut(sp) {
                         *slot = Frame { node: far, dx_min: frame.dx_min, dy_min: far_dy, lower_d2: far_lower };
                         sp += 1;
@@ -502,6 +533,21 @@ mod tests {
             &[1, 6, 12, 80],
             "vertical line",
         );
+    }
+
+    #[test]
+    fn many_coincident_points_are_not_all_scanned() {
+        // Records geocoded to one centroid: every subtree of the cluster ties the k-th distance.
+        let mut points: Vec<(Coord, f64)> = (0..20_000).map(|i| (Coord::new(5.0, 5.0), i as f64)).collect();
+        points.extend((0..50).map(|i| (Coord::new(i as f64 * 0.3, 9.0), i as f64)));
+        let index = KnnIndex::build_with_budget(&points, usize::MAX).unwrap();
+        let mut got = Vec::new();
+        for (q, kx) in [(Coord::new(0.0, 0.0), 1.0), (Coord::new(5.0, 5.0), 1.0), (Coord::new(7.0, 2.0), 0.6)] {
+            let visited = index.nearest(q, kx, 12, &mut got);
+            assert!(visited < 5_000, "visited {visited} of {} points at {q:?}", points.len());
+            let want = brute_force(&points, q, kx, 12);
+            assert!(got.iter().map(|c| (c.index, c.d2.to_bits())).eq(want.iter().map(|c| (c.index, c.d2.to_bits()))), "{q:?}");
+        }
     }
 
     #[test]
