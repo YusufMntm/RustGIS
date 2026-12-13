@@ -6154,7 +6154,10 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
                 (Some(_), None) => return Err("Search Distance must be a number".into()),
                 (_, d) => d.unwrap_or(0.0),
             };
-            let d = to_metres(d.max(0.0), s(p, "units"))?;
+            if d < 0.0 {
+                return Err("Search Distance can't be negative".into());
+            }
+            let d = to_metres(d, s(p, "units"))?;
             if d > 5_000_000.0 {
                 return Err("Distance is too large (limit 5000 km)".into());
             }
@@ -19456,6 +19459,10 @@ mod tests {
         let far = serde_json::json!({"input": "pts", "select": "stops", "distance": "far", "mode": "remove"});
         let e = crate::run("selectByLocation", &m, &far).err().unwrap_or_default();
         assert!(e.contains("must be a number"), "{e}");
+        let negative =
+            serde_json::json!({"input": "pts", "select": "stops", "relationship": "Intersects", "distance": -1, "mode": "remove"});
+        let e = crate::run("selectByLocation", &m, &negative).err().unwrap_or_default();
+        assert!(e.contains("can't be negative"), "{e}");
     }
 
     #[test]
