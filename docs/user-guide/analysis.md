@@ -1259,6 +1259,12 @@ how many; if none has a polygon, it is an error. **Summarize Within**
 - **Polygons** add `polygon_count` and geodesic area inside each polygon in `area_<unit>` (`areaUnit`:
   `m2`, `km2`, `ha`, `ac`, `ft2` or `mi2`; default `km2`).
 
+Lengths and areas are summed feature by feature: where two summary lines or polygons overlap inside
+a zone, the overlap counts once for each of them, as each one's share of a `SUM` does, so `area_<unit>`
+can be more than the zone's own area. To measure the area the summary polygons cover once, dissolve
+them first. A line not split at the antimeridian is taken the long way round, as the map draws it,
+and the tool says so ([`approximated.overlay-share`](loss-codes.md#approximated.overlay-share)).
+
 A feature in the summary layer with no geometry, non-finite or zero-area/zero-length geometry, or a
 geometry of another kind (read from a file of mixed geometries) is left out, with its values, and
 the tool says how many. A zone with no geometry, or a point or line, holds no feature: with
@@ -1266,7 +1272,8 @@ the tool says how many. A zone with no geometry, or a point or line, holds no fe
 many such zones there are; `keepAll: false` drops zones that meet no summary feature. Give
 `groupField` (a field or list of fields of the summary features) to also produce a standalone table
 `<output>_Groups` with one row per `(zone_row, group value)` pair holding its count and, for lines
-or polygons, its geodesic length or area.
+or polygons, its geodesic length or area. `zone_row` is the zone's row in the input polygon layer,
+counted from 0, also with `keepAll: false`, which leaves rows out of the output layer.
 
 Both tools take `statistics` to add summary fields: the list Summary Statistics takes, with the
 same statistics, rules for text fields, empty values and output types (above), and `separator`
