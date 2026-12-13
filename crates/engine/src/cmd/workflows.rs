@@ -83,7 +83,7 @@ pub fn commands() -> Vec<C> {
         C::new("raster.function", "Raster Functions", "Analyze › Raster", raster_function).inputs(function_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Raster Functions", function_work)
             .params(
-            r#"{"layer": raster name|id, "function": "slope"|"aspect"|"hillshade"|"ndvi"|"bandMath"|"remap"|"threshold"|"resample", "units"?: "degrees"|"percent" (slope only; default degrees; percent is 100 × tan(angle in radians)), "band"?: 1-based, "expression"?: "(b4-b3)/(b4+b3); functions, comparisons, con/setnull/isnull/nodata, 'layer', 'layer'.b2", "resampling"?: "nearest"|"bilinear"|"cubic"|"average"|"mode" (bandMath: how other layers on a different grid or coordinate system are resampled onto layer's grid; default nearest for integer rasters, bilinear otherwise), "ranges"?: [[lo, hi, value]] (lo inclusive, hi exclusive; [21, 22, 1] maps integer class 21 to 1), "value"?: number, "keep"?: bool (remap: keep unmatched cells), "nir"?, "red"?: band numbers (ndvi; default 4 and 3), "azimuth"?, "altitude"?, "zFactor"?, "target"?: raster (resample onto its grid), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
+            r#"{"layer": raster name|id, "function": "slope"|"aspect"|"hillshade"|"ndvi"|"bandMath"|"remap"|"threshold"|"resample", "units"?: "degrees"|"percent" (slope only; default degrees; percent is 100 × tan(angle in radians)), "band"?: 1-based, "expression"?: expression (bandMath: "(b4-b3)/(b4+b3)"; functions, comparisons, con/setnull/isnull/nodata, 'layer', 'layer'.b2), "resampling"?: "nearest"|"bilinear"|"cubic"|"average"|"mode" (bandMath: how other layers on a different grid or coordinate system are resampled onto layer's grid; default nearest for integer rasters, bilinear otherwise), "ranges"?: [[lo, hi, value]] (lo inclusive, hi exclusive; [21, 22, 1] maps integer class 21 to 1), "value"?: number, "keep"?: bool (remap: keep unmatched cells), "nir"?, "red"?: band numbers (ndvi; default 4 and 3), "azimuth"?, "altitude"?, "zFactor"?, "target"?: raster (resample onto its grid), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
         C::new("raster.functionChain", "Function Editor", "Analyze › Raster", function_chain).inputs(chain_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Function Editor", function_chain_work)
@@ -183,6 +183,12 @@ impl Input {
     /// file's bands, extent and system but not its size. Checked as the command starts.
     pub(crate) fn held(&self) -> &Raster {
         &self.held
+    }
+
+    /// The layer's name, as the map has it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn layer_name(&self) -> &str {
+        &self.layer_name
     }
 
     /// The layer's name and its file, for a layer read in place from a file on this computer.
@@ -619,7 +625,7 @@ struct Remaps {
     /// Each raster whose cells came out past the range of 32-bit floats, with how many, and
     /// whether that count may include a block's margin cells counted again in the next block.
     past_f32: Vec<(String, usize, bool)>,
-    /// One notice per other raster layer resampled onto the primary grid in `bandMath`.
+    /// Each other raster layer resampled onto the primary grid in `bandMath`; one notice says them all.
     resampled: Vec<String>,
 }
 
@@ -638,14 +644,14 @@ impl Remaps {
             past.1 = past.1.saturating_add(n);
             past.2 |= at_most;
         }
-        if let Some(note) = rasterops::past_f32_note(past.1) {
+        let past_note = rasterops::past_f32_note(past.1).map(|note| {
             let names = past.0.join(", ");
-            notes.push(if past.2 {
+            if past.2 {
                 format!("{names}: at most {note}; counts include repeated intermediate tile margins")
             } else {
                 format!("{names}: {note}")
-            });
-        }
+            }
+        });
         for (stage, (name, edges)) in self.terrain.into_iter().enumerate() {
             if edges.clamped > 0 || edges.filled > 0 {
                 let limit = if edges.at_most { "at most " } else { "" };
@@ -654,15 +660,24 @@ impl Remaps {
             }
         }
         let cell_scale = cell_scale_note(&self.cell_scale);
-        let resampled = self.resampled;
+        // One notice for every layer resampled, naming each with its method.
+        let resampled = match self.resampled.len() {
+            0 => None,
+            1 => self.resampled.into_iter().next(),
+            n => Some(format!("{n} layers resampled: {}", self.resampled.join("; "))),
+        };
         Box::new(move |s, _| {
             for note in notes {
                 s.notify(note, false);
             }
+            // Cells past 32-bit floats are stored as no-data: values dropped.
+            if let Some(note) = past_note {
+                s.notify_loss(rustgis_data::loss::LossCode::DroppedValue, note.into());
+            }
             if let Some(note) = cell_scale {
                 s.notify_loss(rustgis_data::loss::LossCode::ApproximatedCellScale, note.into());
             }
-            for note in resampled {
+            if let Some(note) = resampled {
                 s.notify_loss(rustgis_data::loss::LossCode::ApproximatedResampled, note.into());
             }
         })
@@ -2064,46 +2079,29 @@ fn same_raster_grid(a: &Raster, b: &Raster) -> bool {
     a.width == b.width && a.height == b.height && a.transform == b.transform && a.crs == b.crs
 }
 
-/// Extracts band `band` from `projected` (produced by `warp::project` onto `Grid::of(primary)`),
-/// masking cells whose added alpha band is 0 to NaN and aligning row/column orientation if
-/// `primary` is not north-up.
-fn take_projected_band(
-    projected: &mut Raster,
-    band: usize,
-    added_alpha: Option<&[f32]>,
-    flip_x: bool,
-    flip_y: bool,
-) -> Result<Vec<f32>, String> {
-    let (w, h) = (projected.width as usize, projected.height as usize);
+/// Takes band `band` out of `projected` (made by `warp::project_values` onto `Grid::of(primary)`,
+/// so north-up), turned in place to `primary`'s row and column order when it isn't north-up: no
+/// second buffer is held.
+fn take_projected_band(projected: &mut Raster, band: usize, flip_x: bool, flip_y: bool) -> Result<Vec<f32>, String> {
+    let w = projected.width as usize;
     let mut data = projected
         .bands
         .get_mut(band)
         .map(|b| std::mem::take(&mut b.data))
         .ok_or_else(|| format!("{} has no band {}", projected.name, band + 1))?;
-    if !flip_x && !flip_y {
-        if let Some(alpha) = added_alpha {
-            for (v, &a) in data.iter_mut().zip(alpha) {
-                if a == 0.0 {
-                    *v = f32::NAN;
-                }
-            }
-        }
+    if w == 0 {
         return Ok(data);
     }
-    let mut aligned = rasterops::new_band(w, h, f32::NAN)?;
-    for row in 0..h {
-        let src_row = if flip_y { h - 1 - row } else { row };
-        for col in 0..w {
-            let src_col = if flip_x { w - 1 - col } else { col };
-            let si = src_row * w + src_col;
-            let di = row * w + col;
-            let masked = added_alpha.is_some_and(|a| a.get(si).copied() == Some(0.0));
-            if let Some(slot) = aligned.get_mut(di) {
-                *slot = if masked { f32::NAN } else { data.get(si).copied().unwrap_or(f32::NAN) };
-            }
+    // Reversing every cell turns both ways; reversing each row back leaves only the rows turned.
+    if flip_y {
+        data.reverse();
+    }
+    if flip_x != flip_y {
+        for row in data.chunks_mut(w) {
+            row.reverse();
         }
     }
-    Ok(aligned)
+    Ok(data)
 }
 
 /// Loads extra layers for `bandMath`, reading same-grid layers directly and resampling layers on
@@ -2128,8 +2126,8 @@ fn load_band_math_extras(src: &Raster, plan: &BandMathPlan, remaps: &mut Remaps)
         let mut peak_bands = 0usize;
         for (_, read, bands, same) in &loaded {
             if !*same {
-                // `warp::project` may add an alpha band on a 3-band RGB image without nodata.
-                let proj_bands = read.band_count().saturating_add(1);
+                // `warp::project_values` holds the layer's own bands, no alpha added.
+                let proj_bands = read.band_count();
                 peak_bands = peak_bands.max(kept_bands.saturating_add(proj_bands));
                 kept_bands = kept_bands.saturating_add(bands.len());
             }
@@ -2160,14 +2158,11 @@ fn load_band_math_extras(src: &Raster, plan: &BandMathPlan, remaps: &mut Remaps)
         };
         let method = plan.resampling.unwrap_or(default_method);
         let used = method.used_on(&read);
-        let orig_bands = read.band_count();
-        let mut projected = rustgis_analysis::warp::project(&read, &grid, method, layer_name.clone())?;
-        let added_alpha = (projected.band_count() == orig_bands + 1)
-            .then(|| projected.bands.get_mut(orig_bands).map(|b| std::mem::take(&mut b.data)))
-            .flatten();
+        // NaN wherever the layer has no value (outside it, or in that band alone), whatever its type.
+        let mut projected = rustgis_analysis::warp::project_values(&read, &grid, method, layer_name.clone())?;
         let mut kept = Vec::with_capacity(bands.len());
         for b in bands {
-            let data = take_projected_band(&mut projected, b, added_alpha.as_deref(), flip_x, flip_y)?;
+            let data = take_projected_band(&mut projected, b, flip_x, flip_y)?;
             kept.push((b, data));
         }
         let nodata = projected.nodata;
@@ -2210,6 +2205,15 @@ fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
     let src = raster_of(s, super::imagery::raster_name(s.map(), p)?)?;
     let target = resample_target(s, p)?;
     let bm_plan = band_math_plan(s, p, &src)?;
+    // Band math that reads other layers reads its layer whole, never a block at a time: a file
+    // too large for that is refused rather than read from an overview, on a coarser grid.
+    #[cfg(not(target_arch = "wasm32"))]
+    if bm_plan.as_ref().is_some_and(|plan| !plan.extras.is_empty()) && super::in_blocks::plan_read(&src).is_some() {
+        return Err(format!(
+            "{}: too large to read whole at its full size, which band math reading other layers needs: clip it to a smaller extent first",
+            src.layer_name
+        ));
+    }
     let name = out_name(p, format!("{}_{}", src.layer_name, ps(p, "function").unwrap_or("")))?;
     let defaults = s.raster_defaults.clone();
     let mut p = p.clone();

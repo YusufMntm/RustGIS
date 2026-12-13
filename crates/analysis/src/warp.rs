@@ -470,11 +470,22 @@ pub fn project(r: &Raster, g: &Grid, method: Method, name: String) -> Result<Ras
     project_on(None, r, g, method, name)
 }
 
+/// [`project`] for values read cell by cell (band math): the source's bands only, no alpha band
+/// added, and every cell without a value (outside the source, or no value in that band) NaN,
+/// whatever the pixel type, so a cell outside can't be taken for a zero.
+pub fn project_values(r: &Raster, g: &Grid, method: Method, name: String) -> Result<Raster, String> {
+    project_with(None, r, g, method, name, Canvas::values(r))
+}
+
 /// [`project`] on `threads` threads (none: as many as pay off). Each cell is made from the source
 /// alone and written where it lies, so rows go on several threads (#1252).
 fn project_on(threads: Option<usize>, r: &Raster, g: &Grid, method: Method, name: String) -> Result<Raster, String> {
+    project_with(threads, r, g, method, name, Canvas::of(r, false))
+}
+
+/// [`project_on`] onto `canvas`.
+fn project_with(threads: Option<usize>, r: &Raster, g: &Grid, method: Method, name: String, canvas: Canvas) -> Result<Raster, String> {
     r.require_coordinates()?;
-    let canvas = Canvas::of(r, false);
     let out_bands = canvas.out_bands;
     // The samples held, and the buffers a row needs.
     let max = max_samples();
@@ -634,11 +645,7 @@ impl Canvas {
     /// data. Named class zero must remain distinct from cells outside the coverage.
     fn of(r: &Raster, picture: bool) -> Canvas {
         let nb = r.bands.len();
-        let alpha_src = match r.color {
-            ColorHint::Rgb { alpha: true } if nb >= 4 => Some(3),
-            ColorHint::GrayAlpha if nb >= 2 => Some(1),
-            _ => None,
-        };
+        let alpha_src = Canvas::alpha_of(r);
         let rgb = matches!(r.color, ColorHint::Rgb { .. }) && nb >= 3;
         let gray = picture && matches!(r.color, ColorHint::Gray) && nb == 1 && r.data_type == "UInt8";
         // RGBI already uses band 3 for data. An appended alpha would be at band 4, while RGB
@@ -656,6 +663,23 @@ impl Canvas {
             _ => r.color.clone(),
         };
         Canvas { nb, alpha_src, add_alpha, out_bands: nb + usize::from(add_alpha), clear, outside, color }
+    }
+
+    /// The band of `r` that is its alpha, if it has one.
+    fn alpha_of(r: &Raster) -> Option<usize> {
+        match r.color {
+            ColorHint::Rgb { alpha: true } if r.bands.len() >= 4 => Some(3),
+            ColorHint::GrayAlpha if r.bands.len() >= 2 => Some(1),
+            _ => None,
+        }
+    }
+
+    /// How `r` is held for its values ([`project_values`]): its own bands, no alpha added, and NaN
+    /// in every cell without a value. A source alpha band still hides the pixels it makes clear.
+    fn values(r: &Raster) -> Canvas {
+        let nb = r.bands.len();
+        let alpha_src = Canvas::alpha_of(r);
+        Canvas { nb, alpha_src, add_alpha: false, out_bands: nb, clear: false, outside: f32::NAN, color: r.color.clone() }
     }
 
     /// Cell `at` of a row (its slice of each band, see [`Rows`]) set to `values` (no value where
@@ -1630,6 +1654,32 @@ mod tests {
         let floats = Raster::new("f", 4, 4, vec![vec![3.5; 16]], gt, crs, None, ColorHint::Gray, "Float32").unwrap();
         let out = project(&floats, &g, Method::Sample(Resampling::Bilinear), "b".into()).unwrap();
         assert_eq!((out.band_count(), out.value(0, 0, 0), out.value(0, 3, 1)), (1, None, Some(3.5)));
+    }
+
+    /// Projected for its values, a whole-number raster without no-data and a colour image keep
+    /// their own bands, with NaN outside and where one band alone has no value, never a zero.
+    #[test]
+    fn projected_values_are_nan_outside_and_per_band() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 4.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let crs = Crs::from_epsg(32613).unwrap();
+        let g = Grid::snapped(crs, [-2.0, 0.0, 4.0, 4.0], (1.0, 1.0), (0.0, 0.0)).unwrap();
+        let ints = Raster::new("i", 4, 4, vec![vec![3.0; 16]], gt, crs, None, ColorHint::Gray, "UInt16").unwrap();
+        let out = project_values(&ints, &g, Method::Sample(Resampling::Nearest), "v".into()).unwrap();
+        assert_eq!(out.band_count(), 1);
+        assert!(out.bands[0].data[0].is_nan(), "outside is no value, not 0");
+        assert_eq!(out.bands[0].data[2], 3.0);
+        let mut red = vec![200.0; 16];
+        red[0] = f32::NAN;
+        let rgb =
+            Raster::new("rgb", 4, 4, vec![red, vec![20.0; 16], vec![30.0; 16]], gt, crs, None, ColorHint::Rgb { alpha: false }, "Float32")
+                .unwrap();
+        let out = project_values(&rgb, &g, Method::Sample(Resampling::Nearest), "v".into()).unwrap();
+        assert_eq!(out.band_count(), 3, "no alpha band is added");
+        // Row 0, column 2 is the image's first pixel: no red there, green and blue kept.
+        let at = 2;
+        assert!(out.bands[0].data[at].is_nan());
+        assert_eq!((out.bands[1].data[at], out.bands[2].data[at]), (20.0, 30.0));
+        assert!((0..3).all(|b| out.bands[b].data[0].is_nan()));
     }
 
     #[test]

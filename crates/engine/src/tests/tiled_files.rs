@@ -713,6 +713,24 @@ impl Drop for BlocksPast {
     }
 }
 
+/// Band math that reads another layer reads its own layer whole: over a file too large for that
+/// at its full size, it is refused with what to do, rather than run on an overview's coarser grid.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn band_math_reading_another_layer_refuses_a_file_too_large_to_read_whole() {
+    let d = dir("bandmath-extras");
+    let path = thousandths(&d);
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    s.run("layer.addData", &json!({"path": path, "name": "other"})).unwrap();
+    let _blocks = BlocksPast::at(900_000);
+    let p = json!({"layer": "checks", "function": "bandMath", "expression": "b1 + 'other'", "name": "out"});
+    let e = s.run("raster.function", &p).unwrap_err();
+    assert!(e.contains("too large to read whole") && e.contains("clip"), "{e}");
+    assert!(s.map().layer_by_name("out").is_none());
+}
+
 /// Indices over a layer read in place whose file is too large to read whole at its full size run
 /// a block at a time (#2865): the result is the index of the file held whole, pixel for pixel, at
 /// its full size. One too large to hold is written to a tiled GeoTIFF in the project's results

@@ -46182,6 +46182,18 @@ fn band_math_functions_conditions_and_other_rasters() {
     assert_eq!(pixels(&s, &res), vec![5.0; 8]);
     assert_eq!(resampled_notes(&s, mark), vec!["ll_cover resampled onto dem's grid, nearest"]);
 
+    // Two layers resampled: one notice for the kind, naming each.
+    let mark = s.notice_mark();
+    s.run(
+        "raster.function",
+        &json!({"layer": "dem", "function": "bandMath", "expression": "'cover_coarse' + 'float_coarse'", "name": "two"}),
+    )
+    .unwrap();
+    assert_eq!(
+        resampled_notes(&s, mark),
+        vec!["2 layers resampled: cover_coarse resampled onto dem's grid, nearest; float_coarse resampled onto dem's grid, bilinear"]
+    );
+
     // Error handling: unknown layer, missing band, invalid resampling, unknown function, wrong arity.
     assert!(
         s.run("raster.function", &json!({"layer": "dem", "function": "bandMath", "expression": "'missing'"}))

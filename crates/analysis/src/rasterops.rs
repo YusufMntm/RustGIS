@@ -536,12 +536,6 @@ pub fn band_math_guarded(r: &Raster, expr: &str, undefined: &[Undefined]) -> Res
     band_math_extras_on(None, r, expr, undefined, &[])
 }
 
-/// [`band_math_guarded`] on `threads` threads (none: as many as pay off).
-#[cfg(test)]
-fn band_math_on(threads: Option<usize>, r: &Raster, expr: &str, undefined: &[Undefined]) -> Result<(Vec<f32>, usize, usize), String> {
-    band_math_extras_on(threads, r, expr, undefined, &[])
-}
-
 /// [`band_math_guarded`] with extra aligned bands on `threads` threads (none: as many as pay off):
 /// each cell on its own, so rows go on several threads (#1252), each with its own band values.
 fn band_math_extras_on(
@@ -3901,6 +3895,11 @@ impl Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`band_math_guarded`] on `threads` threads (none: as many as pay off).
+    fn band_math_on(threads: Option<usize>, r: &Raster, expr: &str, undefined: &[Undefined]) -> Result<(Vec<f32>, usize, usize), String> {
+        band_math_extras_on(threads, r, expr, undefined, &[])
+    }
 
     /// Uncounted traversal used by the scalar/parallel equivalence regressions.
     fn terrain_on(
