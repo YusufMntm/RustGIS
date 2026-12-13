@@ -645,7 +645,11 @@ impl Canvas {
     /// data. Named class zero must remain distinct from cells outside the coverage.
     fn of(r: &Raster, picture: bool) -> Canvas {
         let nb = r.bands.len();
-        let alpha_src = Canvas::alpha_of(r);
+        let alpha_src = match r.color {
+            ColorHint::Rgb { alpha: true } if nb >= 4 => Some(3),
+            ColorHint::GrayAlpha if nb >= 2 => Some(1),
+            _ => None,
+        };
         let rgb = matches!(r.color, ColorHint::Rgb { .. }) && nb >= 3;
         let gray = picture && matches!(r.color, ColorHint::Gray) && nb == 1 && r.data_type == "UInt8";
         // RGBI already uses band 3 for data. An appended alpha would be at band 4, while RGB
@@ -665,21 +669,12 @@ impl Canvas {
         Canvas { nb, alpha_src, add_alpha, out_bands: nb + usize::from(add_alpha), clear, outside, color }
     }
 
-    /// The band of `r` that is its alpha, if it has one.
-    fn alpha_of(r: &Raster) -> Option<usize> {
-        match r.color {
-            ColorHint::Rgb { alpha: true } if r.bands.len() >= 4 => Some(3),
-            ColorHint::GrayAlpha if r.bands.len() >= 2 => Some(1),
-            _ => None,
-        }
-    }
-
-    /// How `r` is held for its values ([`project_values`]): its own bands, no alpha added, and NaN
-    /// in every cell without a value. A source alpha band still hides the pixels it makes clear.
+    /// How `r` is held for its values ([`project_values`]): its own bands as stored, an alpha band
+    /// read as any other (as band math reads a layer on its own grid), no alpha added, and NaN in
+    /// every cell without a value.
     fn values(r: &Raster) -> Canvas {
         let nb = r.bands.len();
-        let alpha_src = Canvas::alpha_of(r);
-        Canvas { nb, alpha_src, add_alpha: false, out_bands: nb, clear: false, outside: f32::NAN, color: r.color.clone() }
+        Canvas { nb, alpha_src: None, add_alpha: false, out_bands: nb, clear: false, outside: f32::NAN, color: r.color.clone() }
     }
 
     /// Cell `at` of a row (its slice of each band, see [`Rows`]) set to `values` (no value where

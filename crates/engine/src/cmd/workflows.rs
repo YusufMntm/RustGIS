@@ -86,7 +86,7 @@ pub fn commands() -> Vec<C> {
         C::new("raster.function", "Raster Functions", "Analyze › Raster", raster_function).inputs(function_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Raster Functions", function_work)
             .params(
-            r#"{"layer": raster name|id, "function": "slope"|"aspect"|"hillshade"|"ndvi"|"bandMath"|"remap"|"threshold"|"resample", "units"?: "degrees"|"percent" (slope only; default degrees; percent is 100 × tan(angle in radians)), "band"?: 1-based, "expression"?: expression (bandMath: "(b4-b3)/(b4+b3)"; functions, comparisons, con/setnull/isnull/nodata, 'layer', 'layer'.b2), "resampling"?: "nearest"|"bilinear"|"cubic"|"average"|"mode" (bandMath: how other layers on a different grid or coordinate system are resampled onto layer's grid; default nearest for integer rasters, bilinear otherwise), "ranges"?: [[lo, hi, value]] (lo inclusive, hi exclusive; [21, 22, 1] maps integer class 21 to 1), "value"?: number, "keep"?: bool (remap: keep unmatched cells), "nir"?, "red"?: band numbers (ndvi; default 4 and 3), "azimuth"?, "altitude"?, "zFactor"?, "target"?: raster (resample onto its grid), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
+            r#"{"layer": raster name|id, "function": "slope"|"aspect"|"hillshade"|"ndvi"|"bandMath"|"remap"|"threshold"|"resample", "units"?: "degrees"|"percent" (slope only; default degrees; percent is 100 × tan(angle in radians)), "band"?: 1-based, "expression"?: "(b4-b3)/(b4+b3)" (bandMath's own raster calculator, not the field expression language: bands, functions, comparisons, con/setnull/isnull/nodata, 'layer', 'layer'.b2), "resampling"?: "nearest"|"bilinear"|"cubic"|"average"|"mode" (bandMath: how other layers on a different grid or coordinate system are resampled onto layer's grid; default nearest for integer rasters, bilinear otherwise), "ranges"?: [[lo, hi, value]] (lo inclusive, hi exclusive; [21, 22, 1] maps integer class 21 to 1), "value"?: number, "keep"?: bool (remap: keep unmatched cells), "nir"?, "red"?: band numbers (ndvi; default 4 and 3), "azimuth"?, "altitude"?, "zFactor"?, "target"?: raster (resample onto its grid), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
         C::new("raster.functionChain", "Function Editor", "Analyze › Raster", function_chain).inputs(chain_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Function Editor", function_chain_work)
@@ -2135,6 +2135,23 @@ fn take_projected_band(projected: &mut Raster, band: usize, flip_x: bool, flip_y
 fn load_band_math_extras(src: &Raster, plan: &BandMathPlan, remaps: &mut Remaps) -> Result<Vec<ExtraStorage>, String> {
     if plan.extras.is_empty() {
         return Ok(Vec::new());
+    }
+    // Layers read in place from files are read whole and kept for the run: their full sizes
+    // together must fit before the first is read. A layer held in memory is shared, not read again.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut whole = 0u64;
+        for layer in plan.extras.iter().filter(|l| l.input.file().is_some()) {
+            let held = layer.input.held();
+            let (w, h) = held.overview.unwrap_or((held.width, held.height));
+            let samples = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(held.band_count().max(1) as u64);
+            whole = whole.saturating_add(samples);
+        }
+        if !super::in_blocks::holds(whole) {
+            return Err(format!(
+                "the other layers this expression reads hold {whole} samples at their full size, more than a run reads whole: clip them to a smaller extent first"
+            ));
+        }
     }
     let mut loaded: Vec<(String, Read, Vec<usize>, bool)> = Vec::with_capacity(plan.extras.len());
     for layer in &plan.extras {
