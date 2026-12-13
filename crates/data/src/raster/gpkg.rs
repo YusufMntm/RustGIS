@@ -514,9 +514,12 @@ fn mosaic_coverage(
     // 0, and GDAL applies them to integer coverages only. Any others a file gives are said.
     let float = cov.datatype == CoverageDatatype::Float;
     if float && (cov.scale != 1.0 || cov.offset != 0.0 || any_tile_scaled) {
-        notes.push(Note::plain(format!(
-            "the scale and offset given for '{table_name}' weren't applied: a float coverage's values are stored as they are (OGC 17-066r1)"
-        )));
+        notes.push(Note::loss(
+            LossCode::DroppedValue,
+            format!(
+                "the scale and offset given for '{table_name}' weren't applied: a float coverage's values are stored as they are (OGC 17-066r1)"
+            ),
+        ));
     }
     // Tile ancillary rows are matched to tiles by the tile table's `id`: without one, a tile's
     // own scale and offset can't be applied, said rather than read as applied.
@@ -877,7 +880,7 @@ fn read_coverage_ancillary(conn: &Connection, table_name: &str) -> Result<Covera
                     Ok(ValueRef::Text(_) | ValueRef::Blob(_)) => Err(col.to_string()),
                     Ok(ValueRef::Null) | Err(_) => Ok(None),
                 };
-                Ok((text("datatype"), real("scale"), real("offset"), real("data_null").ok().flatten(), text("grid_cell_encoding")))
+                Ok((text("datatype"), real("scale"), real("offset"), real("data_null"), text("grid_cell_encoding")))
             },
         )
         .map_err(|e| DataError::Format(format!("GeoPackage: missing coverage metadata for '{table_name}': {e}")))?;
@@ -898,7 +901,7 @@ fn read_coverage_ancillary(conn: &Connection, table_name: &str) -> Result<Covera
     if !scale.is_finite() || scale == 0.0 || !offset.is_finite() {
         return Err(DataError::Format(format!("GeoPackage: invalid coverage scale/offset ({scale}, {offset}) for '{table_name}'")));
     }
-    let data_null = row.3.filter(|v| v.is_finite());
+    let data_null = row.3.map_err(not_a_number)?.filter(|v| v.is_finite());
     let grid_cell_encoding = row.4.unwrap_or_else(|| "grid-value-is-center".to_string());
     Ok(CoverageAncillary { datatype, scale, offset, data_null, grid_cell_encoding })
 }
@@ -992,6 +995,8 @@ fn no_tile_in_area(table_name: &str, matrix: TileMatrix) -> DataError {
 }
 
 /// How many tiles at `matrix`'s zoom lie within the matrix but outside the tiles `win` reads.
+/// One count query over the zoom level's tiles: a long step on a large pyramid that doesn't look
+/// at Cancel until it ends (the mosaic after it does, between tiles).
 fn tiles_outside(conn: &Connection, table_name: &str, matrix: TileMatrix, win: PixelWindow) -> Result<u64> {
     let (c0, c1, r0, r1) = tile_range(matrix, win);
     let last = |n: u64| n.saturating_sub(1).min(i64::MAX as u64) as i64;
@@ -1567,6 +1572,13 @@ mod tests {
         conn.execute("UPDATE gpkg_2d_gridded_coverage_ancillary SET scale = '2x'", []).unwrap();
         drop(conn);
         assert!(read_path(&text, Some("c")).is_err_and(|e| e.to_string().contains("scale")));
+        // A NoData value stored as text that isn't a number.
+        let null = dir.path().join("text_null.gpkg");
+        write_int_coverage(&null, &[1; 16], 1.0, None, true);
+        let conn = Connection::open(&null).unwrap();
+        conn.execute("UPDATE gpkg_2d_gridded_coverage_ancillary SET data_null = 'none'", []).unwrap();
+        drop(conn);
+        assert!(read_path(&null, Some("c")).is_err_and(|e| e.to_string().contains("data_null")));
     }
 
     #[test]
@@ -1641,6 +1653,6 @@ mod tests {
         drop(conn);
         let r = read_path(&path, Some("f")).unwrap();
         assert_eq!((r.value(0, 0, 0), r.nodata, r.in_physical_units), (Some(1.5), Some(-9999.0), false));
-        assert!(r.lost.texts().any(|t| t.contains("weren't applied")), "{:?}", r.lost);
+        assert!(r.lost.iter().any(|n| n.loss == Some(LossCode::DroppedValue) && n.text.contains("weren't applied")), "{:?}", r.lost);
     }
 }

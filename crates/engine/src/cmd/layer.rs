@@ -4123,7 +4123,10 @@ fn listed_layers(s: &mut Session, p: &Value) -> CmdResult {
             if rustgis_data::raster::is_gpkg_name(path) {
                 // A raster catalog that can't be read leaves the feature tables listed, and says so.
                 let rasters = rustgis_data::raster::gpkg::list_tables(Path::new(path)).unwrap_or_else(|e| {
-                    s.notify(format!("{path}: its raster tables couldn't be listed: {e}"), false);
+                    s.notify_loss(
+                        rustgis_data::loss::LossCode::DroppedFeature,
+                        format!("{path}: its raster tables couldn't be listed: {e}").into(),
+                    );
                     Vec::new()
                 });
                 for rt in rasters {
@@ -4337,6 +4340,15 @@ fn gpkg_rasters_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
     }))
 }
 
+/// Says a `"crs"` given with a GeoPackage's raster tables was ignored: their coordinate system is
+/// the one the GeoPackage gives them.
+#[cfg(not(target_arch = "wasm32"))]
+fn gpkg_raster_crs_ignored(s: &mut Session, p: &Value, label: &str) {
+    if ps(p, "crs").is_some_and(|c| !c.trim().is_empty()) {
+        s.notify(format!("{label}: crs was ignored for its raster tables: a GeoPackage gives their coordinate system"), false);
+    }
+}
+
 /// One raster table of the GeoPackage at `path`: the read made ahead on the read thread when
 /// `ahead` holds it ([`gpkg_rasters_ahead`]), else read here.
 #[cfg(not(target_arch = "wasm32"))]
@@ -4457,6 +4469,7 @@ pub(crate) fn add_source_read(
                     _ => return Err(format!("{label}: cannot read raster table '{}'", rt.table_name)),
                 };
                 rl.subdataset = Some(rt.table_name.clone());
+                gpkg_raster_crs_ignored(s, p, &label);
                 return super::raster::add_file_raster(s, &title, rl, zoom, None);
             }
             let mut all_names: Vec<&str> =
@@ -4763,6 +4776,7 @@ pub(crate) fn add_source_read(
             }
             s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedFeature, format!("{label}: {reason}")));
         }
+        gpkg_raster_crs_ignored(s, p, &label);
     }
     if zoom.unwrap_or(empty_before) {
         s.zoom_to_layers(&ids, rustgis_map::ExtentOf::All);
