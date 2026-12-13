@@ -666,7 +666,8 @@ query, time window or display filters hide and saying how many (none, if they hi
 **Within a distance**, using the same predicates and ground/projected distance as Spatial Join),
 an optional `invert` (`"No"` or `"Yes"`), and a `mode` (**new** by default, **add**, **remove**,
 or **subset**, as in `select.byAttributes`; the notice and `selected` count report the resulting
-selection). Summarize Within counts the
+selection, which, as with `select.byAttributes`, keeps and counts a feature selected before the
+layer's definition query hid it under add and remove, and drops it under subset). Summarize Within counts the
 selected points against **all** input polygons, and Calculate Geometry Attributes updates **all**
 rows, including the ones a definition query hides: the run says how many. For tools that create a map layer, `output` is the layer name; `vectorToPmtiles`
 uses it as a file destination.

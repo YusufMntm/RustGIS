@@ -6162,7 +6162,13 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
             if d < 0.0 {
                 return Err("Search Distance can't be negative".into());
             }
-            to_metres(d, s(p, "units"))?
+            let d = to_metres(d, s(p, "units"))?;
+            // The Intersects limit: past it (or past what a number holds once in metres) the
+            // search would look at every selecting feature for every input feature.
+            if !d.is_finite() || d > 5_000_000.0 {
+                return Err("Distance is too large (limit 5000 km)".into());
+            }
+            d
         }
         JoinMatch::Contains | JoinMatch::Within | JoinMatch::CentreIn => {
             if given_dist.is_some() {
@@ -6283,7 +6289,7 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
                 JoinMatch::WithinDistance => {
                     let t_ext = g.extent();
                     let t_geo = to_geo(g);
-                    nearby.any_within(g, &t_ext, &t_geo, dist)
+                    nearby.any_within(g, &t_ext, &t_geo, dist)?
                 }
                 JoinMatch::LargestOverlap | JoinMatch::Closest => false,
             };
@@ -9416,6 +9422,9 @@ struct Located<'a> {
 
 /// Features to measure ground distances to (Spatial Join's join features, Near's near features),
 /// looked up through an index of their extents. Features are named by their place in `feats`.
+/// How many features [`Nearby::any_within`] measures between looks at Cancel.
+const ANY_WITHIN_CHECK_EVERY: usize = 4096;
+
 struct Nearby<'a, 'b> {
     feats: &'b [Located<'a>],
     index: &'b ExtentIndex,
@@ -9449,7 +9458,7 @@ impl Nearby<'_, '_> {
         exclude: Option<usize>,
         measured: &mut std::collections::HashMap<usize, Option<f64>>,
     ) -> Vec<(usize, f64)> {
-        let looked = match crate::join::search_box(t_ext, reach) {
+        let looked = match self.search_box(t_ext, reach) {
             Some(b) => self.index.candidates(&b),
             None => (0..self.feats.len()).collect(),
         };
@@ -9480,16 +9489,44 @@ impl Nearby<'_, '_> {
     }
 
     /// Whether any feature lies within `reach` metres of a target, stopping at the first match.
-    fn any_within(&self, t: &Geometry, t_ext: &Extent, t_geo: &geo::Geometry<f64>, reach: f64) -> bool {
+    /// Cancel is looked at every [`ANY_WITHIN_CHECK_EVERY`] features measured, as many may be
+    /// near enough to look at and none near enough to match.
+    fn any_within(&self, t: &Geometry, t_ext: &Extent, t_geo: &geo::Geometry<f64>, reach: f64) -> Result<bool, String> {
+        let mut measured = 0usize;
+        let mut stopped = None;
         let test = |idx: usize| {
             let Some(j) = self.feats.get(idx) else { return false };
-            crate::join::may_be_within(t_ext, &j.ext, reach)
-                && ground_distance(t, t_geo, j.geom, &j.geo).is_some_and(|d| d <= reach * (1.0 + 1e-9) + 1e-6)
+            if !crate::join::may_be_within(t_ext, &j.ext, reach) {
+                return false;
+            }
+            measured += 1;
+            if measured.is_multiple_of(ANY_WITHIN_CHECK_EVERY)
+                && let Err(e) = crate::control::check()
+            {
+                // Ends the search; the error, not this answer, is what is returned.
+                stopped = Some(e);
+                return true;
+            }
+            ground_distance(t, t_geo, j.geom, &j.geo).is_some_and(|d| d <= reach * (1.0 + 1e-9) + 1e-6)
         };
-        match crate::join::search_box(t_ext, reach) {
+        let hit = match self.search_box(t_ext, reach) {
             Some(b) => self.index.any_candidate(&b, test),
             None => (0..self.feats.len()).any(test),
+        };
+        match stopped {
+            Some(e) => Err(e.into()),
+            None => Ok(hit),
         }
+    }
+
+    /// The box to look features up in for a target within `reach` metres ([`crate::join::search_box`]),
+    /// or `None` to look at every feature: also when a feature lies past ±180° in a geographic
+    /// layer, where the box, which stays within ±180°, would miss it across the antimeridian.
+    fn search_box(&self, t_ext: &Extent, reach: f64) -> Option<Extent> {
+        let b = crate::join::search_box(t_ext, reach)?;
+        let total = &self.index.total;
+        let wraps = crate::convert::own_length(reach).is_none() && (total.min_x < -180.0 || total.max_x > 180.0);
+        (!wraps).then_some(b)
     }
 
     /// The feature nearest a target, within `limit` metres when there is one, and its distance;
@@ -19403,6 +19440,29 @@ mod tests {
                 assert_eq!(rows, vec![1], "inverted select should exclude unplaced records with null geometry")
             }
             _ => panic!("expected selection"),
+        }
+    }
+
+    #[test]
+    fn select_by_location_within_a_distance_limits_and_wraps() {
+        let mut pts = Dataset::new("pts", GeometryType::Point, vec![]);
+        pts.push(Some(Geometry::Point(Coord::new(-160.0, 0.0))), vec![]);
+        let mut stops = Dataset::new("stops", GeometryType::Point, vec![]);
+        // 200° is -160° the long way round; the others, far off, give the selectors a grid.
+        stops.push(Some(Geometry::Point(Coord::new(200.0, 0.0))), vec![]);
+        for i in 0..20 {
+            stops.push(Some(Geometry::Point(Coord::new(10.0 + i as f64, 40.0))), vec![]);
+        }
+        let m = Map(HashMap::from([("pts".to_string(), pts), ("stops".to_string(), stops)]));
+        let near = serde_json::json!({"input": "pts", "select": "stops", "relationship": "Within a distance", "distance": 1, "units": "Kilometers"});
+        match crate::run("selectByLocation", &m, &near).unwrap().output {
+            Output::Selection { rows, .. } => assert_eq!(rows, vec![0], "a selector past 180° is found across the antimeridian"),
+            _ => panic!("expected selection"),
+        }
+        for (distance, units) in [(5_001.0, "Kilometers"), (1e308, "Kilometers")] {
+            let p = serde_json::json!({"input": "pts", "select": "stops", "relationship": "Within a distance", "distance": distance, "units": units});
+            let e = crate::run("selectByLocation", &m, &p).err().unwrap_or_default();
+            assert!(e.contains("too large"), "{distance} {units}: {e}");
         }
     }
 
