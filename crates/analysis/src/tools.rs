@@ -7706,44 +7706,11 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     // For polygons, detect unsplit antimeridian crossings and east/west polar edges (in lon/lat),
     // as Tabulate Intersection does, so any approximation between plane shares and ground area is
     // never silent.
+    // Features not split at the antimeridian, or with an edge beyond 85.05° running east or west,
+    // among those that met a zone (and the zones they met), counted as they are folded: an
+    // approximation only where a share was taken.
     let (mut zones_unsplit, mut feats_unsplit, mut zones_polar, mut feats_polar) = (0usize, 0usize, 0usize, 0usize);
-    if kind == SummaryKind::Polygons && !own_plane {
-        let unsplit = |ds: &Dataset, rs: &[usize]| {
-            let jumps = |g: &Geometry| {
-                has_polygon_shape(g)
-                    && matches!(g, Geometry::Polygon(polys) if polys.iter().flatten().any(|r| {
-                        r.iter().zip(r.iter().cycle().skip(1)).any(|(a, b)| (b.x - a.x).abs() > 180.0) && rustgis_geom::ring_pole_turns(r) == 0
-                    }))
-            };
-            rs.iter().filter(|&&r| ds.features.geometry(r).is_some_and(jumps)).count()
-        };
-        let polar = |ds: &Dataset, rs: &[usize]| {
-            let max = rustgis_geom::MAX_LAT;
-            let across = |g: &Geometry| {
-                has_polygon_shape(g)
-                    && matches!(g, Geometry::Polygon(polys) if polys.iter().flatten().any(|r| {
-                        r.iter().zip(r.iter().cycle().skip(1)).any(|(a, b)| (a.y.abs() > max || b.y.abs() > max) && a.x != b.x)
-                    }))
-            };
-            rs.iter().filter(|&&r| ds.features.geometry(r).is_some_and(across)).count()
-        };
-        let all_zone_rows: Vec<usize> = (0..polys.features.len()).collect();
-        zones_unsplit = unsplit(polys, &all_zone_rows);
-        feats_unsplit = unsplit(pts, &feature_rows);
-        zones_polar = polar(polys, &all_zone_rows);
-        feats_polar = polar(pts, &feature_rows);
-    } else if kind == SummaryKind::Lines && !own_plane {
-        // A line or zone not split at the antimeridian is clipped and measured the long way
-        // round, as the map draws it: said, as it may have meant the short way.
-        feats_unsplit = feature_rows.iter().filter(|&&r| pts.features.geometry(r).is_some_and(line_jumps)).count();
-        let jumps = |g: &Geometry| {
-            has_polygon_shape(g)
-                && matches!(g, Geometry::Polygon(polys) if polys.iter().flatten().any(|r| {
-                    r.iter().zip(r.iter().cycle().skip(1)).any(|(a, b)| (b.x - a.x).abs() > 180.0) && rustgis_geom::ring_pole_turns(r) == 0
-                }))
-        };
-        zones_unsplit = (0..polys.features.len()).filter(|&r| polys.features.geometry(r).is_some_and(jumps)).count();
-    }
+    let detect = !own_plane && kind != SummaryKind::Points;
 
     // Prepare each polygon zone: row index, oriented/valid mask, plane extent, and pole flags.
     let mut zones: Vec<SummarizeZone> = Vec::new();
@@ -7876,7 +7843,10 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     let mut unplaced_count = 0usize;
     let mut unresolved_count = 0usize;
 
-    let batch_len = if kind == SummaryKind::Points { POINT_BATCH } else { SHAPE_BATCH };
+    // A batch's matches are held until it is folded: at worst every feature meets every zone, so
+    // the batch is as many features as a quarter of the budget holds then.
+    let worst = zones.len().max(1).saturating_mul(std::mem::size_of::<(usize, f64, f64)>());
+    let batch_len = (if kind == SummaryKind::Points { POINT_BATCH } else { SHAPE_BATCH }).min((max_bytes / 4 / worst).max(1));
     for batch in feature_rows.chunks(batch_len) {
         let met_by: Vec<FeatureSummaryMatch> = crate::parallel::try_map_on(batch, threads, Vec::new, |cand_buf, _, &r| match kind {
             SummaryKind::Points => {
@@ -7922,6 +7892,14 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
                 continue;
             }
             distinct_met += 1;
+            if detect && let Some(g) = pts.features.geometry(r) {
+                if kind == SummaryKind::Lines {
+                    feats_unsplit += usize::from(line_jumps(g));
+                } else {
+                    feats_unsplit += usize::from(polygon_unsplit(g));
+                    feats_polar += usize::from(polygon_polar(g));
+                }
+            }
             let group_idx = row_to_group.get(&r).copied();
             for (zi, measure_m, share) in fm.met {
                 let Some(z) = zones.get(zi) else { continue };
@@ -8007,6 +7985,17 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     }
 
     let total_counted: i64 = counts.iter().sum();
+    // The zones some feature met, of those said above.
+    let zones_met = counts.iter().filter(|&&c| c > 0).count();
+    if detect {
+        for row in (0..zone_count).filter(|&r| counts.get(r).is_some_and(|&c| c > 0)) {
+            let Some(g) = polys.features.geometry(row) else { continue };
+            zones_unsplit += usize::from(polygon_unsplit(g));
+            if kind == SummaryKind::Polygons {
+                zones_polar += usize::from(polygon_polar(g));
+            }
+        }
+    }
 
     // Build the output vector dataset.
     let mut out = if keep_all {
@@ -8065,7 +8054,6 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
         SummaryKind::Polygons => area_divisor,
     };
     let width = out.fields.len();
-    let mut kept_zones = 0usize;
 
     // For each request, how many of its weighted results took a whole number past 2^53, and how
     // many came out too large to hold.
@@ -8118,7 +8106,6 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     };
 
     if keep_all {
-        kept_zones = zone_count;
         for row in 0..zone_count {
             if (row + 1) % CHECK_EVERY == 0 {
                 crate::control::check()?;
@@ -8153,7 +8140,6 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
             if c == 0 {
                 continue;
             }
-            kept_zones += 1;
             let Some(f) = polys.features.row(row) else { continue };
             let mut attrs: Vec<Value> = Vec::new();
             attrs.try_reserve_exact(width).map_err(|e| format!("Summarize Within: not enough memory for output rows: {e}"))?;
@@ -8235,14 +8221,14 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     let mut messages = vec![match kind {
         SummaryKind::Points => format!("Summarize Within: {total_counted} points counted"),
         SummaryKind::Lines => format!(
-            "Summarize Within: {distinct_met} {} in {kept_zones} {}",
+            "Summarize Within: {distinct_met} {} in {zones_met} {}",
             if distinct_met == 1 { "line" } else { "lines" },
-            if kept_zones == 1 { "zone" } else { "zones" }
+            if zones_met == 1 { "zone" } else { "zones" }
         ),
         SummaryKind::Polygons => format!(
-            "Summarize Within: {distinct_met} {} in {kept_zones} {}",
+            "Summarize Within: {distinct_met} {} in {zones_met} {}",
             if distinct_met == 1 { "polygon" } else { "polygons" },
-            if kept_zones == 1 { "zone" } else { "zones" }
+            if zones_met == 1 { "zone" } else { "zones" }
         ),
     }];
     if let Some(table) = &group_table {
@@ -8483,6 +8469,24 @@ fn along_path(g: &Geometry, step: f64) -> Geometry {
         })
         .collect();
     Geometry::Line(parts)
+}
+
+/// Whether a polygon has a ring that jumps more than 180° in longitude, not split at the
+/// antimeridian (a ring that loops round a pole jumps too, but is no crossing).
+fn polygon_unsplit(g: &Geometry) -> bool {
+    has_polygon_shape(g)
+        && matches!(g, Geometry::Polygon(polys) if polys.iter().flatten().any(|r| {
+            r.iter().zip(r.iter().cycle().skip(1)).any(|(a, b)| (b.x - a.x).abs() > 180.0) && rustgis_geom::ring_pole_turns(r) == 0
+        }))
+}
+
+/// Whether a polygon has an edge beyond 85.05° that runs east or west.
+fn polygon_polar(g: &Geometry) -> bool {
+    let max = rustgis_geom::MAX_LAT;
+    has_polygon_shape(g)
+        && matches!(g, Geometry::Polygon(polys) if polys.iter().flatten().any(|r| {
+            r.iter().zip(r.iter().cycle().skip(1)).any(|(a, b)| (a.y.abs() > max || b.y.abs() > max) && a.x != b.x)
+        }))
 }
 
 /// Whether a lon/lat line has a step of more than 180° in longitude: not split at the antimeridian.
@@ -9566,36 +9570,38 @@ fn tabulate_intersection(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
     // Features with a ring that jumps across the antimeridian unsplit: the overlay, like the map,
     // takes such a ring the long way round, while the area field takes its ground shape. A ring
     // that loops around a pole jumps too, but is no crossing: it has a notice of its own (#1354).
-    let unsplit = |ds: &Dataset, rs: &[usize]| {
-        let jumps = |g: &Geometry| {
-            has_shape(g)
-                && matches!(g, Geometry::Polygon(polys) if polys.iter().flatten().any(|r| {
-                    r.iter().zip(r.iter().cycle().skip(1)).any(|(a, b)| (b.x - a.x).abs() > 180.0) && rustgis_geom::ring_pole_turns(r) == 0
-                }))
-        };
-        rs.iter().filter(|&&r| ds.features.geometry(r).is_some_and(jumps)).count()
+    // Counted only for the features and zones that met each other, where a part was taken.
+    let unsplit = |g: &Geometry| {
+        has_shape(g)
+            && matches!(g, Geometry::Polygon(polys) if polys.iter().flatten().any(|r| {
+                r.iter().zip(r.iter().cycle().skip(1)).any(|(a, b)| (b.x - a.x).abs() > 180.0) && rustgis_geom::ring_pole_turns(r) == 0
+            }))
     };
-    let (zones_unsplit, classes_unsplit) = (unsplit(zones, &zone_rows), unsplit(classes, &class_rows));
     // Features with an edge beyond 85.05° that runs east or west: the overlay, in the analysis
     // plane, takes it straight in longitude and latitude there (the Web Mercator map clamps it),
     // while the area field takes the shortest way between its ends, which near a pole runs far
     // poleward of it (#1033).
-    let polar = |ds: &Dataset, rs: &[usize]| {
+    let polar = |g: &Geometry| {
         let max = rustgis_geom::MAX_LAT;
-        let across = |g: &Geometry| {
-            has_shape(g)
-                && matches!(g, Geometry::Polygon(polys) if polys.iter().flatten().any(|r| {
-                    r.iter().zip(r.iter().cycle().skip(1)).any(|(a, b)| (a.y.abs() > max || b.y.abs() > max) && a.x != b.x)
-                }))
-        };
-        rs.iter().filter(|&&r| ds.features.geometry(r).is_some_and(across)).count()
+        has_shape(g)
+            && matches!(g, Geometry::Polygon(polys) if polys.iter().flatten().any(|r| {
+                r.iter().zip(r.iter().cycle().skip(1)).any(|(a, b)| (a.y.abs() > max || b.y.abs() > max) && a.x != b.x)
+            }))
     };
-    let (zones_polar, classes_polar) = (polar(zones, &zone_rows), polar(classes, &class_rows));
+    let (mut classes_unsplit, mut classes_polar) = (0usize, 0usize);
     let zone_groups = if zone_keys.is_empty() {
         zone_rows.iter().map(|&row| crate::stats::Group { key: vec![Value::Int(row as i64)], rows: vec![row] }).collect()
     } else {
         crate::stats::group_rows(zones, &zone_rows, &zone_keys)
     };
+    // For each zone, how many of its features are unsplit and polar.
+    let zone_flags: Vec<(usize, usize)> = zone_groups
+        .iter()
+        .map(|group| {
+            let of = |f: &dyn Fn(&Geometry) -> bool| group.rows.iter().filter(|&&r| zones.features.geometry(r).is_some_and(f)).count();
+            (of(&unsplit), of(&polar))
+        })
+        .collect();
     let zone_list: Vec<TabulateZone> = zone_groups
         .into_iter()
         .map(|group| {
@@ -9711,6 +9717,8 @@ fn tabulate_intersection(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
                 cell.parts.push(piece);
             }
             if inside {
+                classes_unsplit += usize::from(unsplit(g));
+                classes_polar += usize::from(polar(g));
                 for (m, v) in missing.iter_mut().zip(&values) {
                     *m += usize::from(v.is_none());
                 }
@@ -9782,6 +9790,11 @@ fn tabulate_intersection(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         let name = unique_field(&out, base);
         out.fields.push(Field::new(name, FieldType::Double));
     }
+    // The zones some class feature met, of those said below.
+    let mut met_zones: Vec<usize> = cells.keys().map(|&(zi, _)| zi).collect();
+    met_zones.dedup();
+    let (zones_unsplit, zones_polar) =
+        met_zones.iter().filter_map(|&zi| zone_flags.get(zi)).fold((0usize, 0usize), |(u, p), &(fu, fp)| (u + fu, p + fp));
     let mut cells = cells.into_iter().peekable();
     let mut omitted_zones = 0;
     crate::control::begin(zone_list.len());
@@ -17418,7 +17431,7 @@ mod tests {
             {"field": "kind", "statistic": "CONCATENATE"}
         ]);
         let r = crate::run("countPoints", &m, &serde_json::json!({"polygons": "zones", "points": "lakes", "statistics": stats})).unwrap();
-        assert_eq!(r.messages, ["Summarize Within: 2 polygons in 3 zones"]);
+        assert_eq!(r.messages, ["Summarize Within: 2 polygons in 2 zones"]);
         assert!(r.losses.is_empty(), "{:?}", r.losses);
         let out = layer(r);
         let names: Vec<&str> = out.fields.iter().map(|f| f.name.as_str()).collect();
@@ -17535,7 +17548,7 @@ mod tests {
             {"field": "lanes", "statistic": "MAX"}
         ]);
         let r = crate::run("countPoints", &m, &serde_json::json!({"polygons": "zones", "points": "roads", "statistics": stats})).unwrap();
-        assert_eq!(r.messages, ["Summarize Within: 2 lines in 3 zones"]);
+        assert_eq!(r.messages, ["Summarize Within: 2 lines in 2 zones"]);
         assert!(r.losses.is_empty(), "{:?}", r.losses);
         let out = layer(r);
         let names: Vec<&str> = out.fields.iter().map(|f| f.name.as_str()).collect();
@@ -17700,6 +17713,31 @@ mod tests {
     /// antimeridian is taken the long way round for both its share and its length, with a loss; a
     /// weighted MEAN of huge values stays finite; and a weighted SUM of a whole number past 2^53
     /// says it was rounded.
+    /// A zone past 85.05° or across the antimeridian that no feature meets approximates nothing:
+    /// no `approximated.overlay-share` loss, in Summarize Within or Tabulate Intersection.
+    #[test]
+    fn overlay_share_loss_only_for_zones_met() {
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            vec![Coord::new(x0, y0), Coord::new(x1, y0), Coord::new(x1, y1), Coord::new(x0, y1), Coord::new(x0, y0)]
+        };
+        let mut zones = Dataset::new("zones", GeometryType::Polygon, vec![]);
+        zones.push(Some(Geometry::Polygon(vec![vec![rect(-10.0, -1.0, 10.0, 1.0)]])), vec![]);
+        zones.push(Some(Geometry::Polygon(vec![vec![rect(-10.0, 86.0, 10.0, 89.0)]])), vec![]);
+        zones.push(Some(Geometry::Polygon(vec![vec![rect(179.0, 40.0, -179.0, 41.0)]])), vec![]);
+        let mut polys = Dataset::new("polys", GeometryType::Polygon, vec![]);
+        polys.push(Some(Geometry::Polygon(vec![vec![rect(0.0, 0.0, 0.5, 0.5)]])), vec![]);
+        let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
+        lines.push(Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(0.5, 0.5)]])), vec![]);
+        let m = Map([zones, polys, lines].into_iter().map(|d| (d.name.clone(), d)).collect());
+        for points in ["polys", "lines"] {
+            let r = crate::run("countPoints", &m, &serde_json::json!({"polygons": "zones", "points": points})).unwrap();
+            assert!(r.losses.is_empty(), "{points}: {:?}", r.losses);
+            assert!(r.messages.iter().any(|t| t.ends_with(" in 1 zone")), "{points}: {:?}", r.messages);
+        }
+        let r = crate::run("tabulateIntersection", &m, &serde_json::json!({"zones": "zones", "classes": "polys"})).unwrap();
+        assert!(r.losses.is_empty(), "{:?}", r.losses);
+    }
+
     #[test]
     fn summarize_within_overlaps_holes_antimeridian_and_wide_values() {
         use rustgis_data::loss::LossCode;

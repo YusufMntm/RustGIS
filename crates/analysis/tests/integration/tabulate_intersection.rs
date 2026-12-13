@@ -431,7 +431,7 @@ fn one_notice_per_field_for_missing_values() {
     };
     let mut z = Dataset::new("zones", GeometryType::Polygon, vec![Field::new("zone", FieldType::Text)]);
     z.push_next(polar(0.0, 10.0, 80.0, 84.0), vec![Value::Text("A".into())]);
-    // A zone reaching 87°N, beyond the class features.
+    // A zone reaching 87°N, beyond the class features and meeting none: no approximation.
     z.push_next(polar(20.0, 30.0, 80.0, 87.0), vec![Value::Text("B".into())]);
     let mut c = Dataset::new(
         "classes",
@@ -460,7 +460,7 @@ fn one_notice_per_field_for_missing_values() {
         approximated,
         [(
             rustgis_data::loss::LossCode::ApproximatedOverlayShare,
-            "1 zone feature and 1 class feature have an edge beyond 85.05° running east or west: the analysis plane takes it straight in longitude and latitude beyond 85.05°, and their percentages and shares follow the plane, while area_km2 takes the shortest way on the ground, which near a pole can differ widely"
+            "1 class feature has an edge beyond 85.05° running east or west: the analysis plane takes it straight in longitude and latitude beyond 85.05°, and their percentages and shares follow the plane, while area_km2 takes the shortest way on the ground, which near a pole can differ widely"
         )]
     );
 }
