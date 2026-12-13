@@ -189,11 +189,6 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
         };
         messages.push(format!("Dissolve: dropped {len_text} of repeated segments ({dropped_pieces} repeated piece(s)){suffix}"));
     }
-    if untested_pairs > 0 {
-        messages.push(format!(
-            "Dissolve: {untested_pairs} pair(s) of slanted segments have coordinates too large, too small or too close together to test exactly for overlap, so they were kept apart and any length they share is counted twice"
-        ));
-    }
     if !requests.is_empty() {
         messages.push(
             "Dissolve: statistics run over all merged records (SUM of a length field still counts repeated segments); use length_km for dissolved length"
@@ -223,6 +218,14 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
                 "Dissolve: {unplaced} feature(s) of {} have a place with no longitude/latitude (beyond the poles, or not convertible from {}), so length_km was left empty",
                 ds.name,
                 to.source().label()
+            ),
+        });
+    }
+    if untested_pairs > 0 {
+        losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::ApproximatedLineOverlap,
+            text: format!(
+                "Dissolve: {untested_pairs} pair(s) of slanted segments have coordinates too large, too small or too close together to test exactly for overlap, so they were kept apart and any length they share is counted twice"
             ),
         });
     }
@@ -336,32 +339,29 @@ fn segments_collinear_overlap(a0: Coord, a1: Coord, b0: Coord, b1: Coord) -> Opt
 
 /// Geodesic length in metres of a `Geometry::Line` on the WGS 84 ellipsoid, matching Calculate
 /// Geometry Attributes (each part's segments summed in order). `Ok(None)` if any vertex has no
-/// valid longitude/latitude. Cancel is looked at between chunks of segments; the conversion to
-/// longitude/latitude is one step without a look.
+/// valid longitude/latitude. Converts a vertex at a time, so no copy of the geometry is made, and
+/// looks at Cancel between chunks of segments.
 fn geodesic_line_length_m(
     to: &rustgis_data::raster::Reprojection,
     g: &Geometry,
     pace: &mut crate::control::Pace,
 ) -> Result<Option<f64>, String> {
     use geo::{Geodesic, Length};
-    let Some(lonlat) = Dataset::converted_to_lonlat(to, g).filter(|g| {
-        let mut placed = true;
-        g.for_each_coord(|c| placed &= !(c.is_finite() && c.y.abs() > 90.0));
-        placed
-    }) else {
-        return Ok(None);
-    };
-    let Geometry::Line(parts) = &*lonlat else { return Ok(Some(0.0)) };
+    let Geometry::Line(parts) = g else { return Ok(Some(0.0)) };
+    let place = |c: Coord| if to.is_identity() { Some(c) } else { to.point(c) }.filter(|c| c.is_finite() && c.y.abs() <= 90.0);
     let mut total = 0.0f64;
     for part in parts {
         let mut length = 0.0f64;
-        for (k, w) in part.windows(2).enumerate() {
+        let mut prev: Option<Coord> = None;
+        for (k, &c) in part.iter().enumerate() {
             if k % crate::control::COORD_PACE_CHUNK == 0 && pace.stop(crate::control::COORD_PACE_CHUNK) {
                 return Err(crate::control::Cancelled.into());
             }
-            if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
-                length += Geodesic.length(&geo::Line::new(geo::Coord { x: a.x, y: a.y }, geo::Coord { x: b.x, y: b.y }));
+            let Some(here) = place(c) else { return Ok(None) };
+            if let Some(a) = prev {
+                length += Geodesic.length(&geo::Line::new(geo::Coord { x: a.x, y: a.y }, geo::Coord { x: here.x, y: here.y }));
             }
+            prev = Some(here);
         }
         total += length;
     }
@@ -878,7 +878,17 @@ mod tests {
         // Slanted overlapping segments past the exact test's range are kept apart, and said.
         let m = lines(&[vec![vec![(1e101, 1e101), (3e101, 3e101)]], vec![vec![(2e101, 2e101), (4e101, 4e101)]]]);
         let (_, messages) = dissolved(&m, serde_json::json!({"input": "l", "field": "grp"}));
-        assert!(messages.iter().any(|t| t.contains("1 pair(s) of slanted segments")), "{messages:?}");
+        let r = crate::run("dissolve", &m, &serde_json::json!({"input": "l", "field": "grp"})).unwrap();
+        assert!(
+            r.losses.iter().any(
+                |l| l.code == rustgis_data::loss::LossCode::ApproximatedLineOverlap && l.text.contains("1 pair(s) of slanted segments")
+            ),
+            "{:?}",
+            r.losses
+        );
+        assert!(messages.iter().all(|t| !t.contains("slanted")), "{messages:?}");
+        let err = crate::run("dissolve", &m, &serde_json::json!({"input": "l", "unsplit": "maybe"})).unwrap_err();
+        assert!(err.contains("must be true or false"), "{err}");
     }
 
     #[test]
