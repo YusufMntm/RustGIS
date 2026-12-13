@@ -1392,7 +1392,9 @@
           "displacement-centre-outline",
           "shared-item-remote",
           "raster-class-style",
-          "layout-element-shadow"
+          "raster-classify-manual",
+          "layout-element-shadow",
+          "layout-ellipse-shadow"
         ],
         "type": "string"
       },
@@ -1596,7 +1598,9 @@
     "displacement-centre-outline",
     "shared-item-remote",
     "raster-class-style",
-    "layout-element-shadow"
+    "raster-classify-manual",
+    "layout-element-shadow",
+    "layout-ellipse-shadow"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

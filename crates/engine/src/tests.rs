@@ -19,6 +19,8 @@ mod layout_removed_layer;
 mod drop_shadow;
 #[path = "tests/parquet_columns.rs"]
 mod parquet_columns;
+#[path = "tests/symbology_copy.rs"]
+mod symbology_copy;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/ascii_grid_urls.rs"]
@@ -266,6 +268,10 @@ mod layout_mosaic;
 /// Layout elements past the page's edge (#3389).
 #[path = "tests/layout_off_page.rs"]
 mod layout_off_page;
+
+/// An element's name is its own, and addresses it (#4352).
+#[path = "tests/layout_element_names.rs"]
+mod layout_element_names;
 
 /// Where the tests' plugins folder keeps what plugins remember: not the user's.
 fn plugin_settings_dir() -> std::path::PathBuf {
@@ -5718,7 +5724,7 @@ fn raster_layers_open_style_identify_and_round_trip() {
     ] {
         s.run("raster.symbology", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
     }
-    // Bounds typed by hand are for Graduated Colors: a raster's classes are worked out.
+    // Manual with no bounds and no Classify to keep them from is refused (#4074).
     assert!(s.run("raster.symbology", &json!({"type": "classify", "method": "manual"})).is_err());
     assert!(s.run("raster.symbology", &json!({"type": "colormap"})).is_err());
     assert!(s.run("raster.symbology", &json!({"band": 9})).is_err());
@@ -9177,6 +9183,8 @@ fn publication_layouts_fit_their_pages() {
     s.run("layout.update", &json!({"layout": li, "element": scale_text, "text": "{scale}"})).unwrap();
     s.run("layout.update", &json!({"layout": li, "element": frame, "scale": 1_500_000.0})).unwrap();
     let (b, arrow) = (id_of(&s, "Scale Box"), id_of(&s, "North Arrow"));
+    // Numbered, as an arrow added again is (#4352): it is still a north arrow to stay off.
+    s.run("layout.update", &json!({"layout": li, "element": arrow, "name": "North Arrow 2"})).unwrap();
     let boxed = s.project.layouts[li].element(b).cloned().unwrap();
     // Beside it on the side it grows to: the left one when it keeps its right edge.
     let x = if boxed.x + boxed.w / 2.0 > frame_x_mid(&s, li, frame) { boxed.x - 5.5 } else { boxed.x + boxed.w + 0.5 };
@@ -9187,6 +9195,18 @@ fn publication_layouts_fit_their_pages() {
     let after = s.project.layouts[li].element(b).cloned().unwrap();
     assert_eq!((after.x, after.w), (boxed.x, boxed.w), "the box stays");
     assert!(s.notices_since(mark).iter().any(|n| n.text.contains("would now cover the north arrow")), "said");
+    // One of another kind is told by its name, as before.
+    s.run("layout.update", &json!({"layout": li, "element": arrow, "x": 0.0, "y": 0.0})).unwrap();
+    s.run("layout.update", &json!({"layout": li, "element": scale_text, "text": "{scale}"})).unwrap();
+    s.run("layout.update", &json!({"layout": li, "element": frame, "scale": 1_500_000.0})).unwrap();
+    let own = s.run("layout.addElement", &json!({"layout": li, "kind": "rectangle"})).unwrap()["element"].clone();
+    s.run("layout.update", &json!({"layout": li, "element": own, "name": "North Arrow", "x": x, "y": boxed.y, "w": 5.0, "h": 5.0}))
+        .unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"layout": li, "element": scale_text, "text": "Escala aproximada da folha {scale}"})).unwrap();
+    s.run("layout.update", &json!({"layout": li, "element": frame, "scale": 30_000_000.0})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("would now cover the north arrow")), "said by name");
+    s.run("layout.removeElement", &json!({"layout": li, "element": own})).unwrap();
     // A text longer than the widest box, its box widened by hand for it: the width is kept.
     s.run("layout.update", &json!({"layout": li, "element": arrow, "x": 0.0, "y": 0.0})).unwrap();
     let long = "Escala aproximada da folha impressa em papel de formato A4 {scale}";
@@ -29910,6 +29930,9 @@ fn a_new_renderer_from_a_style_or_subtypes_ends_no_fill() {
     assert!(l.no_fill.is_none() && l.hidden_fills.is_none());
     let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert!(said.iter().any(|t| t.contains("turning No Fill off drops")), "{said:?}");
+    // A loss, coded (#4367).
+    let coded = s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedHiddenFill)).count();
+    assert_eq!(coded, 1, "{said:?}");
     assert!(s.run("layer.restoreFill", &Value::Null).is_err());
 
     let (mut s, id) = no_fill_layer(false);
