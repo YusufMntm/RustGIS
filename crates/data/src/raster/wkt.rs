@@ -2063,12 +2063,10 @@ fn refusal(p: &Node, method: &str) -> Option<String> {
     }
 }
 
-/// Whether WKT `text` names its datum as WGS 84, or one read as it ([`wgs84_like`]).
+/// Whether WKT `text` names its datum as WGS 84 (on the WGS 84 ellipsoid), or one read as it
+/// ([`wgs84_like`]).
 pub(crate) fn names_wgs84_datum(text: &str) -> bool {
-    tree(text).is_ok_and(|root| {
-        let datum = geogcs(&root).and_then(|g| g.child("DATUM"));
-        datum.is_some_and(is_wgs84_datum_name) || wgs84_like(datum).is_some()
-    })
+    tree(text).is_ok_and(|root| wgs84_like(geogcs(&root).and_then(|g| g.child("DATUM"))).is_some())
 }
 
 /// The centre of the area of use of the EPSG geographic system a WKT's datum is, by the
@@ -2235,23 +2233,16 @@ fn promote_epsg_id_suffixes(text: &str) -> Option<String> {
     Some(out)
 }
 
-/// Whether a datum node's name (ignoring any trailing `(EPSG ID nnnn)` / `[EPSG ID nnnn]` suffix
-/// or WKT2 `_ENSEMBLE`) names WGS 84 itself.
-fn is_wgs84_datum_name(datum: &Node) -> bool {
-    let base = split_epsg_id_suffix(datum.title()).0;
-    matches!(norm(base).trim_start_matches("D_").trim_end_matches("_ENSEMBLE"), "WGS_1984" | "WGS84" | "WORLD_GEODETIC_SYSTEM_1984")
-}
-
 /// The PROJ datum for WGS 84 and the datums that differ from it by a metre or so.
 fn wgs84_like(datum: Option<&Node>) -> Option<&'static str> {
     let datum = datum?;
     // (WKT2 names a datum ensemble: `World Geodetic System 1984 ensemble`, and some writers append
     // `(EPSG ID 6326)` or `[EPSG ID 6326]` to the datum name.)
     let base = split_epsg_id_suffix(datum.title()).0;
-    let by_name = if is_wgs84_datum_name(datum) {
-        ellipsoid_matches(datum, "+proj=longlat +datum=WGS84").then_some("+datum=WGS84")
-    } else {
-        match norm(base).trim_start_matches("D_").trim_end_matches("_ENSEMBLE") {
+    let by_name = match norm(base).trim_start_matches("D_").trim_end_matches("_ENSEMBLE") {
+        "WGS_1984" | "WGS84" | "WORLD_GEODETIC_SYSTEM_1984" => {
+            ellipsoid_matches(datum, "+proj=longlat +datum=WGS84").then_some("+datum=WGS84")
+        }
         // New Italian aliases require the published ellipsoid. GRS80 and the WGS84
         // ellipsoid in older IGM95 definitions differ by less than a millimetre.
         // MILITAIRE is the legacy spelling in older EPSG:3064/4670 WKT (PostGIS's table).
@@ -2294,7 +2285,6 @@ fn wgs84_like(datum: Option<&Node>) -> Option<&'static str> {
         | "MAGNA_SIRGAS"
         | "MAGNA_SIRGAS_2018" => ellipsoid_matches(datum, "+proj=longlat +ellps=GRS80").then_some("+ellps=GRS80 +towgs84=0,0,0"),
         _ => None,
-        }
     };
     by_name.or_else(|| match datum_epsg_code(datum)? {
         6326 if ellipsoid_matches(datum, "+proj=longlat +datum=WGS84") => Some("+datum=WGS84"),
@@ -2489,11 +2479,11 @@ fn datum_note(geog: Option<&Node>) -> Option<Note> {
 }
 
 /// [`datum_note`] for a system terrio-crs finds no transformation of: said unless the file names
-/// WGS 84 or gives a shift (applied, or said not to be by [`unapplied_note`]).
+/// WGS 84 (on the WGS 84 ellipsoid, or a datum read as it via [`wgs84_like`]) or gives a shift
+/// (applied, or said not to be by [`unapplied_note`]).
 fn unshifted_datum_note(geog: Option<&Node>) -> Option<Note> {
     let datum = geog?.child("DATUM")?;
-    if is_wgs84_datum_name(datum) || wgs84_like(Some(datum)).is_some() || towgs84(Some(datum)).is_some() || unapplied(Some(datum)).is_some()
-    {
+    if wgs84_like(Some(datum)).is_some() || towgs84(Some(datum)).is_some() || unapplied(Some(datum)).is_some() {
         return None;
     }
     Some(Note::loss(
@@ -6297,8 +6287,10 @@ pub(crate) mod tests {
     }
 
     /// A file naming WGS 84 (plain or with an `(EPSG ID 6326)` / `[EPSG ID 6326]` suffix) but
-    /// giving non-WGS 84 ellipsoid axes (Clarke 1866) takes the custom path and keeps its own
-    /// ellipsoid rather than collapsing to `Crs::LonLat`.
+    /// giving non-WGS 84 ellipsoid axes (Clarke 1866) takes the custom path, keeps its own
+    /// ellipsoid rather than collapsing to `Crs::LonLat`, and reports `ApproximatedDatum` (not
+    /// silently read without a notice). A true WGS 84 name + WGS 84 ellipsoid with an
+    /// `(EPSG ID 6326)` suffix still reads with no notice.
     #[test]
     fn wgs84_name_requires_wgs84_ellipsoid() {
         let geog_clarke = |datum: &str| {
@@ -6313,23 +6305,53 @@ pub(crate) mod tests {
             "World Geodetic System 1984 (EPSG ID 6326)",
             "World Geodetic System 1984 [EPSG ID 6326]",
         ] {
-            let (crs, _) = read_wkt(&geog_clarke(datum)).unwrap();
+            let wkt = geog_clarke(datum);
+            assert!(!names_wgs84_datum(&wkt), "{datum}");
+            let (crs, note) = read_wkt(&wkt).unwrap();
             assert_ne!(crs, Crs::LonLat, "{datum}");
+            assert!(crs.lacks_datum_shift(), "{datum}");
+            let note = note.unwrap_or_else(|| panic!("{datum}: expected ApproximatedDatum note"));
+            assert_eq!(note.loss, Some(LossCode::ApproximatedDatum), "{datum}: {note:?}");
+            assert!(note.contains("has no conversion to WGS 84"), "{datum}: {note:?}");
             let def = crs.custom_def().expect("custom CRS should keep Clarke 1866 ellipsoid");
             let e = earth_params(&def.proj4).expect("custom CRS should have ellipsoid params");
             assert!((e.a - 6_378_206.4).abs() < 0.01, "{datum}: {}", def.proj4);
         }
-        // WKT2 with WGS 84 datum name (plain or suffixed) and Clarke 1866 axes keeps Clarke 1866.
+        // WKT2 with WGS 84 datum name (plain or suffixed) and Clarke 1866 axes keeps Clarke 1866
+        // and reports `ApproximatedDatum`.
         for datum in ["World Geodetic System 1984", "World Geodetic System 1984 (EPSG ID 6326)"] {
             let wkt2 = format!(
                 r#"GEOGCRS["WGS 84",DATUM["{datum}",ELLIPSOID["Clarke 1866",6378206.4,294.978698213898,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,2],AXIS["lat",north,ORDER[1]],AXIS["lon",east,ORDER[2]],ANGLEUNIT["degree",0.0174532925199433]]"#
             );
-            let (crs, _) = read_wkt(&wkt2).unwrap();
+            assert!(!names_wgs84_datum(&wkt2), "{datum}");
+            let (crs, note) = read_wkt(&wkt2).unwrap();
             assert_ne!(crs, Crs::LonLat, "{datum}");
+            assert!(crs.lacks_datum_shift(), "{datum}");
+            let note = note.unwrap_or_else(|| panic!("{datum}: expected ApproximatedDatum note"));
+            assert_eq!(note.loss, Some(LossCode::ApproximatedDatum), "{datum}: {note:?}");
+            assert!(note.contains("has no conversion to WGS 84"), "{datum}: {note:?}");
             let def = crs.custom_def().expect("custom CRS should keep Clarke 1866 ellipsoid");
             let e = earth_params(&def.proj4).expect("custom CRS should have ellipsoid params");
             assert!((e.a - 6_378_206.4).abs() < 0.01, "{datum}: {}", def.proj4);
         }
+        // Projected custom CRS naming WGS 84 on Clarke 1866 axes reports `ApproximatedDatum`,
+        // while true WGS 84 + WGS 84 ellipsoid with `(EPSG ID 6326)` reads with no notice.
+        let albers = |datum: &str, spheroid: &str| {
+            format!(
+                r#"PROJCS["Albers",GEOGCS["WGS 84",DATUM["{datum}",{spheroid}],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Albers_Conic_Equal_Area"],PARAMETER["standard_parallel_1",29.5],PARAMETER["standard_parallel_2",45.5],PARAMETER["latitude_of_center",23.0],PARAMETER["longitude_of_center",-96.0],PARAMETER["false_easting",0.0],PARAMETER["false_northing",0.0],UNIT["Meter",1.0]]"#
+            )
+        };
+        let albers_clarke = albers("World Geodetic System 1984 (EPSG ID 6326)", r#"SPHEROID["Clarke 1866",6378206.4,294.978698213898]"#);
+        let (crs, note) = read_wkt(&albers_clarke).unwrap();
+        assert!(crs.lacks_datum_shift());
+        assert_eq!(note.as_ref().and_then(|n| n.loss), Some(LossCode::ApproximatedDatum), "{note:?}");
+        let albers_wgs84 =
+            albers("World Geodetic System 1984 (EPSG ID 6326)", r#"SPHEROID["WGS 84 (EPSG ID 7030)",6378137.0,298.257223563]"#);
+        let (crs, note) = read_wkt(&albers_wgs84).unwrap();
+        assert_eq!(note, None);
+        assert!(!crs.lacks_datum_shift());
+        let geog_wgs84 = r#"GEOGCS["WGS 84",DATUM["World Geodetic System 1984 (EPSG ID 6326)",SPHEROID["WGS 84 (EPSG ID 7030)",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#;
+        assert_eq!(read_wkt(geog_wgs84), Ok((Crs::LonLat, None)));
     }
 
     /// WKT2 datum `ID["EPSG",…]` is copied into the WKT1 tree as `AUTHORITY`, matching how WKT1
