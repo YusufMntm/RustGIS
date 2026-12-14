@@ -8075,7 +8075,7 @@ pub(crate) fn read_shapefile_parts_with_encoding(
         )));
     } else if records > pairs && extra_shapes == 0 && !lost_track {
         let text = if pairs == 0 {
-            format!("{name}: the .shp has no shapes; all {records} dBASE record(s) have no shape and were left out")
+            format!("{name}: no shapes were read or indexed; all {records} dBASE record(s) have no shape and were left out")
         } else {
             format!("{name}: {} dBASE record(s) past the .shp's last shape have no shape and were left out", records - pairs)
         };
@@ -16145,8 +16145,9 @@ mod tests {
         );
         assert!(report.messages.iter().all(|m| !m.contains("past the .shp's last shape")), "{:?}", report.messages);
 
-        // 5. Genuinely empty `.shp` and `.shx` (0 shapes) paired with a 5-record `.dbf`:
-        //    says no shapes were read (never "past the .shp's last shape") and keeps `GeometryType::Point`.
+        // 5. Genuinely empty `.shp` (with empty `.shx` and without `.shx`) paired with a 5-record
+        //    `.dbf`: says no shapes were read or indexed (never "past the .shp's last shape") and
+        //    keeps `GeometryType::Point`.
         let empty = five_points_with_header_words(dir.path(), "empty", 50);
         for ext in ["shp", "shx"] {
             let p = empty.with_extension(ext);
@@ -16155,17 +16156,52 @@ mod tests {
             b[24..28].copy_from_slice(&50i32.to_be_bytes());
             std::fs::write(&p, &b).unwrap();
         }
-        let (ds, report) = read_shapefile_in(&empty, "empty", None).unwrap();
+        for remove_shx in [false, true] {
+            if remove_shx {
+                std::fs::remove_file(empty.with_extension("shx")).unwrap();
+            }
+            let (ds, report) = read_shapefile_in(&empty, "empty", None).unwrap();
+            assert_eq!(ds.geometry_type, GeometryType::Point);
+            assert_eq!(ds.features.len(), 0);
+            assert!(
+                report.messages.iter().any(|m| {
+                    m.loss == Some(crate::loss::LossCode::DroppedFeature)
+                        && m.as_str() == "empty: no shapes were read or indexed; all 5 dBASE record(s) have no shape and were left out"
+                }),
+                "remove_shx={remove_shx}: {:?}",
+                report.messages
+            );
+            assert!(
+                report.messages.iter().all(|m| !m.contains("has no shapes") && !m.contains("past the .shp's last shape")),
+                "remove_shx={remove_shx}: {:?}",
+                report.messages
+            );
+        }
+
+        // 6. Populated `.shp` (5 points) paired with an empty `.shx` (0 entries) and a 5-record
+        //    `.dbf`: must not claim the `.shp` has no shapes; says no shapes were read or indexed
+        //    with `DroppedFeature` for the omitted records and keeps `GeometryType::Point`.
+        let empty_shx = five_points_with_header_words(dir.path(), "empty_shx", 120);
+        let shx_path = empty_shx.with_extension("shx");
+        let mut shx = std::fs::read(&shx_path).unwrap();
+        shx.truncate(100);
+        shx[24..28].copy_from_slice(&50i32.to_be_bytes());
+        std::fs::write(&shx_path, &shx).unwrap();
+        let (ds, report) = read_shapefile_in(&empty_shx, "empty_shx", None).unwrap();
         assert_eq!(ds.geometry_type, GeometryType::Point);
         assert_eq!(ds.features.len(), 0);
         assert!(
             report.messages.iter().any(|m| {
                 m.loss == Some(crate::loss::LossCode::DroppedFeature)
-                    && m.as_str() == "empty: the .shp has no shapes; all 5 dBASE record(s) have no shape and were left out"
+                    && m.as_str() == "empty_shx: no shapes were read or indexed; all 5 dBASE record(s) have no shape and were left out"
             }),
             "{:?}",
             report.messages
         );
-        assert!(report.messages.iter().all(|m| !m.contains("past the .shp's last shape")), "{:?}", report.messages);
+        assert!(
+            report.messages.iter().all(|m| !m.contains("has no shapes") && !m.contains("past the .shp's last shape")),
+            "{:?}",
+            report.messages
+        );
     }
 }
