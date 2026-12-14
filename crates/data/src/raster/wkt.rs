@@ -560,6 +560,8 @@ fn read_root(root: &Node, code: Option<u32>, text: &str) -> Result<(Crs, Option<
 /// Mercator code's file may give, is none for PROJ anywhere. Web Mercator, which has no area of
 /// use to take the centre of, is compared at 10°E 45°N.
 pub(crate) fn places_as(text: &str, crs: Crs) -> bool {
+    let promoted = promote_epsg_id_suffixes(text);
+    let text = promoted.as_deref().unwrap_or(text);
     let (Ok(file), Ok(code)) = (super::crs::transformer_of_wkt(text), super::crs::not_waiting_for_grids(|| crs.transformer())) else {
         return false;
     };
@@ -923,6 +925,7 @@ fn geographic2(g: &Node, top: bool) -> Result<Node, String> {
             let axes = std::iter::once(a * to_m).chain(e.num(1)).map(Item::Num);
             datum.push(Item::Node(Node::new("SPHEROID", e.title(), axes)));
         }
+        datum.extend(authority(d));
         items.push(Item::Node(Node::new("DATUM", d.title(), datum)));
     }
     if let Some(pm) = g
@@ -1400,6 +1403,8 @@ fn projected(p: &Node, text: &str) -> Result<Crs, String> {
 /// A system terrio-crs reads from the file's WKT `text` (`SpatialRef::from_wkt`), as PROJ 9.8.1
 /// does: its axes, angle unit and datum transformation included. `n` is its WKT1 tree, for its name.
 fn terrio_custom(n: &Node, text: &str) -> Result<Crs, String> {
+    let promoted = promote_epsg_id_suffixes(text);
+    let text = promoted.as_deref().unwrap_or(text);
     let sr = terrio_crs::SpatialRef::from_wkt(text);
     // What is said when terrio-crs can't read it: its projection, by the name the file gives it.
     // With the reason, when terrio-crs reads the definition (it writes it as a PROJ string) but
@@ -1828,7 +1833,7 @@ fn is_utm_zone(p: &Node, method: &str, code: u32) -> bool {
     // does. They are told by their names, which start as NAD 83's: an ellipsoid alone doesn't say
     // which datum it is.
     let nad83_realisation = |d: &Node| {
-        let name = norm(d.title());
+        let name = norm(split_epsg_id_suffix(d.title()).0);
         let name = name.trim_start_matches("D_");
         ["NORTH_AMERICAN_1983", "NORTH_AMERICAN_DATUM_1983", "NAD_1983", "NAD83"].iter().any(|n| name.starts_with(n))
             && ellipsoid_matches(d, "+proj=longlat +ellps=GRS80")
@@ -1993,7 +1998,7 @@ fn refusal(p: &Node, method: &str) -> Option<String> {
         // EPSG code or its name.
         let datum = p.child("GEOGCS").and_then(|g| g.child("DATUM"));
         national_datum(datum).is_some_and(|d| Some(d) == epsg_proj4(4149) || Some(d) == epsg_proj4(4150))
-            || datum.and_then(|d| d.child("AUTHORITY")).and_then(authority_code).is_some_and(|c| [6149, 6150, 6801].contains(&c))
+            || datum.and_then(datum_epsg_code).is_some_and(|c| [6149, 6150, 6801].contains(&c))
             || datum.is_some_and(|d| {
                 let name = d.title().trim().to_ascii_uppercase();
                 name.strip_prefix("D_").unwrap_or(&name).starts_with("CH1903")
@@ -2075,18 +2080,173 @@ pub(crate) fn datum_area_centre(text: &str) -> Option<rustgis_geom::Coord> {
     super::crs::area_centre(code)
 }
 
+/// Splits a trailing `(EPSG ID nnnn)` or `[EPSG ID nnnn]` (with spaces or underscores, any case)
+/// from a WKT node name, returning the base name and the positive EPSG code. Unchanged when no
+/// such suffix is present.
+fn split_epsg_id_suffix(s: &str) -> (&str, Option<u32>) {
+    let trimmed = s.trim_end();
+    let (open, inner) = if let Some(rest) = trimmed.strip_suffix(')') {
+        ('(', rest)
+    } else if let Some(rest) = trimmed.strip_suffix(']') {
+        ('[', rest)
+    } else {
+        return (s, None);
+    };
+    let Some((prefix, body)) = inner.rsplit_once(open) else {
+        return (s, None);
+    };
+    let mut parts = body.split(|c: char| c.is_ascii_whitespace() || c == '_').filter(|p| !p.is_empty());
+    let (Some(a), Some(b), Some(c), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return (s, None);
+    };
+    if !a.eq_ignore_ascii_case("EPSG") || !b.eq_ignore_ascii_case("ID") || !c.bytes().all(|b| b.is_ascii_digit()) {
+        return (s, None);
+    }
+    let Some(code) = c.parse::<u32>().ok().filter(|&n| n > 0) else {
+        return (s, None);
+    };
+    (prefix.trim_end_matches(|ch: char| ch.is_ascii_whitespace() || ch == '_'), Some(code))
+}
+
+/// The EPSG code of a datum, from its `AUTHORITY["EPSG",…]` / `ID["EPSG",…]` child or a trailing
+/// `(EPSG ID nnnn)` / `[EPSG ID nnnn]` in its name.
+fn datum_epsg_code(datum: &Node) -> Option<u32> {
+    datum
+        .child_of(&["AUTHORITY", "ID"])
+        .filter(|a| a.title().eq_ignore_ascii_case("EPSG"))
+        .and_then(authority_code)
+        .or_else(|| split_epsg_id_suffix(datum.title()).1)
+}
+
+/// Rewrites WKT `text` when any `DATUM` / `GEODETICDATUM` / `TRF` / `ENSEMBLE` / `SPHEROID` /
+/// `ELLIPSOID` node's name carries a trailing `(EPSG ID nnnn)` or `[EPSG ID nnnn]`: strips the
+/// suffix from the name and, when the node has no `AUTHORITY` or `ID` child of its own, adds
+/// `AUTHORITY["EPSG","nnnn"]` (WKT1) or `ID["EPSG",nnnn]` (WKT2). Returns `None` when no node
+/// carries such a suffix.
+fn promote_epsg_id_suffixes(text: &str) -> Option<String> {
+    const KEYWORDS: &[&str] = &["DATUM", "GEODETICDATUM", "TRF", "ENSEMBLE", "SPHEROID", "ELLIPSOID"];
+    let bytes = text.as_bytes();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0;
+    let mut in_quotes = false;
+    while i < bytes.len() {
+        let b = *bytes.get(i)?;
+        if b == b'"' {
+            if in_quotes && bytes.get(i + 1) == Some(&b'"') {
+                i += 2;
+                continue;
+            }
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+        if in_quotes {
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() {
+            let start = i;
+            let preceded_by_ident = start > 0 && bytes.get(start - 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+            while bytes.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+                i += 1;
+            }
+            if preceded_by_ident {
+                continue;
+            }
+            let kw = text.get(start..i)?;
+            if !KEYWORDS.iter().any(|k| kw.eq_ignore_ascii_case(k)) {
+                continue;
+            }
+            let mut open = i;
+            while bytes.get(open).is_some_and(u8::is_ascii_whitespace) {
+                open += 1;
+            }
+            if !matches!(bytes.get(open), Some(b'[' | b'(')) {
+                continue;
+            }
+            let Some(end) = node_end(text, open) else { continue };
+            let mut q = open + 1;
+            while bytes.get(q).is_some_and(u8::is_ascii_whitespace) {
+                q += 1;
+            }
+            if bytes.get(q) != Some(&b'"') {
+                continue;
+            }
+            let quote_start = q;
+            q += 1;
+            let mut title_bytes = Vec::new();
+            let mut closed = false;
+            while q < end {
+                match bytes.get(q) {
+                    Some(b'"') if bytes.get(q + 1) == Some(&b'"') => {
+                        title_bytes.push(b'"');
+                        q += 2;
+                    }
+                    Some(b'"') => {
+                        q += 1;
+                        closed = true;
+                        break;
+                    }
+                    Some(c) => {
+                        title_bytes.push(*c);
+                        q += 1;
+                    }
+                    None => break,
+                }
+            }
+            if !closed {
+                continue;
+            }
+            let quote_end = q;
+            let title = String::from_utf8_lossy(&title_bytes);
+            let (base, Some(code)) = split_epsg_id_suffix(&title) else { continue };
+            edits.push((quote_start, quote_end, quoted(base)));
+            if let Ok(node) = parse(text.get(start..end)?)
+                && node.child_of(&["AUTHORITY", "ID"]).is_none()
+                && let Some(close) = end.checked_sub(1)
+            {
+                let wkt2 = !kw.eq_ignore_ascii_case("SPHEROID") && (!kw.eq_ignore_ascii_case("DATUM") || node.child("ELLIPSOID").is_some());
+                let auth = if wkt2 { format!(r#",ID["EPSG",{code}]"#) } else { format!(r#",AUTHORITY["EPSG","{code}"]"#) };
+                edits.push((close, close, auth));
+            }
+            i = quote_end;
+            continue;
+        }
+        i += 1;
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_by_key(|(start, end, _)| (*start, *end));
+    let mut out = String::with_capacity(text.len() + edits.len() * 24);
+    let mut cursor = 0;
+    for (start, end, replacement) in edits {
+        if start < cursor || end < start || end > text.len() {
+            return None;
+        }
+        out.push_str(text.get(cursor..start)?);
+        out.push_str(&replacement);
+        cursor = end;
+    }
+    out.push_str(text.get(cursor..)?);
+    Some(out)
+}
+
 /// The PROJ datum for WGS 84 and the datums that differ from it by a metre or so.
 fn wgs84_like(datum: Option<&Node>) -> Option<&'static str> {
-    // (WKT2 names a datum ensemble: `World Geodetic System 1984 ensemble`.)
-    match norm(datum.map_or("", Node::title)).trim_start_matches("D_").trim_end_matches("_ENSEMBLE") {
+    let datum = datum?;
+    // (WKT2 names a datum ensemble: `World Geodetic System 1984 ensemble`, and some writers append
+    // `(EPSG ID 6326)` or `[EPSG ID 6326]` to the datum name.)
+    let base = split_epsg_id_suffix(datum.title()).0;
+    let by_name = match norm(base).trim_start_matches("D_").trim_end_matches("_ENSEMBLE") {
         "WGS_1984" | "WGS84" | "WORLD_GEODETIC_SYSTEM_1984" => Some("+datum=WGS84"),
         // New Italian aliases require the published ellipsoid. GRS80 and the WGS84
         // ellipsoid in older IGM95 definitions differ by less than a millimetre.
         // MILITAIRE is the legacy spelling in older EPSG:3064/4670 WKT (PostGIS's table).
         "RETE_DINAMICA_NAZIONALE_2008" | "RDN2008" | "IGM_1995" | "IGM95"
-        | "ISTITUTO_GEOGRAFICO_MILITARE_1995" | "ISTITUTO_GEOGRAFICO_MILITAIRE_1995" => datum
-            .filter(|d| ellipsoid_matches(d, "+proj=longlat +ellps=GRS80"))
-            .map(|_| "+ellps=GRS80 +towgs84=0,0,0"),
+        | "ISTITUTO_GEOGRAFICO_MILITARE_1995" | "ISTITUTO_GEOGRAFICO_MILITAIRE_1995" => {
+            ellipsoid_matches(datum, "+proj=longlat +ellps=GRS80").then_some("+ellps=GRS80 +towgs84=0,0,0")
+        }
         "NORTH_AMERICAN_1983"
         | "NORTH_AMERICAN_DATUM_1983"
         | "NAD_1983"
@@ -2110,9 +2270,9 @@ fn wgs84_like(datum: Option<&Node>) -> Option<&'static str> {
         // TWD97, Taiwan's datum (EPSG:3824), including the 2020 realization the Ministry of the
         // Interior's own data uses (`GCS_TWD97[2020]` on `D_TWD_1997`): EPSG's TWD97 to WGS 84
         // (1) (EPSG:3830) is null too, to about 1 m. On GRS 1980 only, like MAGNA below.
-        "TWD_1997" | "TWD97" | "TAIWAN_DATUM_1997" => datum
-            .filter(|d| ellipsoid_matches(d, "+proj=longlat +ellps=GRS80"))
-            .map(|_| "+ellps=GRS80 +towgs84=0,0,0"),
+        "TWD_1997" | "TWD97" | "TAIWAN_DATUM_1997" => {
+            ellipsoid_matches(datum, "+proj=longlat +ellps=GRS80").then_some("+ellps=GRS80 +towgs84=0,0,0")
+        }
         // MAGNA-SIRGAS, Colombia's densification of SIRGAS (EPSG:4686, and its 2018 realization):
         // null too, as the bundled EPSG:9377 (GRS 1980, no shift) has it (#1476), on that
         // ellipsoid only, so a definition naming another one keeps it.
@@ -2120,11 +2280,13 @@ fn wgs84_like(datum: Option<&Node>) -> Option<&'static str> {
         | "MARCO_GEOCENTRICO_NACIONAL_DE_REFERENCIA_2018"
         | "MAGNA"
         | "MAGNA_SIRGAS"
-        | "MAGNA_SIRGAS_2018" => datum
-            .filter(|d| ellipsoid_matches(d, "+proj=longlat +ellps=GRS80"))
-            .map(|_| "+ellps=GRS80 +towgs84=0,0,0"),
+        | "MAGNA_SIRGAS_2018" => ellipsoid_matches(datum, "+proj=longlat +ellps=GRS80").then_some("+ellps=GRS80 +towgs84=0,0,0"),
         _ => None,
-    }
+    };
+    by_name.or_else(|| match datum_epsg_code(datum)? {
+        6326 if ellipsoid_matches(datum, "+proj=longlat +datum=WGS84") => Some("+datum=WGS84"),
+        _ => None,
+    })
 }
 
 /// A national datum's bundled EPSG definition. Match the datum, never just the projected
@@ -2134,7 +2296,8 @@ fn wgs84_like(datum: Option<&Node>) -> Option<&'static str> {
 /// named here are looked up by their Esri name ([`esri_datum_code`]).
 fn national_datum(datum: Option<&Node>) -> Option<&'static str> {
     let datum = datum?;
-    let name = norm(datum.title());
+    let base = split_epsg_id_suffix(datum.title()).0;
+    let name = norm(base);
     let code = match name.strip_prefix("D_").unwrap_or(&name) {
         // Monte Mario (Rome), EPSG:6806, is the same datum measured from the Rome meridian: it
         // takes Monte Mario's shift, and `earth` keeps the file's prime meridian as `+pm`.
@@ -2145,7 +2308,7 @@ fn national_datum(datum: Option<&Node>) -> Option<&'static str> {
         "AMERSFOORT" => 4289,
         "GGRS_1987" | "GGRS87" | "GREEK_GEODETIC_REFERENCE_SYSTEM_1987" => 4121,
         "CH1903" => {
-            if datum.title().contains('+') {
+            if base.contains('+') {
                 4150
             } else {
                 4149
@@ -2189,13 +2352,15 @@ fn esri_datum_code(datum: &Node, geog: Option<&Node>) -> Option<u32> {
     match geog {
         Some(g) => write(g, &mut wkt),
         None => {
-            let name = format!("GCS_{}", datum.title().strip_prefix("D_").unwrap_or(datum.title()));
+            let base = split_epsg_id_suffix(datum.title()).0;
+            let name = format!("GCS_{}", base.strip_prefix("D_").unwrap_or(base));
             wkt = format!(r#"GEOGCS["{}","#, name.replace('"', "\"\""));
             write(datum, &mut wkt);
             wkt.push_str(r#",PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#);
         }
     }
-    terrio_crs::SpatialRef::from_wkt(&wkt).geographic_code()
+    let promoted = promote_epsg_id_suffixes(&wkt);
+    terrio_crs::SpatialRef::from_wkt(promoted.as_deref().unwrap_or(&wkt)).geographic_code()
 }
 
 /// Whether the file's ellipsoid axes agree with a known definition within a centimetre.
@@ -5887,5 +6052,233 @@ pub(crate) mod tests {
         said(&planetary::refused(&long, planetary::PROJECTED), "it would land in the wrong place");
         said(&planetary::code_note(&long), "as if on the Earth");
         said(&planetary::export_error(crs, Crs::WebMercator).unwrap(), "or as longitude/latitude");
+    }
+
+    #[test]
+    fn epsg_id_suffix_parsing() {
+        assert_eq!(split_epsg_id_suffix("World Geodetic System 1984 (EPSG ID 6326)"), ("World Geodetic System 1984", Some(6326)));
+        assert_eq!(split_epsg_id_suffix("World Geodetic System 1984 [EPSG ID 6326]"), ("World Geodetic System 1984", Some(6326)));
+        assert_eq!(split_epsg_id_suffix("D_WGS_1984_(epsg_id_6326)"), ("D_WGS_1984", Some(6326)));
+        assert_eq!(split_epsg_id_suffix("Monte Mario (Rome) (EPSG ID 6806)"), ("Monte Mario (Rome)", Some(6806)));
+        assert_eq!(split_epsg_id_suffix("(EPSG ID 6326)"), ("", Some(6326)));
+        for unchanged in [
+            "World Geodetic System 1984",
+            "GCS_TWD97[2020]",
+            "World Geodetic System 1984 (EPSG ID 0)",
+            "World Geodetic System 1984 (EPSG ID 99999999999999)",
+            "World Geodetic System 1984 (EPSG ID abc)",
+            "World Geodetic System 1984 (EPSG ID 6326]",
+            "World Geodetic System 1984 (EPSG ID 6326) extra",
+        ] {
+            assert_eq!(split_epsg_id_suffix(unchanged), (unchanged, None), "{unchanged}");
+        }
+    }
+
+    /// #4517: a datum name ending in `(EPSG ID nnnn)` or `[EPSG ID nnnn]` is recognized by its
+    /// base name and EPSG code: WGS 84 reads with no notice, NAD27 and OSGB 1936 keep their
+    /// transformations, and an unknown datum with a bogus code still reports `ApproximatedDatum`.
+    #[test]
+    fn datum_names_with_epsg_id_suffix_are_recognized() {
+        let geog_wgs84 = |datum: &str, spheroid: &str| {
+            format!(
+                r#"GEOGCS["WGS 84",DATUM["{datum}",SPHEROID["{spheroid}",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#
+            )
+        };
+        // Issue #4517 table: plain, parentheses, and square brackets all read as WGS 84 with no notice.
+        for (datum, spheroid) in [
+            ("World Geodetic System 1984", "WGS 84"),
+            ("World Geodetic System 1984 (EPSG ID 6326)", "WGS 84"),
+            ("World Geodetic System 1984 [EPSG ID 6326]", "WGS 84"),
+            ("World Geodetic System 1984 (EPSG ID 6326)", "WGS 84 (EPSG ID 7030)"),
+            ("World Geodetic System 1984 [EPSG ID 6326]", "WGS 84 [EPSG ID 7030]"),
+            // Recognized by the datum EPSG code alone when the ellipsoid matches WGS 84.
+            ("Custom WGS84 Label (EPSG ID 6326)", "WGS 84 (EPSG ID 7030)"),
+        ] {
+            let wkt = geog_wgs84(datum, spheroid);
+            assert_eq!(read_wkt(&wkt), Ok((Crs::LonLat, None)), "{datum} / {spheroid}");
+        }
+
+        // Projected custom CRS on WGS 84 with `(EPSG ID 6326)` / `[EPSG ID 6326]` gets no datum notice.
+        for suffix in ["(EPSG ID 6326)", "[EPSG ID 6326]"] {
+            let albers = format!(
+                r#"PROJCS["Albers",{},PROJECTION["Albers_Conic_Equal_Area"],PARAMETER["standard_parallel_1",29.5],PARAMETER["standard_parallel_2",45.5],PARAMETER["latitude_of_center",23.0],PARAMETER["longitude_of_center",-96.0],PARAMETER["false_easting",0.0],PARAMETER["false_northing",0.0],UNIT["Meter",1.0]]"#,
+                geog_wgs84(&format!("World Geodetic System 1984 {suffix}"), "WGS 84 (EPSG ID 7030)")
+            );
+            let (crs, note) = read_wkt(&albers).unwrap();
+            assert_eq!(note, None, "{suffix}");
+            assert!(!crs.lacks_datum_shift(), "{suffix}");
+        }
+
+        // NAD27 with `(EPSG ID 6267)` or `[EPSG ID 6267]` (and even a non-standard name carrying
+        // EPSG ID 6267) gets the exact same transformation as plain `North American Datum 1927`,
+        // with no datum notice and `lacks_datum_shift() == false`.
+        let geog_nad27 = |datum: &str, spheroid: &str| {
+            format!(
+                r#"GEOGCS["NAD27",DATUM["{datum}",SPHEROID["{spheroid}",6378206.4,294.978698213898]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#
+            )
+        };
+        let (plain_nad27, plain_note) = read_wkt(&geog_nad27("North American Datum 1927", "Clarke 1866")).unwrap();
+        assert_eq!(plain_note, None);
+        let at_us = Coord::new(-100.0, 40.0);
+        let expected_nad27 = plain_nad27.transformer().unwrap().to_lonlat(at_us).unwrap();
+        for (datum, spheroid) in [
+            ("North American Datum 1927 (EPSG ID 6267)", "Clarke 1866"),
+            ("North American Datum 1927 [EPSG ID 6267]", "Clarke 1866 [EPSG ID 7008]"),
+            ("Custom NAD27 Name (EPSG ID 6267)", "Clarke 1866 (EPSG ID 7008)"),
+        ] {
+            let (crs, note) = read_wkt(&geog_nad27(datum, spheroid)).unwrap();
+            assert_eq!(note, None, "{datum}");
+            assert!(!crs.lacks_datum_shift(), "{datum}");
+            let got = crs.transformer().unwrap().to_lonlat(at_us).unwrap();
+            assert!(
+                (got.x - expected_nad27.x).abs() < 1e-12 && (got.y - expected_nad27.y).abs() < 1e-12,
+                "{datum}: {got:?} vs {expected_nad27:?}"
+            );
+            let grid = super::super::crs::grid_note(crs).unwrap_or_default();
+            assert!(grid.contains("needs a grid RustGIS doesn't have"), "{datum}: {grid:?}");
+        }
+
+        // OSGB 1936 with `(EPSG ID 6277)` (both named and by code alone) keeps its transformation.
+        let geog_osgb = |datum: &str, spheroid: &str| {
+            format!(
+                r#"GEOGCS["OSGB 1936",DATUM["{datum}",SPHEROID["{spheroid}",6377563.396,299.3249646]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#
+            )
+        };
+        let (plain_osgb, plain_osgb_note) = read_wkt(&geog_osgb("OSGB 1936", "Airy 1830")).unwrap();
+        assert_eq!(plain_osgb_note, None);
+        let at_uk = Coord::new(-1.5, 52.0);
+        let expected_osgb = plain_osgb.transformer().unwrap().to_lonlat(at_uk).unwrap();
+        for (datum, spheroid) in [
+            ("OSGB 1936 (EPSG ID 6277)", "Airy 1830 (EPSG ID 7001)"),
+            ("OSGB 1936 [EPSG ID 6277]", "Airy 1830 [EPSG ID 7001]"),
+            ("Custom British Datum (EPSG ID 6277)", "Airy 1830 (EPSG ID 7001)"),
+        ] {
+            let (crs, note) = read_wkt(&geog_osgb(datum, spheroid)).unwrap();
+            assert_eq!(note, None, "{datum}");
+            assert!(!crs.lacks_datum_shift(), "{datum}");
+            let got = crs.transformer().unwrap().to_lonlat(at_uk).unwrap();
+            assert!(
+                (got.x - expected_osgb.x).abs() < 1e-12 && (got.y - expected_osgb.y).abs() < 1e-12,
+                "{datum}: {got:?} vs {expected_osgb:?}"
+            );
+        }
+
+        // Explicit `TOWGS84` still wins over `(EPSG ID nnnn)` in the datum name.
+        let shifted = geog_nad27("North American Datum 1927 (EPSG ID 6267)", "Clarke 1866")
+            .replace("294.978698213898]]", "294.978698213898],TOWGS84[10,20,30,0,0,0,0]]");
+        let (crs, note) = read_wkt(&shifted).unwrap();
+        assert_eq!(note, None);
+        assert!(crs.custom_def().unwrap().proj4.contains("+towgs84=10,20,30"), "{}", crs.custom_def().unwrap().proj4);
+
+        // An existing `AUTHORITY` on `DATUM` is not duplicated when the datum name also has a suffix.
+        let with_auth = geog_nad27("North American Datum 1927 (EPSG ID 6267)", "Clarke 1866")
+            .replace("294.978698213898]]", r#"294.978698213898],AUTHORITY["EPSG","6267"]]"#);
+        let promoted = promote_epsg_id_suffixes(&with_auth).unwrap();
+        assert_eq!(promoted.matches(r#"AUTHORITY["EPSG","6267"]"#).count(), 1, "{promoted}");
+        let (crs, note) = read_wkt(&with_auth).unwrap();
+        assert_eq!(note, None);
+        assert!(!crs.lacks_datum_shift());
+
+        // Lossy case: an unknown datum with a bogus EPSG ID still reports `ApproximatedDatum` and
+        // `lacks_datum_shift() == true`.
+        let unknown = geog_nad27("Local Survey Datum (EPSG ID 99999)", "Clarke 1866");
+        let (crs, note) = read_wkt(&unknown).unwrap();
+        assert!(crs.lacks_datum_shift());
+        let note = note.expect("unknown datum must report a loss notice");
+        assert_eq!(note.loss, Some(LossCode::ApproximatedDatum));
+        assert!(note.contains("Local Survey Datum (EPSG ID 99999)") && note.contains("has no conversion to WGS 84"), "{note:?}");
+
+        // A wrong ellipsoid paired with `(EPSG ID 6326)` and an unknown name is not silently
+        // collapsed to WGS 84 `Crs::LonLat`.
+        let wrong_ellps = geog_nad27("Local Datum (EPSG ID 6326)", "Clarke 1866");
+        let (crs, _) = read_wkt(&wrong_ellps).unwrap();
+        assert_ne!(crs, Crs::LonLat);
+
+        // UTM zone on WGS 84 with `(EPSG ID 6326)` and projected NAD27 with `(EPSG ID 6267)`.
+        let utm_suffix = ESRI_32631.replace("D_WGS_1984", "World Geodetic System 1984 (EPSG ID 6326)");
+        assert_eq!(read_wkt(&utm_suffix), Ok((Crs::Epsg(32631), None)));
+        let utm_nad27 = r#"PROJCS["NAD27 / UTM zone 17N",GEOGCS["NAD27",DATUM["North American Datum 1927 (EPSG ID 6267)",SPHEROID["Clarke 1866 (EPSG ID 7008)",6378206.4,294.978698213898]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",-81],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+        let utm_nad27_plain = utm_nad27.replace(" (EPSG ID 6267)", "").replace(" (EPSG ID 7008)", "");
+        let (crs_s, note_s) = read_wkt(utm_nad27).unwrap();
+        let (crs_p, note_p) = read_wkt(&utm_nad27_plain).unwrap();
+        assert_eq!(note_s, None);
+        assert_eq!(note_p, None);
+        assert!(!crs_s.lacks_datum_shift());
+        assert!(places_alike(crs_s, crs_p, Coord::new(-79.0, 43.0)));
+
+        // WKT2 with `(EPSG ID 6326)` and `(EPSG ID 6267)` promotes to `ID["EPSG",…]`.
+        let wkt2_wgs = WGS84_WKT2
+            .replace(r#",ID["EPSG",4326]"#, "")
+            .replace("World Geodetic System 1984", "World Geodetic System 1984 (EPSG ID 6326)");
+        assert_eq!(read_wkt(&wkt2_wgs), Ok((Crs::LonLat, None)));
+        let wkt2_nad27 = r#"GEOGCRS["NAD27",DATUM["North American Datum 1927 (EPSG ID 6267)",ELLIPSOID["Clarke 1866 (EPSG ID 7008)",6378206.4,294.978698213898,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,2],AXIS["lat",north,ORDER[1]],AXIS["lon",east,ORDER[2]],ANGLEUNIT["degree",0.0174532925199433]]"#;
+        let promoted_wkt2 = promote_epsg_id_suffixes(wkt2_nad27).unwrap();
+        assert!(promoted_wkt2.contains(r#",ID["EPSG",6267]]"#) && promoted_wkt2.contains(r#",ID["EPSG",7008]]"#), "{promoted_wkt2}");
+        let (crs, note) = read_wkt(wkt2_nad27).unwrap();
+        assert_eq!(note, None);
+        assert!(!crs.lacks_datum_shift());
+        let got = crs.transformer().unwrap().to_lonlat(at_us).unwrap();
+        assert!((got.x - expected_nad27.x).abs() < 1e-12 && (got.y - expected_nad27.y).abs() < 1e-12, "{got:?}");
+
+        // End-to-end in-memory Shapefile `.prj` read and export notes (the #4517 reproduction).
+        let shapefile_with_prj = |pts: &[(f64, f64)], prj: &str| {
+            use shapefile::dbase::{FieldValue, Record, TableWriterBuilder};
+            use std::io::Cursor;
+            let (mut shp, mut shx, mut dbf) = (Cursor::new(Vec::new()), Cursor::new(Vec::new()), Cursor::new(Vec::new()));
+            {
+                let table = TableWriterBuilder::new().add_numeric_field("ID".try_into().unwrap(), 5, 0);
+                let mut w = shapefile::Writer::new(shapefile::ShapeWriter::with_shx(&mut shp, &mut shx), table.build_with_dest(&mut dbf));
+                for (i, &(x, y)) in pts.iter().enumerate() {
+                    let mut r = Record::default();
+                    r.insert("ID".into(), FieldValue::Numeric(Some((i + 1) as f64)));
+                    w.write_shape_and_record(&shapefile::Point::new(x, y), &r).unwrap();
+                }
+            }
+            let entries = vec![
+                ("pts.shp".to_string(), shp.into_inner()),
+                ("pts.shx".to_string(), shx.into_inner()),
+                ("pts.dbf".to_string(), dbf.into_inner()),
+                ("pts.prj".to_string(), prj.as_bytes().to_vec()),
+            ];
+            let zip = crate::zip::write(&entries).unwrap();
+            let mut layers = crate::io::read_zip("pts.zip", &zip).unwrap();
+            layers.remove(0)
+        };
+        let pts: Vec<(f64, f64)> = (0..5).map(|i| (-45.0 + f64::from(i) * 0.1, -20.0 + f64::from(i) * 0.1)).collect();
+        for datum in
+            ["World Geodetic System 1984", "World Geodetic System 1984 (EPSG ID 6326)", "World Geodetic System 1984 [EPSG ID 6326]"]
+        {
+            let (ds, rep) = shapefile_with_prj(&pts, &geog_wgs84(datum, "WGS 84"));
+            assert!(rep.messages.is_empty(), "{datum}: {:?}", rep.messages);
+            let ext = ds.extent();
+            assert!(
+                (ext.min_x + 45.0).abs() < 1e-9
+                    && (ext.min_y + 20.0).abs() < 1e-9
+                    && (ext.max_x + 44.6).abs() < 1e-9
+                    && (ext.max_y + 19.6).abs() < 1e-9,
+                "{datum}: {ext:?}"
+            );
+        }
+        // NAD27 Shapefile `.prj` with `(EPSG ID 6267)` transforms identically and exports cleanly.
+        let (plain_ds, plain_rep) = shapefile_with_prj(&[(-100.0, 40.0)], &geog_nad27("North American Datum 1927", "Clarke 1866"));
+        let (id_ds, id_rep) = shapefile_with_prj(&[(-100.0, 40.0)], &geog_nad27("North American Datum 1927 (EPSG ID 6267)", "Clarke 1866"));
+        assert!(plain_rep.messages.is_empty(), "{:?}", plain_rep.messages);
+        assert!(id_rep.messages.is_empty(), "{:?}", id_rep.messages);
+        let p0 = plain_ds.in_lonlat().unwrap().extent();
+        let p1 = id_ds.in_lonlat().unwrap().extent();
+        assert!((p0.min_x - p1.min_x).abs() < 1e-12 && (p0.min_y - p1.min_y).abs() < 1e-12, "{p0:?} vs {p1:?}");
+        assert!(crate::export_notes([(&id_ds, id_ds.extent())], "out.geojson", Crs::LonLat).is_empty());
+        // Unknown datum Shapefile `.prj` still produces the `ApproximatedDatum` notice on read and export.
+        let (unk_ds, unk_rep) = shapefile_with_prj(&[(-100.0, 40.0)], &unknown);
+        assert!(
+            unk_rep.messages.iter().any(|m| m.loss == Some(LossCode::ApproximatedDatum) && m.contains("has no conversion to WGS 84")),
+            "{:?}",
+            unk_rep.messages
+        );
+        assert!(
+            crate::export_notes([(&unk_ds, unk_ds.extent())], "out.geojson", Crs::LonLat)
+                .iter()
+                .any(|m| m.loss == Some(LossCode::ApproximatedDatum))
+        );
     }
 }
