@@ -696,9 +696,9 @@ fn add_styled_layer(
                 q["crs"] = json!(c);
             } else if embedded && let Some(layer_crs) = layer.crs.as_deref() {
                 q["crs"] = json!(layer_crs);
-                if !layer_crs.contains('[') {
-                    report_crs_note(report, name, "its coordinate system", layer.crs_note.as_ref());
-                }
+                // `read_delimited_bytes` does not report a WKT's missing datum shift; forward
+                // the definition's own note here, WKT or PROJ, as for Shapefile and DXF.
+                report_crs_note(report, name, "its coordinate system", layer.crs_note.as_ref());
             } else if embedded
                 && let Some(err) = layer.crs_error.as_deref()
                 && std::path::Path::new(path).is_file()
@@ -2876,15 +2876,16 @@ fn add_bookmarks(s: &mut Session, project: &qgis::Project, report: &mut Report) 
 }
 
 /// The map projection code a coordinate system given by its definition (WKT or PROJ) is
-/// known by: Web Mercator or an EPSG code. `None` for a custom system, which no code names (a
-/// definition's title is not taken for a code), so the map's saved projection stays a code an
-/// older RustGIS reads too.
+/// known by: Web Mercator, or an EPSG or ESRI code. `None` for a custom system, which no code
+/// names (a definition's title is not taken for a code), so the map's saved projection stays a
+/// code an older RustGIS reads too.
 fn map_code_of_definition(def: &str) -> Option<String> {
-    use rustgis_data::raster::Crs;
+    use rustgis_data::raster::{Crs, wkt};
     match Crs::parse(def).ok()? {
         Crs::WebMercator => Some("mercator".to_string()),
         Crs::Epsg(n) => Some(format!("EPSG:{n}")),
-        _ => None,
+        Crs::Custom(_) => wkt::esri_code(def).map(|n| format!("ESRI:{n}")),
+        Crs::LonLat => None,
     }
 }
 
@@ -4324,6 +4325,74 @@ mod tests {
             assert_eq!(datum, usize::from(datum_noted), "{wkt}: {:?}", s_dxf.losses_given());
         }
 
+        // 8. A CSV whose URI gives an unresolved `USER:…` code takes its embedded WKT, and the
+        //    WKT's datum approximation is said once (never twice) when unshifted and omitted when
+        //    shifted or given as an EPSG code.
+        std::fs::write(dir.join("points.csv"), "name,x,y\nA,7500000,6096000\n").unwrap();
+        for (srs, datum_noted) in [
+            (format!("<wkt>{UNSHIFTED_WKT}</wkt><authid>USER:100013</authid>"), true),
+            (format!("<wkt>{PULKOVO_WKT}</wkt><authid>USER:100013</authid>"), false),
+            ("<authid>EPSG:32637</authid>".to_string(), false),
+        ] {
+            let qgs_csv = format!(
+                r#"<qgis version="3.40.0"><projectlayers><maplayer type="vector"><id>c</id><layername>Points</layername><provider>delimitedtext</provider>
+                <datasource>file:./points.csv?type=csv&amp;xField=x&amp;yField=y&amp;crs=USER:100013</datasource><srs><spatialrefsys>{srs}</spatialrefsys></srs></maplayer></projectlayers></qgis>"#
+            );
+            let mut s_csv = Session::new(crate::Project::default());
+            let out_csv = s_csv.run("project.importQgis", &json!({"text": qgs_csv, "dir": dir.display().to_string()})).unwrap();
+            assert_eq!(out_csv["layers"], json!(["Points"]), "{out_csv}");
+            let datum = s_csv.losses_given().iter().filter(|(code, _)| *code == LossCode::ApproximatedDatum).count();
+            assert_eq!(datum, usize::from(datum_noted), "{srs}: {:?}", s_csv.losses_given());
+            let datum_notes = out_csv["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|n| n["layer"] == "Points" && n["loss"] == LossCode::ApproximatedDatum.spec().id)
+                .count();
+            assert_eq!(datum_notes, usize::from(datum_noted), "{srs}: {out_csv}");
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An embedded project WKT carrying a known ESRI authority (`AUTHORITY["ESRI",n]` in WKT1 or
+    /// `ID["ESRI",n]` in WKT2) sets the map projection to `ESRI:n` with no
+    /// `approximated.map-projection` notice; an unknown ESRI code or a modified shift still falls
+    /// back to Web Mercator with `approximated.map-projection`.
+    #[test]
+    fn qgis_import_accepts_embedded_wkt_esri_identity_for_map_projection() {
+        const ESRI_102033_WKT1: &str = r#"PROJCS["South_America_Albers_Equal_Area_Conic",GEOGCS["GCS_South_American_1969",DATUM["D_South_American_1969",SPHEROID["GRS_1967_Truncated",6378160,298.25]],PRIMEM["Greenwich",0],UNIT["Degree",0.017453292519943295]],PROJECTION["Albers"],PARAMETER["False_Easting",0],PARAMETER["False_Northing",0],PARAMETER["central_meridian",-60],PARAMETER["Standard_Parallel_1",-5],PARAMETER["Standard_Parallel_2",-42],PARAMETER["latitude_of_origin",-32],UNIT["Meter",1],AUTHORITY["ESRI","102033"]]"#;
+        const ESRI_54030_WKT2: &str = r#"PROJCRS["World_Robinson",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],CONVERSION["World_Robinson",METHOD["Robinson"],PARAMETER["Longitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433]],PARAMETER["False easting",0,LENGTHUNIT["metre",1]],PARAMETER["False northing",0,LENGTHUNIT["metre",1]]],CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1]],ID["ESRI",54030]]"#;
+        const ESRI_UNKNOWN_WKT1: &str = r#"PROJCS["Custom_Albers",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Albers_Conic_Equal_Area"],PARAMETER["latitude_of_origin",-32],PARAMETER["central_meridian",-60],PARAMETER["standard_parallel_1",-5],PARAMETER["standard_parallel_2",-42],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1],AUTHORITY["ESRI","999999"]]"#;
+        const ESRI_SHIFTED_WKT1: &str = r#"PROJCS["South_America_Albers_Equal_Area_Conic",GEOGCS["GCS_South_American_1969",DATUM["D_South_American_1969",SPHEROID["GRS_1967_Truncated",6378160,298.25],TOWGS84[500,500,500,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["Degree",0.017453292519943295]],PROJECTION["Albers"],PARAMETER["False_Easting",0],PARAMETER["False_Northing",0],PARAMETER["central_meridian",-60],PARAMETER["Standard_Parallel_1",-5],PARAMETER["Standard_Parallel_2",-42],PARAMETER["latitude_of_origin",-32],UNIT["Meter",1],AUTHORITY["ESRI","102033"]]"#;
+
+        assert_eq!(map_code_of_definition(ESRI_102033_WKT1).as_deref(), Some("ESRI:102033"));
+        assert_eq!(map_code_of_definition(ESRI_54030_WKT2).as_deref(), Some("ESRI:54030"));
+        assert_eq!(map_code_of_definition(ESRI_UNKNOWN_WKT1), None);
+        assert_eq!(map_code_of_definition(ESRI_SHIFTED_WKT1), None);
+
+        for (label, wkt, expected_code) in [
+            ("wkt1-102033", ESRI_102033_WKT1, Some("ESRI:102033")),
+            ("wkt2-54030", ESRI_54030_WKT2, Some("ESRI:54030")),
+            ("unknown-esri", ESRI_UNKNOWN_WKT1, None),
+            ("shifted-esri", ESRI_SHIFTED_WKT1, None),
+        ] {
+            let qgs = format!(
+                r#"<qgis version="3.40.0"><projectCrs><spatialrefsys><authid>USER:100020</authid><wkt>{wkt}</wkt></spatialrefsys></projectCrs><projectlayers/></qgis>"#
+            );
+            let mut s = Session::new(crate::Project::default());
+            let out = s.run("project.importQgis", &json!({"text": qgs})).unwrap();
+            let map_proj_loss = s.losses_given().iter().any(|(code, _)| *code == LossCode::ApproximatedMapProjection);
+            match expected_code {
+                Some(code) => {
+                    assert_eq!(s.map().projection, rustgis_map::Projection::Custom(code.to_string()), "{label}: {out}");
+                    assert!(!map_proj_loss, "{label} should not emit ApproximatedMapProjection: {out}");
+                }
+                None => {
+                    assert_eq!(s.map().projection, rustgis_map::Projection::WebMercator, "{label}: {out}");
+                    assert!(map_proj_loss, "{label} should emit ApproximatedMapProjection: {out}");
+                }
+            }
+        }
     }
 }

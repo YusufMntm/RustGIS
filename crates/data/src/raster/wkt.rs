@@ -569,7 +569,12 @@ pub(crate) fn places_as(text: &str, crs: Crs) -> bool {
         // Mercator, or GDAL 1's EPSG:900913 without its `PROJ4` extension, as PROJ reads it) are
         // 21 km apart at 45°; at the origin they meet.
         Crs::WebMercator => Some(rustgis_geom::Coord::new(10.0, 45.0)),
-        _ => None,
+        Crs::Custom(_) => code.params().map(|p| {
+            let lon = (p.lon_0 + p.prime_meridian + 1.0 + 180.0).rem_euclid(360.0) - 180.0;
+            let lat = if p.lat_0.abs() < 1.0 { 10.0 } else { p.lat_0.clamp(-80.0, 80.0) };
+            rustgis_geom::Coord::new(lon, lat)
+        }),
+        Crs::LonLat => None,
     }
     .unwrap_or(rustgis_geom::Coord::new(0.0, 0.0));
     let (Some(a), Some(b)) = (file.from_lonlat(centre), code.from_lonlat(centre)) else { return false };
@@ -607,6 +612,25 @@ fn earth_code(root: &Node, code: Option<u32>) -> Option<(u32, Crs)> {
     }
     let code = code.or_else(|| root.child("AUTHORITY").filter(|a| a.title().eq_ignore_ascii_case("EPSG")).and_then(authority_code))?;
     Some((code, Crs::from_epsg(code)?))
+}
+
+/// The projected ESRI code a WKT system names (`AUTHORITY["ESRI",n]` or WKT2 `ID["ESRI",n]`)
+/// when it is on the Earth, known to [`super::crs::esri_crs`] and carries no custom datum shift
+/// or axis flip that differs from that code's own. `None` for any other text.
+pub fn esri_code(text: &str) -> Option<u32> {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if !text.contains('[') {
+        return None;
+    }
+    let root = tree(text).ok()?;
+    if on_another_body(geogcs(&root)) {
+        return None;
+    }
+    let code = root.child("AUTHORITY").filter(|a| a.title().eq_ignore_ascii_case("ESRI")).and_then(authority_code)?;
+    let by_code = super::crs::esri_crs(code)?;
+    let files_shift = towgs84(geogcs(&root).and_then(|g| g.child("DATUM")));
+    let flipped = axis_flip(&root).ok()?.is_some();
+    if (!flipped && files_shift.is_none()) || places_as(text, by_code) { Some(code) } else { None }
 }
 
 /// A WKT1 system read from its parameters, with its note ([`read_wkt`]).
@@ -5887,5 +5911,23 @@ pub(crate) mod tests {
         said(&planetary::refused(&long, planetary::PROJECTED), "it would land in the wrong place");
         said(&planetary::code_note(&long), "as if on the Earth");
         said(&planetary::export_error(crs, Crs::WebMercator).unwrap(), "or as longitude/latitude");
+    }
+
+    #[test]
+    fn esri_code_reads_wkt1_and_wkt2_and_rejects_modified_or_unknown() {
+        let wkt1 = r#"PROJCS["South_America_Albers_Equal_Area_Conic",GEOGCS["GCS_South_American_1969",DATUM["D_South_American_1969",SPHEROID["GRS_1967_Truncated",6378160,298.25]],PRIMEM["Greenwich",0],UNIT["Degree",0.017453292519943295]],PROJECTION["Albers"],PARAMETER["False_Easting",0],PARAMETER["False_Northing",0],PARAMETER["central_meridian",-60],PARAMETER["Standard_Parallel_1",-5],PARAMETER["Standard_Parallel_2",-42],PARAMETER["latitude_of_origin",-32],UNIT["Meter",1],AUTHORITY["ESRI","102033"]]"#;
+        let wkt2 = r#"PROJCRS["World_Robinson",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],CONVERSION["World_Robinson",METHOD["Robinson"],PARAMETER["Longitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433]],PARAMETER["False easting",0,LENGTHUNIT["metre",1]],PARAMETER["False northing",0,LENGTHUNIT["metre",1]]],CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1]],ID["ESRI",54030]]"#;
+        assert_eq!(esri_code(wkt1), Some(102033));
+        assert_eq!(esri_code(wkt2), Some(54030));
+        assert_eq!(esri_code(&wkt1.replace("102033", "999999")), None);
+        assert_eq!(
+            esri_code(&wkt1.replace(
+                "SPHEROID[\"GRS_1967_Truncated\",6378160,298.25]]",
+                "SPHEROID[\"GRS_1967_Truncated\",6378160,298.25],TOWGS84[500,500,500,0,0,0,0]]"
+            )),
+            None
+        );
+        assert_eq!(esri_code(&wkt1.replace("UNIT[\"Meter\",1],", "UNIT[\"Meter\",1],AXIS[\"X\",WEST],AXIS[\"Y\",NORTH],")), None);
+        assert_eq!(esri_code("+proj=robin +lon_0=0 +datum=WGS84 +units=m +no_defs"), None);
     }
 }
