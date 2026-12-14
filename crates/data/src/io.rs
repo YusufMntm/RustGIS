@@ -7836,18 +7836,19 @@ pub(crate) fn shp_header_length_note(header: &[u8], actual_len: u64, by_shx: boo
     Some(crate::loss::Note::plain(text))
 }
 
-/// When `shp`'s header declares a different file length than `shp.len()`, updates the in-memory
-/// header's file-length field (bytes 24–27, in 16-bit words) to `shp.len() / 2` so
-/// `shapefile::ShapeReader` does not stop early at a stale header length (such as 50 words / 100
-/// bytes) or try to read past EOF on an over-declared length. Returns a notice describing the
-/// mismatch, if any.
-pub(crate) fn patch_shp_header_length(shp: &mut [u8], by_shx: bool) -> Option<crate::loss::Note> {
-    let note = shp_header_length_note(shp, shp.len() as u64, by_shx)?;
-    let words = i32::try_from(shp.len() / 2).unwrap_or(i32::MAX);
-    if let Some(slot) = shp.get_mut(24..28) {
+/// When `header` declares a different file length than `actual_len`, updates its file-length field
+/// (bytes 24–27, in 16-bit words) to `actual_len / 2` so `shapefile::ShapeReader` does not stop
+/// early at a stale header length (such as 50 words / 100 bytes) or try to read past EOF on an
+/// over-declared length. Returns `true` when the header was patched.
+pub(crate) fn patch_shp_header_length(header: &mut [u8], actual_len: usize) -> bool {
+    if shp_header_length_note(header, actual_len as u64, false).is_none() {
+        return false;
+    }
+    let words = i32::try_from(actual_len / 2).unwrap_or(i32::MAX);
+    if let Some(slot) = header.get_mut(24..28) {
         slot.copy_from_slice(&words.to_be_bytes());
     }
-    Some(note)
+    true
 }
 
 fn shapefile_header_geometry_type(shape_type: shapefile::ShapeType) -> GeometryType {
@@ -7898,15 +7899,22 @@ pub(crate) fn read_shapefile_parts_with_encoding(
             DataError::Format(format!("{name}: the Shapefile's deleted records are too large"))
         })?;
     let mut shp_bytes = parts.shp;
-    let has_shx = parts.shx.is_some();
-    if let Some(note) = patch_shp_header_length(&mut shp_bytes, has_shx) {
-        report.messages.push(note.prefixed(name));
-    }
+    let orig_header: Option<[u8; 100]> = shp_bytes.get(..100).and_then(|h| h.try_into().ok());
+    let actual_shp_len = shp_bytes.len();
+    let stale_header = patch_shp_header_length(&mut shp_bytes, actual_shp_len);
     let mut shapes = match parts.shx {
         Some(shx) => shapefile::ShapeReader::with_shx(Cursor::new(shp_bytes), Cursor::new(shx)),
         None => shapefile::ShapeReader::new(Cursor::new(shp_bytes)),
     }
     .map_err(fmt)?;
+    let indexed_count = shapes.shape_count().ok();
+    let indexed = indexed_count.is_some();
+    if stale_header
+        && let Some(header) = orig_header.as_ref()
+        && let Some(note) = shp_header_length_note(header, actual_shp_len as u64, indexed)
+    {
+        report.messages.push(note.prefixed(name));
+    }
     let header_kind = shapefile_header_geometry_type(shapes.header().shape_type);
     let mut ds = Dataset::new(name, GeometryType::None, fields);
     ds.dbf_encoding = override_name.map(str::to_owned);
@@ -7946,8 +7954,6 @@ pub(crate) fn read_shapefile_parts_with_encoding(
     // Without a `.shx`, a shape that can't be read leaves the reader inside it: the shapes after it
     // can't be found, so the pairing stops there, and the records after it are said.
     let records = dbf.header().num_records as usize;
-    let indexed_count = shapes.shape_count().ok();
-    let indexed = indexed_count.is_some();
     let mut lost_extra = false;
     let mut shape_iter = match indexed_count {
         Some(count) => ShpShapes::Indexed { reader: &mut shapes, next: 0, count },
@@ -16203,5 +16209,11 @@ mod tests {
             "{:?}",
             report.messages
         );
+
+        // 7. Stale `.shp` header paired with a corrupt `.shx`: `ShapeReader::with_shx` rejects the
+        //    corrupt index with an error rather than panicking or claiming `.shx` read the shapes.
+        let corrupt_shx = five_points_with_header_words(dir.path(), "corrupt_shx", 50);
+        std::fs::write(corrupt_shx.with_extension("shx"), [0u8; 10]).unwrap();
+        assert!(read_shapefile_in(&corrupt_shx, "corrupt_shx", None).is_err());
     }
 }
