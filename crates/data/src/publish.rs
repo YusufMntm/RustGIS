@@ -730,6 +730,14 @@ fn same_coords(a: &[Vec<(f64, f64)>], b: &[Vec<(f64, f64)>], tolerance: f64) -> 
 /// difference and names the first shape of it.
 fn same_shapes(a: &[u8], b: &[u8], tolerance: f64) -> Option<String> {
     let read = |bytes: &[u8]| -> std::result::Result<Vec<shapefile::Shape>, String> {
+        let mut owned;
+        let bytes = if crate::io::shp_header_length_note(bytes, bytes.len() as u64, false).is_some() {
+            owned = bytes.to_vec();
+            crate::io::patch_shp_header_length(&mut owned, false);
+            owned.as_slice()
+        } else {
+            bytes
+        };
         let mut reader = shapefile::ShapeReader::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
         reader.iter_shapes().collect::<std::result::Result<Vec<_>, _>>().map_err(|e| e.to_string())
     };
