@@ -13263,8 +13263,10 @@ fn row_resolver_buffer_and_both_clip_inputs() {
     }
 }
 
-/// Whole-resident diagnostics retain nulls and hidden candidates. Similar's selection is a
-/// reference, not an input subset, and its returned row positions never become feature IDs.
+/// Whole-resident diagnostics (`data.profile` and `data.similar`) retain nulls and hidden
+/// candidates; `data.explore` follows the layer's definition query (while ignoring selection).
+/// Similar's selection is a reference, not an input subset, and its returned row positions never
+/// become feature IDs.
 #[test]
 fn resident_data_diagnostics_keep_all_rows_despite_map_filters() {
     let mut ds = rustgis_data::Dataset::new(
@@ -13289,6 +13291,9 @@ fn resident_data_diagnostics_keep_all_rows_despite_map_filters() {
     assert_eq!(profile["fields"][0]["nulls"], 1);
     assert_eq!(profile["fields"][0]["distinct"], 3);
     assert_eq!(profile["fields"][0]["mean"], 4.0);
+    let explore = s.run("data.explore", &params).unwrap();
+    assert_eq!(explore["histograms"][0]["max"], 10.0);
+    assert_eq!(explore["histograms"][0]["counts"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).sum::<u64>(), 3);
     let expected = s.run("data.similar", &json!({"layer": id, "row": 0, "fields": ["n"], "count": 2, "select": false})).unwrap();
     assert_eq!(expected["similar"][0]["row"], 1);
     assert_eq!(expected["similar"][1]["row"], 2);
@@ -13305,6 +13310,41 @@ fn resident_data_diagnostics_keep_all_rows_despite_map_filters() {
             "All policy must not report query fallback: {:?}",
             s.notices_since(mark).iter().map(|n| &n.text).collect::<Vec<_>>()
         );
+        // `data.explore` leaves rows hidden by the definition query out, while ignoring selection.
+        let explore_mark = s.notice_mark();
+        let got_explore = s.run("data.explore", &params).unwrap();
+        let explore_counts: u64 = got_explore["histograms"][0]["counts"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).sum();
+        match query {
+            None => {
+                assert_eq!(got_explore, explore, "selection alone leaves explore unchanged");
+                assert!(s.notices_since(explore_mark).is_empty());
+            }
+            Some("n = 10") => {
+                assert_eq!(got_explore["rows"], 1);
+                assert_eq!(got_explore["definitionQuery"], true);
+                assert_eq!(got_explore["hiddenByQuery"], 3);
+                assert_eq!(got_explore["histograms"][0]["min"], 10.0);
+                assert_eq!(got_explore["histograms"][0]["max"], 10.0);
+                assert_eq!(explore_counts, 1);
+                assert!(s.notices_since(explore_mark).iter().any(|n| n.text.contains("leaves out the 3 feature(s)")));
+            }
+            Some("n > 100") => {
+                assert_eq!(got_explore["rows"], 0);
+                assert_eq!(got_explore["definitionQuery"], true);
+                assert_eq!(got_explore["hiddenByQuery"], 4);
+                assert_eq!(got_explore["histograms"][0]["min"], Value::Null);
+                assert_eq!(got_explore["histograms"][0]["max"], Value::Null);
+                assert_eq!(explore_counts, 0);
+                assert!(s.notices_since(explore_mark).iter().any(|n| n.text.contains("leaves out the 4 feature(s)")));
+            }
+            Some("missing = 1") => {
+                assert_eq!(got_explore, explore, "unreadable query falls back to all rows");
+                assert!(s.notices_since(explore_mark).iter().any(
+                    |n| n.text.contains("unreadable definition quer") && n.loss() == Some(rustgis_data::loss::LossCode::AssumedNoQuery)
+                ));
+            }
+            _ => unreachable!(),
+        }
     }
     // Ranking still includes hidden candidates, but output selection follows the map's
     // drawn-row contract, including an explicitly supplied reference hidden by the query.

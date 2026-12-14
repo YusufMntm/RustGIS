@@ -1,5 +1,4 @@
-//! `data.explore`: histograms and correlations honor the layer's definition query and optional
-//! `"selected": true` (#4518).
+//! `data.explore`: histograms and correlations honor the layer's definition query (#4518).
 use super::*;
 use rustgis_data::{Dataset, Field, FieldType, Geometry, Value as V};
 
@@ -29,7 +28,7 @@ fn definition_query_filters_histograms_and_clearing_restores_all_rows() {
     let mark = s.notice_mark();
     let v = explore(&mut s, json!({"layer": "pontos", "fields": ["v"], "bins": 2}));
     assert_eq!(v["rows"], 2, "{v}");
-    assert_eq!(v["selected"], false);
+    assert!(v.get("selected").is_none(), "{v}");
     assert_eq!((v["definitionQuery"].clone(), v["hiddenByQuery"].clone()), (json!(true), json!(2)));
     assert_eq!(v["histograms"][0]["min"], 3.0);
     assert_eq!(v["histograms"][0]["max"], 4.0);
@@ -86,46 +85,21 @@ fn correlation_matrix_uses_only_rows_kept_by_definition_query() {
 }
 
 #[test]
-fn selection_and_definition_query_compose_like_table_statistics() {
+fn selection_does_not_limit_explored_rows() {
     let mut s = pontos();
-    s.run("layer.definitionQuery", &json!({"layer": "pontos", "where": "v > 2"})).unwrap();
-    // Row 0 (v=1) is hidden, row 2 (v=3) is kept and duplicated, row 99 is out of range.
-    s.run("select.rows", &json!({"layer": "pontos", "rows": [0, 2, 2, 99], "mode": "new"})).unwrap();
-
-    // Without selected: all rows kept by the query are explored regardless of selection.
-    let all_kept = explore(&mut s, json!({"layer": "pontos", "fields": ["v"], "bins": 2}));
-    assert_eq!(
-        (all_kept["selected"].clone(), all_kept["rows"].clone(), all_kept["hiddenByQuery"].clone()),
-        (json!(false), json!(2), json!(2))
-    );
-
-    // With selected: only selected rows kept by the query are explored.
-    let mark = s.notice_mark();
-    let sel = explore(&mut s, json!({"layer": "pontos", "fields": ["v"], "bins": 2, "selected": true}));
-    assert_eq!((sel["selected"].clone(), sel["rows"].clone(), sel["hiddenByQuery"].clone()), (json!(true), json!(1), json!(1)), "{sel}");
-    assert_eq!((sel["histograms"][0]["min"].clone(), sel["histograms"][0]["max"].clone()), (json!(3.0), json!(3.0)));
-    assert_eq!(sel["histograms"][0]["counts"], json!([1, 0]));
-    let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
-    assert_eq!(said, ["pontos: the exploration of 'v' leaves out the 1 selected feature(s) its definition query hides"]);
-
-    // Only a hidden row selected: 0 rows explored, 1 hidden reported.
+    let baseline = explore(&mut s, json!({"layer": "pontos", "fields": ["v"], "bins": 2}));
     s.run("select.rows", &json!({"layer": "pontos", "rows": [0], "mode": "new"})).unwrap();
     let mark = s.notice_mark();
-    let hidden_only = explore(&mut s, json!({"layer": "pontos", "fields": ["v"], "bins": 2, "selected": true}));
-    assert_eq!((hidden_only["rows"].clone(), hidden_only["hiddenByQuery"].clone()), (json!(0), json!(1)));
-    assert_eq!((hidden_only["histograms"][0]["min"].clone(), hidden_only["histograms"][0]["max"].clone()), (Value::Null, Value::Null));
-    assert_eq!(hidden_only["histograms"][0]["counts"], json!([0, 0]));
-    assert_eq!(s.notices_since(mark).len(), 1);
-
-    // Nothing selected with selected=true: 0 rows, 0 hidden, no notice.
-    s.run("select.clear", &Value::Null).unwrap();
-    let mark = s.notice_mark();
-    let empty_sel = explore(&mut s, json!({"layer": "pontos", "fields": ["v"], "bins": 2, "selected": true}));
-    assert_eq!(
-        (empty_sel["rows"].clone(), empty_sel["definitionQuery"].clone(), empty_sel["hiddenByQuery"].clone()),
-        (json!(0), json!(true), json!(0))
-    );
+    assert_eq!(explore(&mut s, json!({"layer": "pontos", "fields": ["v"], "bins": 2})), baseline);
     assert!(s.notices_since(mark).is_empty());
+
+    s.run("layer.definitionQuery", &json!({"layer": "pontos", "where": "v > 2"})).unwrap();
+    let mark = s.notice_mark();
+    let filtered = explore(&mut s, json!({"layer": "pontos", "fields": ["v"], "bins": 2}));
+    assert_eq!((filtered["rows"].clone(), filtered["hiddenByQuery"].clone()), (json!(2), json!(2)));
+    assert_eq!(filtered["histograms"][0]["counts"], json!([1, 1]));
+    let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(said, ["pontos: the exploration of 'v' leaves out the 2 feature(s) its definition query hides"]);
 }
 
 #[test]

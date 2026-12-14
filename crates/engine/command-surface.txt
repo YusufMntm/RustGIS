@@ -61,7 +61,7 @@ data.attributeRule layer? name kind field? expression remove?
 data.contingentValues layer? name fields combos remove?
 data.convert layer? format path? nameField?
 data.domain layer? field coded? min? max? clear? force?
-data.explore layer? fields? bins? selected?
+data.explore layer? fields? bins?
 data.profile layer?
 data.relate name origin originKey destination destinationKey remove?
 data.related name? select?
