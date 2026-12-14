@@ -630,7 +630,7 @@ fn terrain(s: &mut Session, p: &Value) -> CmdResult {
         Some(_) => {
             let given = f(p, "exaggeration").filter(|v| v.is_finite()).ok_or("exaggeration must be a number")?;
             let clamped = given.clamp(0.0, MAX_EXAGGERATION);
-            // Normalize -0.0 to 0.0; IEEE 754 -0.0 == 0.0, so neither triggers a clamp notice.
+            // Stores +0.0 for a given -0.0. They compare equal, so the notice check below ignores the sign.
             let kept = if clamped == 0.0 { 0.0 } else { clamped };
             let clamped_note = (kept != given).then_some((given, kept));
             (Some(kept), clamped_note)
@@ -953,9 +953,19 @@ fn terrain(s: &mut Session, p: &Value) -> CmdResult {
     let water_layer = t.water.as_ref().filter(|_| water.is_some()).map(|w| w.layer.clone());
     let t_bed = t.block.as_ref().and_then(|b| b.water.as_ref()).and_then(|w| w.bed.clone());
     m.view.terrain = Some(t);
-    if let Some((given, kept)) = clamped_exaggeration {
-        let how = if given > MAX_EXAGGERATION { "above the most" } else { "below the least" };
-        s.notify(format!("Terrain: exaggeration {given} is {how} the terrain takes (0 to {MAX_EXAGGERATION}): drawn at {kept}"), false);
+    if let Some((asked, drawn)) = clamped_exaggeration {
+        let key = if asked > MAX_EXAGGERATION {
+            "Terrain: exaggeration {asked} is above the most the terrain takes (0 to {max}): drawn at {drawn}"
+        } else {
+            "Terrain: exaggeration {asked} is below the least the terrain takes (0 to {max}): drawn at {drawn}"
+        };
+        s.notify_text(
+            crate::notice_text::NoticeText::format(
+                key,
+                [("asked", asked.to_string().into()), ("max", MAX_EXAGGERATION.to_string().into()), ("drawn", drawn.to_string().into())],
+            ),
+            false,
+        );
     }
     // A polygon block's outline simplified past a third of the finest mesh cell, or short of its
     // smallest rings, to stay under 65 535 sides: said, with how far.

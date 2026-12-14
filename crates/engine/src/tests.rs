@@ -7967,14 +7967,12 @@ fn terrain_exaggeration_clamp_gives_a_notice() {
         clamped[0].text
     );
 
-    // Clean cases within 0..=MAX_EXAGGERATION (including both bounds, -0.0 and omitted/null) give no notice.
+    // Clean cases within 0..=MAX_EXAGGERATION (including both bounds and -0.0) give no notice.
     for (params, expected) in [
         (json!({"exaggeration": max}), max),
         (json!({"exaggeration": 1.5}), 1.5),
         (json!({"exaggeration": 0}), 0.0),
         (json!({"exaggeration": -0.0}), 0.0),
-        (json!({"exaggeration": null}), 0.0),
-        (json!({}), 0.0),
     ] {
         let mark = s.notice_mark();
         let v = s.run("map.terrain", &params).unwrap();
@@ -7982,7 +7980,16 @@ fn terrain_exaggeration_clamp_gives_a_notice() {
         assert!(s.notices_since(mark).is_empty(), "params={params}: {:?}", s.notices_since(mark));
     }
 
-    // Above the limit on an already-on terrain gives one notice.
+    // Null or omitted exaggeration keeps whatever was set and gives no notice.
+    for params in [json!({"exaggeration": null}), json!({})] {
+        s.run("map.terrain", &json!({"exaggeration": 2.5})).unwrap();
+        let mark = s.notice_mark();
+        let v = s.run("map.terrain", &params).unwrap();
+        assert_eq!(v["exaggeration"], 2.5, "params={params}");
+        assert!(s.notices_since(mark).is_empty(), "params={params}: {:?}", s.notices_since(mark));
+    }
+
+    // Above the limit on an already-on terrain gives one translatable notice.
     let mark = s.notice_mark();
     let v = s.run("map.terrain", &json!({"exaggeration": 45})).unwrap();
     assert_eq!(v["exaggeration"], max);
@@ -7995,8 +8002,13 @@ fn terrain_exaggeration_clamp_gives_a_notice() {
         "{}",
         notices[0].text
     );
+    let translated = notices[0].translated(|key, args| {
+        assert!(key.contains("above the most") && key.contains("{asked}") && key.contains("{max}") && key.contains("{drawn}"), "{key}");
+        args.iter().fold(key.to_string(), |text, (name, value)| text.replace(&format!("{{{name}}}"), value))
+    });
+    assert_eq!(translated.as_deref(), Some(notices[0].text.as_str()));
 
-    // Below 0 clamps to 0 and gives one notice naming the given value, the range and 0.
+    // Below 0 clamps to 0 and gives one translatable notice naming the given value, the range and 0.
     let mark = s.notice_mark();
     let v = s.run("map.terrain", &json!({"exaggeration": -3})).unwrap();
     assert_eq!(v["exaggeration"], 0.0);
@@ -8007,6 +8019,11 @@ fn terrain_exaggeration_clamp_gives_a_notice() {
         "{}",
         notices[0].text
     );
+    let translated = notices[0].translated(|key, args| {
+        assert!(key.contains("below the least") && key.contains("{asked}") && key.contains("{max}") && key.contains("{drawn}"), "{key}");
+        args.iter().fold(key.to_string(), |text, (name, value)| text.replace(&format!("{{{name}}}"), value))
+    });
+    assert_eq!(translated.as_deref(), Some(notices[0].text.as_str()));
 
     // A refused call does not emit a clamp notice.
     let mark = s.notice_mark();
