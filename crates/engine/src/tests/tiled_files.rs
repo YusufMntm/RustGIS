@@ -758,20 +758,40 @@ fn band_math_reading_another_layer_refuses_a_file_too_large_to_read_whole() {
     assert!(s.map().layer_by_name("out").is_none());
     drop(_blocks);
     // The other layers, read whole and kept for the run, must fit together before the first is
-    // read: one file layer fits, three of them don't, each refused before reading.
+    // read, counting layers that share one cached file buffer once: four aliases of the same TIFF
+    // share one 3M-sample buffer and fit under 6M, while three distinct 3M files (9M) are refused.
     let _blocks = BlocksPast::at(6_000_000);
     s.run("layer.addData", &json!({"path": path, "name": "third"})).unwrap();
     s.run("layer.addData", &json!({"path": path, "name": "fourth"})).unwrap();
-    let p = json!({"layer": "checks", "function": "bandMath", "expression": "'other' + 'third' + 'fourth'", "name": "out"});
+    s.run(
+        "raster.function",
+        &json!({"layer": "checks", "function": "bandMath", "expression": "'other' + 'third' + 'fourth'", "name": "shared"}),
+    )
+    .unwrap();
+    assert!(s.map().layer_by_name("shared").is_some());
+
+    let other_path = d.join("other.tif");
+    let third_path = d.join("third.tif");
+    let fourth_path = d.join("fourth.tif");
+    std::fs::copy(&path, &other_path).unwrap();
+    std::fs::copy(&path, &third_path).unwrap();
+    std::fs::copy(&path, &fourth_path).unwrap();
+    s.run("layer.addData", &json!({"path": other_path, "name": "other_file"})).unwrap();
+    s.run("layer.addData", &json!({"path": third_path, "name": "third_file"})).unwrap();
+    s.run("layer.addData", &json!({"path": fourth_path, "name": "fourth_file"})).unwrap();
+    let p = json!({"layer": "checks", "function": "bandMath", "expression": "'other_file' + 'third_file' + 'fourth_file'", "name": "out"});
     let e = s.run("raster.function", &p).unwrap_err();
     assert!(e.contains("the other layers this expression reads") && e.contains("clip"), "{e}");
-    s.run("raster.function", &json!({"layer": "checks", "function": "bandMath", "expression": "b1 + 'other'", "name": "one"})).unwrap();
+    s.run("raster.function", &json!({"layer": "checks", "function": "bandMath", "expression": "b1 + 'other_file'", "name": "one"}))
+        .unwrap();
     assert!(s.map().layer_by_name("one").is_some());
 }
 
-/// A multi-input function chain (one with a step `input` or a `bandMath` quoted reference) never
-/// streams in blocks: over a file too large to read whole at its full size, it refuses with advice
-/// to clip instead of reading an overview, and `in_blocks::writes_file` agrees.
+/// A multi-input function chain (one with a step `input` or a `bandMath` reference to another
+/// raster) never streams in blocks: over a file too large to read whole at its full size, it
+/// refuses with advice to clip instead of reading an overview, and `in_blocks::writes_file`
+/// agrees. A Band Math step whose only raster is the chain's primary layer stays eligible for
+/// block processing and produces a full-resolution result.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn function_chain_multi_input_refuses_files_too_large_to_read_whole() {
@@ -791,10 +811,26 @@ fn function_chain_multi_input_refuses_files_too_large_to_read_whole() {
     let _blocks = BlocksPast::at(900_000);
     let scope = crate::policy::Scope::assistant(8, std::sync::Arc::new(Live));
 
+    // A primary-only Band Math chain stays eligible for block processing at full resolution.
+    let primary_only =
+        json!({"layer": "checks", "steps": [{"function": "bandMath", "expression": "'checks' * 2"}], "name": "primary_only"});
+    assert!(matches!(
+        s.review(&scope, &crate::policy::Call::command("raster.functionChain", primary_only.clone())),
+        crate::policy::Outcome::NeedsApproval(_)
+    ));
+    let res = s.run("raster.functionChain", &primary_only).unwrap();
+    let written_path = std::path::PathBuf::from(res["path"].as_str().unwrap());
+    let full = rustgis_data::raster::read_path(&written_path).unwrap();
+    assert_eq!((full.width, full.height, full.overview), (1000, 1000, None));
+    assert_eq!(full.bands[0].data[0], 0.0);
+    assert_eq!(full.bands[0].data[1], 14.0);
+    s.run("layer.remove", &json!({"layer": "primary_only"})).unwrap();
+
     for p in [
         json!({"layer": "checks", "steps": [{"function": "slope", "id": "s"}, {"function": "bandMath", "input": "checks", "expression": "'s' + 'other'"}], "name": "out"}),
         json!({"layer": "checks", "steps": [{"function": "slope", "input": "other"}], "name": "out"}),
-        json!({"layer": "checks", "steps": [{"function": "bandMath", "expression": "'checks' * 2"}], "name": "out"}),
+        json!({"layer": "checks", "steps": [{"function": "bandMath", "expression": "'other' * 2"}], "name": "out"}),
+        json!({"layer": "checks", "steps": [{"function": "slope"}, {"function": "bandMath", "expression": "b1 + 'checks'"}], "name": "out"}),
     ] {
         // `in_blocks::writes_file` agrees: multi-input chains never stream to a file in blocks.
         assert!(matches!(
@@ -807,15 +843,33 @@ fn function_chain_multi_input_refuses_files_too_large_to_read_whole() {
     }
     drop(_blocks);
 
-    // Combined file-backed layers past `holds(whole)` are refused before reading.
+    // One 3M-sample TIFF opened under four names shares one read buffer and fits in 6M.
     let _blocks = BlocksPast::at(6_000_000);
     s.run("layer.addData", &json!({"path": path, "name": "third"})).unwrap();
     s.run("layer.addData", &json!({"path": path, "name": "fourth"})).unwrap();
-    let p = json!({
+    let shared_p = json!({
         "layer": "checks",
         "steps": [
             {"function": "bandMath", "id": "a", "input": "other", "expression": "b1"},
             {"function": "bandMath", "input": "checks", "expression": "'a' + 'third' + 'fourth'"}
+        ],
+        "name": "shared_fits"
+    });
+    s.run("raster.functionChain", &shared_p).unwrap();
+    assert!(s.map().layer_by_name("shared_fits").is_some());
+
+    // Distinct file-backed layers whose combined full size passes `holds(whole)` are refused before reading.
+    let other_path = d.join("other.tif");
+    let third_path = d.join("third.tif");
+    std::fs::copy(&path, &other_path).unwrap();
+    std::fs::copy(&path, &third_path).unwrap();
+    s.run("layer.addData", &json!({"path": other_path, "name": "other_file"})).unwrap();
+    s.run("layer.addData", &json!({"path": third_path, "name": "third_file"})).unwrap();
+    let p = json!({
+        "layer": "checks",
+        "steps": [
+            {"function": "bandMath", "id": "a", "input": "other_file", "expression": "b1"},
+            {"function": "bandMath", "input": "checks", "expression": "'a' + 'third_file'"}
         ],
         "name": "too_many"
     });
@@ -823,20 +877,105 @@ fn function_chain_multi_input_refuses_files_too_large_to_read_whole() {
     assert!(e.contains("the layers this chain reads") && e.contains("clip"), "{e}");
     assert!(s.map().layer_by_name("too_many").is_none());
 
-    // When the layers fit together, the multi-input chain succeeds.
+    // When the distinct layers fit together (2 * 3M = 6M <= 6M), the multi-input chain succeeds.
     s.run(
         "raster.functionChain",
         &json!({
             "layer": "checks",
             "steps": [
                 {"function": "bandMath", "id": "a", "expression": "b1"},
-                {"function": "bandMath", "input": "checks", "expression": "'a' + 'other'"}
+                {"function": "bandMath", "input": "checks", "expression": "'a' + 'other_file'"}
             ],
             "name": "fits"
         }),
     )
     .unwrap();
     assert!(s.map().layer_by_name("fits").is_some());
+}
+
+/// Multi-input function chains enforce the whole-read requirement on resample targets too:
+/// individually, in the combined budget, and on the actual read so an overview fallback cannot
+/// silently supply a coarser target grid, while a target that fits at full size works.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn function_chain_multi_input_checks_resample_targets_and_overview_fallback() {
+    let d = dir("chain-resample-target");
+    let path_a = thousandths(&d);
+    let path_b = d.join("target_b.tif");
+    let path_c = d.join("extra_c.tif");
+    std::fs::copy(&path_a, &path_b).unwrap();
+    std::fs::copy(&path_a, &path_c).unwrap();
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    let small = Raster::new(
+        "small",
+        4,
+        2,
+        vec![vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]],
+        GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.5 },
+        Crs::LonLat,
+        Some(-9999.0),
+        ColorHint::Gray,
+        "Float32",
+    )
+    .unwrap();
+    s.map_mut().add_raster("small".to_string(), rustgis_map::raster::RasterLayer::from_path(small, "small.tif".to_string()));
+    s.run("layer.addData", &json!({"path": path_a, "name": "target_a"})).unwrap();
+    s.run("layer.addData", &json!({"path": path_b, "name": "target_b"})).unwrap();
+    s.run("layer.addData", &json!({"path": path_c, "name": "extra_c"})).unwrap();
+
+    // 1. Individual check: target_a (3M samples) fails under a 900k budget even though `small` is resident.
+    let single_target = json!({
+        "layer": "small",
+        "steps": [
+            {"function": "bandMath", "id": "a", "expression": "b1 * 2"},
+            {"function": "resample", "input": "small", "target": "target_a"}
+        ],
+        "name": "out"
+    });
+    {
+        let _blocks = BlocksPast::at(900_000);
+        let e = s.run("raster.functionChain", &single_target).unwrap_err();
+        assert!(e.contains("target_a") && e.contains("too large to read whole") && e.contains("clip"), "{e}");
+        assert!(s.map().layer_by_name("out").is_none());
+    }
+
+    // 2. Combined check: three distinct 3M files (9M total) exceed a 6M budget when target_a is counted.
+    let combined_target = json!({
+        "layer": "extra_c",
+        "steps": [
+            {"function": "bandMath", "id": "a", "input": "target_b", "expression": "b1"},
+            {"function": "bandMath", "input": "extra_c", "expression": "b1 + 'a'"},
+            {"function": "resample", "target": "target_a"}
+        ],
+        "name": "out"
+    });
+    {
+        let _blocks = BlocksPast::at(6_000_000);
+        let e = s.run("raster.functionChain", &combined_target).unwrap_err();
+        assert!(e.contains("the layers this chain reads") && e.contains("9000000") && e.contains("clip"), "{e}");
+        assert!(s.map().layer_by_name("out").is_none());
+    }
+
+    // 3. Actual-read check: when preflight passes but `target_a.read()` returns a held overview
+    // (outside `reading_files`), the chain refuses rather than resampling onto the 500 × 500 overview.
+    {
+        let _blocks = BlocksPast::at(10_000_000);
+        let work = crate::cmd::workflows::function_chain_work(&s, &single_target).unwrap();
+        let e = match work() {
+            Ok(_) => panic!("overview fallback must be refused"),
+            Err(e) => e,
+        };
+        assert!(e.contains("target_a") && e.contains("too large to read whole") && e.contains("clip"), "{e}");
+    }
+
+    // 4. Target that fits at full size succeeds on the full 1000 × 1000 target grid.
+    {
+        let _blocks = BlocksPast::at(10_000_000);
+        s.run("raster.functionChain", &single_target).unwrap();
+        let out = raster(&s, "out").data.as_ref().unwrap();
+        assert_eq!((out.width, out.height, out.overview), (1000, 1000, None));
+    }
 }
 
 /// Indices over a layer read in place whose file is too large to read whole at its full size run

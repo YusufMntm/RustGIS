@@ -47007,4 +47007,144 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
     });
     let bound = spec.inputs.unwrap()(&ctx, &numeric_params).unwrap();
     assert_eq!(bound.layers, vec![dem_key, cover_key]);
+
+    // 8. Resampling the same layer twice with different methods counts it once by source identity
+    // and keeps both target/method details in the notice.
+    let mark = s.notice_mark();
+    s.run(
+        "raster.functionChain",
+        &json!({
+            "layer": "dem",
+            "steps": [
+                {"function": "bandMath", "id": "a", "expression": "'cover_coarse'", "resampling": "nearest"},
+                {"function": "bandMath", "input": "dem", "expression": "'a' + 'cover_coarse'", "resampling": "bilinear"}
+            ],
+            "name": "same_layer_two_methods"
+        }),
+    )
+    .unwrap();
+    assert_eq!(resampled_notes(&s, mark), vec!["cover_coarse resampled onto dem's grid (nearest), onto dem's grid (bilinear)"]);
+
+    // Adding a second distinct resampled layer reports 2 layers (not 3), preserving all details.
+    let mark = s.notice_mark();
+    s.run(
+        "raster.functionChain",
+        &json!({
+            "layer": "dem",
+            "steps": [
+                {"function": "bandMath", "id": "a", "expression": "'cover_coarse'", "resampling": "nearest"},
+                {"function": "bandMath", "input": "dem", "expression": "'a' + 'cover_coarse' + 'float_coarse'", "resampling": "bilinear"}
+            ],
+            "name": "two_layers_three_ops"
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        resampled_notes(&s, mark),
+        vec![
+            "2 layers resampled: cover_coarse resampled onto dem's grid (nearest), onto dem's grid (bilinear); float_coarse resampled onto dem's grid, bilinear"
+        ]
+    );
+
+    // 9. Duplicate raster layer names: `add_raster` inserts on top, so `layer_by_name("dup")`
+    // returns `dup2` (20.0) while `dup1` (10.0) is shadowed. Numeric step `input` binds and reads
+    // the shadowed layer by id, while string lookup keeps binding the top layer.
+    let dup1 = Raster::new("dup", 4, 2, vec![vec![10.0; 8]], gt, utm, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+    let dup2 = Raster::new("dup", 4, 2, vec![vec![20.0; 8]], gt, utm, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+    let dup1_id = s.map_mut().add_raster("dup".to_string(), rustgis_map::raster::RasterLayer::from_path(dup1, "dup1.tif".to_string()));
+    let dup2_id = s.map_mut().add_raster("dup".to_string(), rustgis_map::raster::RasterLayer::from_path(dup2, "dup2.tif".to_string()));
+    assert_eq!(s.map().layer_by_name("dup").map(|l| l.id), Some(dup2_id));
+    let dup_params = json!({
+        "layer": "dup",
+        "steps": [
+            {"function": "bandMath", "id": "first", "expression": "b1"},
+            {"function": "bandMath", "input": dup1_id, "expression": "b1 + 'first'"}
+        ],
+        "name": "dup_both"
+    });
+    let ctx = crate::cmd::InputSource::input_context(&s);
+    let bound = spec.inputs.unwrap()(&ctx, &dup_params).unwrap();
+    assert_eq!(bound.layers, vec![(map_id, dup2_id), (map_id, dup1_id)]);
+    assert!(bound.future_layers.is_empty(), "{:?}", bound.future_layers);
+    let res = s.run("raster.functionChain", &dup_params).unwrap();
+    assert_eq!(pixels(&s, &res), vec![30.0; 8]);
+    let res = s
+        .run(
+            "raster.functionChain",
+            &json!({
+                "layer": "dem",
+                "steps": [{"function": "bandMath", "input": dup1_id, "expression": "b1 + 100"}],
+                "name": "dup_shadowed_by_id"
+            }),
+        )
+        .unwrap();
+    assert_eq!(pixels(&s, &res), vec![110.0; 8]);
+    let res = s
+        .run(
+            "raster.functionChain",
+            &json!({
+                "layer": "dem",
+                "steps": [{"function": "bandMath", "input": "dup", "expression": "b1 + 100"}],
+                "name": "dup_top_by_name"
+            }),
+        )
+        .unwrap();
+    assert_eq!(pixels(&s, &res), vec![120.0; 8]);
+
+    // 10. Legacy chain admission vs aggregate preflight: two plain `b1` bandMath steps (8 cells
+    // each) are admitted when each step fits (limit 12, aggregate 16), while a chain using `id`
+    // or independent explicit `input` steps past the limit is refused before step 1.
+    struct ChainLimitGuard;
+    impl Drop for ChainLimitGuard {
+        fn drop(&mut self) {
+            crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(None));
+        }
+    }
+    let _limit_guard = ChainLimitGuard;
+    crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(12)));
+    let res = s
+        .run(
+            "raster.functionChain",
+            &json!({
+                "layer": "dem",
+                "steps": [
+                    {"function": "bandMath", "expression": "b1"},
+                    {"function": "bandMath", "expression": "b1"}
+                ],
+                "name": "legacy_admitted"
+            }),
+        )
+        .unwrap();
+    assert_eq!(pixels(&s, &res), vec![0.0, 0.0, 50.0, 100.0, 0.0, 0.0, 50.0, 100.0]);
+
+    let err = s
+        .run(
+            "raster.functionChain",
+            &json!({
+                "layer": "dem",
+                "steps": [
+                    {"function": "bandMath", "id": "a", "expression": "b1"},
+                    {"function": "bandMath", "expression": "b1"}
+                ],
+                "name": "named_refused"
+            }),
+        )
+        .unwrap_err();
+    assert!(err.contains("16") && err.contains("12") && err.contains("project or clip"), "{err}");
+
+    crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(7)));
+    let err = s
+        .run(
+            "raster.functionChain",
+            &json!({
+                "layer": "dem",
+                "steps": [
+                    {"function": "bandMath", "input": "dem", "expression": "b1"},
+                    {"function": "bandMath", "input": "cover", "expression": "b1"}
+                ],
+                "name": "independent_refused"
+            }),
+        )
+        .unwrap_err();
+    assert!(err.contains("8") && err.contains("7") && err.contains("project or clip"), "{err}");
 }

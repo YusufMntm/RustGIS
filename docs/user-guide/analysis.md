@@ -1898,7 +1898,7 @@ click them on the map:
 | Workflow | What it does |
 | --- | --- |
 | Raster Functions | Slope in degrees or percent, aspect, hillshade (8-bit shades from 1 to 255, with 0 for no data), NDVI, band math (functions, conditions and other raster layers, e.g. `con('dem' < 0, int(sqrt(9.80665 * -b1)), 0)`), remapping, thresholds, resampling |
-| Function Editor | Chains raster functions; steps can name their output (`id`), pick an earlier step or another raster layer (`input`), and combine them in `bandMath` |
+| Function Editor | Chains raster functions in order on a raster, each step feeding the next; named outputs (`id`) and explicit inputs (`input`) require `raster.functionChain` command parameters |
 | Process | Clips a raster to the view or to a polygon layer, or resamples it ([below](#zonal-statistics-and-polygon-clipping)) |
 | Mosaic Rasters | Joins tiles of one grid into one raster, in the order listed, and can write it to a GeoTIFF ([under Imagery](#imagery)) |
 | Suitability Modeler | Scores rasters 1–10 and adds them with weights |
@@ -2037,9 +2037,10 @@ A `bandMath` step inside a chain resolves quoted names (`'name'`, `'name'.b2`) t
 and [`approximated.resampled`](loss-codes.md#approximated.resampled) notice) and memory rules as
 standalone Band Math. Step outputs are dropped as soon as no later step references them, and peak
 memory across kept outputs, resampled bands and the current output is checked against
-`rasterSamples` before running. Chains with any `input` or `bandMath` quoted reference read whole
-rasters rather than streaming in blocks, refusing files too large to read whole with advice to clip
-first. For example, combining slope from `dem` with a land-cover layer `cover` in one chain:
+`rasterSamples` before running. Chains with any `input` or a `bandMath` reference to another raster
+or step read whole rasters rather than streaming in blocks, refusing files too large to read whole
+with advice to clip first. For example, combining slope from `dem` with a land-cover layer `cover`
+in one chain:
 
 ```json
 {"layer":"dem","steps":[{"function":"slope","id":"s"},{"function":"bandMath","input":"dem","expression":"con('s' > 10 and 'cover' == 2, 1, 0)"}],"name":"steep_forest"}
