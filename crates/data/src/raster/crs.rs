@@ -932,7 +932,7 @@ pub const NO_DATUM_SHIFT: &str =
 impl CustomCrs {
     /// What its transformer's notes are kept under ([`needs_a_missing_grid`]): its WKT's key when
     /// it has one ([`transformer_of_wkt`]), else its PROJ definition.
-    pub fn grid_key(&self) -> String {
+    pub(crate) fn grid_key(&self) -> String {
         match &self.wkt {
             Some(wkt) => format!("WKT {wkt}"),
             None => self.proj4.clone(),

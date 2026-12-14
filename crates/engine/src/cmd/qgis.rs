@@ -1260,7 +1260,13 @@ fn add_annotations(
     report: &mut Report,
 ) -> Result<(String, Drawn), String> {
     let name = layer.name.as_str();
-    let crs = layer.crs.as_deref().or(project_crs);
+    let crs = match layer.crs.as_deref() {
+        Some(c) => Some(c),
+        // Its own system can't be read: the annotations aren't placed in the project's, and the
+        // note below says so.
+        None if layer.crs_error.is_some() => None,
+        None => project_crs,
+    };
     let transformer = match crs.map(|c| rustgis_data::raster::crs::Crs::parse(c).and_then(|c| c.transformer())) {
         Some(Ok(t)) => Some(t),
         Some(Err(_)) if layer.annotations.is_empty() => None,
@@ -2932,7 +2938,7 @@ impl Geographic {
         }
         if crs.contains('[') {
             let parsed = rustgis_data::raster::Crs::parse(crs).ok()?;
-            if !parsed.is_geographic() {
+            if !parsed.is_geographic() || (rustgis_data::raster::wkt::angle_unit_degrees(crs) - 1.0).abs() > 1e-6 {
                 return None;
             }
             if parsed == rustgis_data::raster::Crs::LonLat {
@@ -4099,22 +4105,32 @@ mod tests {
 
     /// Annotations dropped because no coordinate system places them are a coded loss
     /// (`dropped.feature`), so `--strict`, Python and MCP see them; placed ones give none.
+    /// An annotation layer whose own `<srs>` can't be read never falls back to the project CRS.
     #[test]
     fn annotations_with_no_usable_system_are_a_coded_drop() {
         let item = r#"<item type="pointtext" text="Hi" x="8" y="60"/>"#;
         let drop_code = LossCode::DroppedFeature.spec().id;
-        for (srs, dropped) in [
-            ("", true),
-            ("<srs><spatialrefsys><authid>USER:1</authid><wkt>NOT WKT[</wkt></spatialrefsys></srs>", true),
-            ("<srs><spatialrefsys><authid>EPSG:4326</authid></spatialrefsys></srs>", false),
+        let project_wgs84 = "<projectCrs><spatialrefsys><authid>EPSG:4326</authid></spatialrefsys></projectCrs>";
+        let bad_srs = "<srs><spatialrefsys><authid>USER:1</authid><wkt>NOT WKT[</wkt></spatialrefsys></srs>";
+        for (project_crs, srs, dropped, want_cant_read) in [
+            ("", "", true, false),
+            ("", bad_srs, true, true),
+            ("", "<srs><spatialrefsys><authid>EPSG:4326</authid></spatialrefsys></srs>", false, false),
+            (project_wgs84, bad_srs, true, true),
+            (project_wgs84, "", false, false),
         ] {
             let qgs = format!(
-                r#"<qgis><projectlayers><maplayer type="annotation"><id>a</id><layername>N</layername>{srs}<items>{item}</items></maplayer></projectlayers></qgis>"#
+                r#"<qgis>{project_crs}<projectlayers><maplayer type="annotation"><id>a</id><layername>N</layername>{srs}<items>{item}</items></maplayer></projectlayers></qgis>"#
             );
             let mut s = Session::new(crate::Project::default());
             let out = s.run("project.importQgis", &json!({"text": qgs})).unwrap();
-            let coded = out["notes"].as_array().unwrap().iter().any(|n| n["layer"] == "N" && n["loss"] == drop_code);
-            assert_eq!(coded, dropped, "{srs}: {out}");
+            let note = out["notes"].as_array().unwrap().iter().find(|n| n["layer"] == "N" && n["loss"] == drop_code);
+            assert_eq!(note.is_some(), dropped, "{project_crs} {srs}: {out}");
+            if want_cant_read {
+                assert!(note.unwrap()["text"].as_str().unwrap().contains("can't read"), "{project_crs} {srs}: {out}");
+            }
+            let placed = s.map().layer_by_name("N").map_or(0, |l| l.dataset.features.len());
+            assert_eq!(placed, usize::from(!dropped), "{project_crs} {srs}: {out}");
         }
     }
 
@@ -4365,15 +4381,19 @@ mod tests {
         const ESRI_54030_WKT2: &str = r#"PROJCRS["World_Robinson",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],CONVERSION["World_Robinson",METHOD["Robinson"],PARAMETER["Longitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433]],PARAMETER["False easting",0,LENGTHUNIT["metre",1]],PARAMETER["False northing",0,LENGTHUNIT["metre",1]]],CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1]],ID["ESRI",54030]]"#;
         const ESRI_UNKNOWN_WKT1: &str = r#"PROJCS["Custom_Albers",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Albers_Conic_Equal_Area"],PARAMETER["latitude_of_origin",-32],PARAMETER["central_meridian",-60],PARAMETER["standard_parallel_1",-5],PARAMETER["standard_parallel_2",-42],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1],AUTHORITY["ESRI","999999"]]"#;
         const ESRI_SHIFTED_WKT1: &str = r#"PROJCS["South_America_Albers_Equal_Area_Conic",GEOGCS["GCS_South_American_1969",DATUM["D_South_American_1969",SPHEROID["GRS_1967_Truncated",6378160,298.25],TOWGS84[500,500,500,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["Degree",0.017453292519943295]],PROJECTION["Albers"],PARAMETER["False_Easting",0],PARAMETER["False_Northing",0],PARAMETER["central_meridian",-60],PARAMETER["Standard_Parallel_1",-5],PARAMETER["Standard_Parallel_2",-42],PARAMETER["latitude_of_origin",-32],UNIT["Meter",1],AUTHORITY["ESRI","102033"]]"#;
+        let esri_54030_shifted_lon =
+            ESRI_54030_WKT2.replace(r#"PARAMETER["Longitude of natural origin",0,"#, r#"PARAMETER["Longitude of natural origin",30,"#);
 
         assert_eq!(map_code_of_definition(ESRI_102033_WKT1).as_deref(), Some("ESRI:102033"));
         assert_eq!(map_code_of_definition(ESRI_54030_WKT2).as_deref(), Some("ESRI:54030"));
+        assert_eq!(map_code_of_definition(&esri_54030_shifted_lon), None);
         assert_eq!(map_code_of_definition(ESRI_UNKNOWN_WKT1), None);
         assert_eq!(map_code_of_definition(ESRI_SHIFTED_WKT1), None);
 
         for (label, wkt, expected_code) in [
             ("wkt1-102033", ESRI_102033_WKT1, Some("ESRI:102033")),
             ("wkt2-54030", ESRI_54030_WKT2, Some("ESRI:54030")),
+            ("wkt2-54030-lon30", esri_54030_shifted_lon.as_str(), None),
             ("unknown-esri", ESRI_UNKNOWN_WKT1, None),
             ("shifted-esri", ESRI_SHIFTED_WKT1, None),
         ] {
@@ -4394,5 +4414,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Geographic WKT whose angular unit isn't degrees (grads, radians) must not take the degrees
+    /// shortcut: its saved extent isn't treated as degrees, while a degree-based WKT still is.
+    #[test]
+    fn geographic_wkt_in_non_degree_units_skips_degrees_shortcut() {
+        const GRADS_WKT: &str = r#"GEOGCS["WGS 84 (grads)",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["grad",0.015707963267948967]]"#;
+        const RADIANS_WKT: &str = r#"GEOGCS["WGS 84 (radians)",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["radian",1]]"#;
+        const DEGREES_WKT: &str = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+
+        assert!(Geographic::of(GRADS_WKT).is_none());
+        assert!(Geographic::of(RADIANS_WKT).is_none());
+        assert!(Geographic::of(DEGREES_WKT).is_some_and(|g| g.wgs84 && g.greenwich));
+
+        let qgs = |wkt: &str| {
+            format!(
+                r#"<qgis version="3.40.0"><projectCrs><spatialrefsys><authid>USER:100030</authid><wkt>{wkt}</wkt></spatialrefsys></projectCrs><mapcanvas><extent><xmin>0</xmin><ymin>40</ymin><xmax>10</xmax><ymax>50</ymax></extent></mapcanvas><projectlayers/></qgis>"#
+            )
+        };
+
+        let mut s_grads = Session::new(crate::Project::default());
+        let out_grads = s_grads.run("project.importQgis", &json!({"text": qgs(GRADS_WKT)})).unwrap();
+        assert_eq!(s_grads.map().projection, rustgis_map::Projection::WebMercator, "{out_grads}");
+        assert!(
+            s_grads.losses_given().iter().any(|(code, _)| *code == LossCode::ApproximatedMapProjection),
+            "grads WKT should fall back from degrees shortcut: {out_grads}"
+        );
+        let grad_proj = qgis::Project { extent: Some([0.0, 40.0, 10.0, 50.0]), ..Default::default() };
+        let grad_view = saved_view(&s_grads, &grad_proj, Geographic::of(GRADS_WKT));
+        assert_ne!(grad_view, Some(Extent::new(0.0, 40.0, 10.0, 50.0)), "grads extent must not be taken as degrees: {grad_view:?}");
+
+        let mut s_deg = Session::new(crate::Project::default());
+        s_deg.run("project.importQgis", &json!({"text": qgs(DEGREES_WKT)})).unwrap();
+        let deg_view = saved_view(&s_deg, &grad_proj, Geographic::of(DEGREES_WKT));
+        assert_eq!(deg_view, Some(Extent::new(0.0, 40.0, 10.0, 50.0)));
     }
 }

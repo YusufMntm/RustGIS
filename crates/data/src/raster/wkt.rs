@@ -615,8 +615,9 @@ fn earth_code(root: &Node, code: Option<u32>) -> Option<(u32, Crs)> {
 }
 
 /// The projected ESRI code a WKT system names (`AUTHORITY["ESRI",n]` or WKT2 `ID["ESRI",n]`)
-/// when it is on the Earth, known to [`super::crs::esri_crs`] and carries no custom datum shift
-/// or axis flip that differs from that code's own. `None` for any other text.
+/// when it is on the Earth, known to [`super::crs::esri_crs`] and places points as that code's
+/// own definition does (so modified projection parameters, custom datum shifts or axis flips
+/// fall through to the custom path). `None` for any other text.
 pub fn esri_code(text: &str) -> Option<u32> {
     let text = text.trim_start_matches('\u{feff}').trim();
     if !text.contains('[') {
@@ -628,9 +629,8 @@ pub fn esri_code(text: &str) -> Option<u32> {
     }
     let code = root.child("AUTHORITY").filter(|a| a.title().eq_ignore_ascii_case("ESRI")).and_then(authority_code)?;
     let by_code = super::crs::esri_crs(code)?;
-    let files_shift = towgs84(geogcs(&root).and_then(|g| g.child("DATUM")));
-    let flipped = axis_flip(&root).ok()?.is_some();
-    if (!flipped && files_shift.is_none()) || places_as(text, by_code) { Some(code) } else { None }
+    axis_flip(&root).ok()?;
+    places_as(text, by_code).then_some(code)
 }
 
 /// A WKT1 system read from its parameters, with its note ([`read_wkt`]).
@@ -677,7 +677,7 @@ fn with_projection_note(note: Option<Note>, root: &Node, crs: Crs) -> Option<Not
 /// WKT2's `ANGLEUNIT` of the system or of its first axis (not its prime meridian's), of a bound
 /// system's source or a compound one's first part. 1 when it
 /// gives none or isn't WKT this reader parses.
-pub(crate) fn angle_unit_degrees(text: &str) -> f64 {
+pub fn angle_unit_degrees(text: &str) -> f64 {
     let Ok(mut root) = parse(text) else { return 1.0 };
     // A bound system's source, a compound one's first (horizontal) part.
     while let Some(inner) = match root.name.to_ascii_uppercase().as_str() {
@@ -691,7 +691,7 @@ pub(crate) fn angle_unit_degrees(text: &str) -> f64 {
     }
     let unit = root
         .child_of(&["UNIT", "ANGLEUNIT"])
-        .or_else(|| root.nodes().find(|n| n.name.eq_ignore_ascii_case("AXIS")).and_then(|a| a.child("ANGLEUNIT")));
+        .or_else(|| root.nodes().find(|n| n.name.eq_ignore_ascii_case("AXIS")).and_then(|a| a.child_of(&["UNIT", "ANGLEUNIT"])));
     unit.and_then(|u| u.num(0)).filter(|f| *f > 0.0).map_or(1.0, f64::to_degrees)
 }
 
@@ -5928,6 +5928,10 @@ pub(crate) mod tests {
             None
         );
         assert_eq!(esri_code(&wkt1.replace("UNIT[\"Meter\",1],", "UNIT[\"Meter\",1],AXIS[\"X\",WEST],AXIS[\"Y\",NORTH],")), None);
+        assert_eq!(
+            esri_code(&wkt2.replace(r#"PARAMETER["Longitude of natural origin",0,"#, r#"PARAMETER["Longitude of natural origin",30,"#)),
+            None
+        );
         assert_eq!(esri_code("+proj=robin +lon_0=0 +datum=WGS84 +units=m +no_defs"), None);
     }
 }
