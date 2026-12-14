@@ -13289,9 +13289,6 @@ fn resident_data_diagnostics_keep_all_rows_despite_map_filters() {
     assert_eq!(profile["fields"][0]["nulls"], 1);
     assert_eq!(profile["fields"][0]["distinct"], 3);
     assert_eq!(profile["fields"][0]["mean"], 4.0);
-    let explore = s.run("data.explore", &params).unwrap();
-    assert_eq!(explore["histograms"][0]["max"], 10.0);
-    assert_eq!(explore["histograms"][0]["counts"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).sum::<u64>(), 3);
     let expected = s.run("data.similar", &json!({"layer": id, "row": 0, "fields": ["n"], "count": 2, "select": false})).unwrap();
     assert_eq!(expected["similar"][0]["row"], 1);
     assert_eq!(expected["similar"][1]["row"], 2);
@@ -13301,7 +13298,6 @@ fn resident_data_diagnostics_keep_all_rows_despite_map_filters() {
         l.selection = vec![0];
         let mark = s.notice_mark();
         assert_eq!(s.run("data.profile", &params).unwrap(), profile);
-        assert_eq!(s.run("data.explore", &params).unwrap(), explore);
         assert_eq!(s.run("data.similar", &json!({"layer": id, "fields": ["n"], "count": 2, "select": false})).unwrap(), expected);
         assert_eq!(s.map().layer(id).unwrap().selection, vec![0]);
         assert!(

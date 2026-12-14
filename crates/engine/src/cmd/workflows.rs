@@ -129,7 +129,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"layer"?}"#),
         C::new("data.explore", "Exploratory Analysis", "Analyze › Workflows", explore).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
-            .params(r#"{"layer"?, "fields"?: [numeric fields], "bins"?: number}"#),
+            .params(r#"{"layer"?, "fields"?: [numeric fields], "bins"?: number, "selected"?: bool (only the layer's selected features; default: all)} → only the features the layer's definition query keeps, reporting definitionQuery and hiddenByQuery (and a notice when rows are left out)"#),
         C::new("data.similar", "Embeddings", "Analyze › Workflows", super::similar::run).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .read_ahead("Find Similar", true, |s, p, _| Ok(super::similar::ahead(s, p).into()))
@@ -3281,16 +3281,53 @@ pub(super) fn numeric_fields(ds: &Dataset, p: &Value) -> Result<Vec<usize>, Stri
     }
 }
 
-/// Histograms and correlations over All resident rows, independent of map filters/selection.
+/// Histograms and correlations over the rows the layer's definition query keeps (of its
+/// selection when `"selected"` is true, else of all rows), matching `table.statistics` (#4518).
 fn explore(s: &mut Session, p: &Value) -> CmdResult {
-    let ds = feature_ds(s, p)?;
+    let id = s.layer_id(p)?;
+    let selected = b(p, "selected").unwrap_or(false);
+    let l = s.map().layer(id).ok_or("no such layer")?;
+    if l.is_raster() {
+        return Err("this works on feature layers".into());
+    }
+    let ds = &l.dataset;
     let fields = numeric_fields(ds, p)?;
     if fields.is_empty() {
         return Err("the layer has no numeric fields".into());
     }
     let bins = p.get("bins").and_then(Value::as_u64).unwrap_or(10).clamp(2, 100) as usize;
-    let cols: Vec<Vec<Option<f64>>> =
-        fields.iter().map(|fi| (0..ds.features.len()).map(|r| ds.value(r, *fi).as_f64().filter(|v| v.is_finite())).collect()).collect();
+    let picked = if selected {
+        let mut rows: Vec<usize> = l.selection.iter().copied().filter(|&r| r < ds.features.len()).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    } else {
+        Vec::new()
+    };
+    let candidate_rows = if selected { picked.len() } else { ds.features.len() };
+    let (query, query_error) = match rustgis_data::rows::Query::compile(l.definition_query.as_deref(), ds) {
+        Ok(query) if query.is_filtered() => (Some(query), None),
+        Ok(_) => (None, None),
+        Err(error) => (None, Some(error)),
+    };
+    let env = rustgis_data::query::Env::default();
+    let has_query = query.is_some();
+    let mut hidden = 0usize;
+    let mut cols: Vec<Vec<Option<f64>>> = fields.iter().map(|_| Vec::new()).collect();
+    for i in 0..candidate_rows {
+        let Some(r) = (if selected { picked.get(i).copied() } else { Some(i) }) else {
+            continue;
+        };
+        if !query.as_ref().is_none_or(|q| q.matches(ds, r, &env)) {
+            hidden += 1;
+            continue;
+        }
+        for (fi, col) in fields.iter().zip(&mut cols) {
+            col.push(ds.value(r, *fi).as_f64().filter(|v| v.is_finite()));
+        }
+    }
+    let kept_rows = candidate_rows - hidden;
+    let field_names: Vec<String> = fields.iter().filter_map(|fi| ds.fields.get(*fi).map(|f| f.name.clone())).collect();
     let hist: Vec<Value> = fields
         .iter()
         .zip(&cols)
@@ -3319,9 +3356,35 @@ fn explore(s: &mut Session, p: &Value) -> CmdResult {
         (sxx > 0.0 && syy > 0.0).then(|| sxy / (sxx * syy).sqrt())
     };
     let matrix: Vec<Vec<Option<f64>>> = cols.iter().map(|a| cols.iter().map(|b| corr(a, b)).collect()).collect();
-    Ok(
-        json!({"histograms": hist, "fields": fields.iter().filter_map(|fi| ds.fields.get(*fi).map(|f| f.name.clone())).collect::<Vec<_>>(), "correlation": matrix}),
-    )
+    let layer_name = l.name.clone();
+    if let Some(error) = query_error {
+        use crate::notice_text::NoticeText;
+        let detail = NoticeText::format("{layer}: {error}", [("layer", layer_name.clone().into()), ("error", error.into())]);
+        if let Some(notice) = NoticeText::unreadable_queries(1, vec![detail]) {
+            s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+        }
+    }
+    if hidden > 0 {
+        let of = if selected { "selected feature(s)" } else { "feature(s)" };
+        let subject = match field_names.as_slice() {
+            [one] => format!("'{one}'"),
+            [a, b] => format!("'{a}', '{b}'"),
+            [a, b, c] => format!("'{a}', '{b}', '{c}'"),
+            many => format!("{} fields", many.len()),
+        };
+        s.say(rustgis_data::loss::Note::plain(format!(
+            "{layer_name}: the exploration of {subject} leaves out the {hidden} {of} its definition query hides"
+        )));
+    }
+    Ok(json!({
+        "histograms": hist,
+        "fields": field_names,
+        "correlation": matrix,
+        "selected": selected,
+        "rows": kept_rows,
+        "definitionQuery": has_query,
+        "hiddenByQuery": hidden,
+    }))
 }
 
 /// Converts text on the caller's thread for scripts and browser downloads. A streamed layer
