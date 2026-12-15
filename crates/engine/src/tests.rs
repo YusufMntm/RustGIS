@@ -47355,3 +47355,65 @@ fn accepted_upload_names_and_contents_reach_the_reader() {
         assert!(!error.contains("is required"), "{error}");
     }
 }
+
+#[test]
+fn map_effects_refuses_out_of_range_and_non_numeric_values() {
+    let mut s = Session::new(Project::default());
+    let post = |s: &Session| {
+        let fx = &s.map().view.effects;
+        (fx.brightness, fx.contrast, fx.saturation, fx.sepia)
+    };
+    // Values at both limits and inside the range are taken with no notice.
+    for (p, want) in [
+        (json!({"brightness": -100, "contrast": 100, "saturation": -100, "sepia": 0}), (-100.0, 100.0, -100.0, 0.0)),
+        (json!({"brightness": 100, "contrast": -100, "saturation": 100, "sepia": 100}), (100.0, -100.0, 100.0, 100.0)),
+        (json!({"brightness": 25.5, "contrast": -15, "saturation": 40, "sepia": 10}), (25.5, -15.0, 40.0, 10.0)),
+    ] {
+        let mark = s.notice_mark();
+        s.run("map.effects", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert_eq!(post(&s), want, "{p}");
+        assert!(s.notices_since(mark).is_empty(), "{p}: unexpected notice");
+    }
+    // null and omitted keys keep the old value; numeric text in range is accepted as raster.enhance does.
+    let mark = s.notice_mark();
+    s.run("map.effects", &json!({"brightness": null, "contrast": "12", "sepia": null})).unwrap();
+    assert_eq!(post(&s), (25.5, 12.0, 40.0, 10.0));
+    assert!(s.notices_since(mark).is_empty(), "null and valid values give no notice");
+
+    // Each key out of range, as non-numeric or non-finite text, or as another non-number is refused,
+    // and leaves the effects and undo stack unchanged.
+    let before = s.map().view.effects.clone();
+    let depth = s.undo_depth();
+    for (p, want) in [
+        (json!({"brightness": 150}), "brightness 150: brightness takes -100 to 100"),
+        (json!({"brightness": -101}), "brightness -101: brightness takes -100 to 100"),
+        (json!({"contrast": 100.5}), "contrast 100.5: contrast takes -100 to 100"),
+        (json!({"contrast": -300}), "contrast -300: contrast takes -100 to 100"),
+        (json!({"saturation": 101}), "saturation 101: saturation takes -100 to 100"),
+        (json!({"saturation": -100.1}), "saturation -100.1: saturation takes -100 to 100"),
+        (json!({"sepia": -20}), "sepia -20: sepia takes 0 to 100"),
+        (json!({"sepia": 101}), "sepia 101: sepia takes 0 to 100"),
+        (json!({"brightness": "abc"}), r#"brightness "abc": brightness takes -100 to 100"#),
+        (json!({"contrast": "high"}), r#"contrast "high": contrast takes -100 to 100"#),
+        (json!({"saturation": "abc"}), r#"saturation "abc": saturation takes -100 to 100"#),
+        (json!({"sepia": "warm"}), r#"sepia "warm": sepia takes 0 to 100"#),
+        (json!({"brightness": "150"}), r#"brightness "150": brightness takes -100 to 100"#),
+        (json!({"sepia": "-1"}), r#"sepia "-1": sepia takes 0 to 100"#),
+        (json!({"brightness": "NaN"}), r#"brightness "NaN": brightness takes -100 to 100"#),
+        (json!({"contrast": "inf"}), r#"contrast "inf": contrast takes -100 to 100"#),
+        (json!({"sepia": "-inf"}), r#"sepia "-inf": sepia takes 0 to 100"#),
+        (json!({"brightness": true}), "brightness true: brightness takes -100 to 100"),
+        (json!({"contrast": []}), "contrast []: contrast takes -100 to 100"),
+        (json!({"saturation": {}}), "saturation {}: saturation takes -100 to 100"),
+        // Checking all four keys before applying leaves earlier valid keys and other effects untouched.
+        (json!({"brightness": 50, "contrast": 20, "saturation": 10, "sepia": -20}), "sepia -20: sepia takes 0 to 100"),
+        (
+            json!({"reset": true, "weather": "fog", "vignette": true, "saturation": "abc"}),
+            r#"saturation "abc": saturation takes -100 to 100"#,
+        ),
+    ] {
+        assert_eq!(s.run("map.effects", &p).unwrap_err(), want, "{p}");
+        assert_eq!(s.map().view.effects, before, "{p}: effects must stay unchanged");
+        assert_eq!(s.undo_depth(), depth, "{p}: undo stack must stay unchanged");
+    }
+}

@@ -1113,8 +1113,9 @@ suits a light page (on the Midnight basemap the space stays dark).
 
 The View tab adds effects drawn over the map: **Illumination** (day and night shading for a time,
 with twilight), **Weather** (haze, fog, rain, snow), **Visual Effect** (vignette, edges, the stars around the globe), **Camera
-Effect** (tilt-shift blur, film grain) and **Postprocessing** (brightness, contrast, saturation,
-sepia). The **Color Vision** simulator shows the map as people with protanopia, deuteranopia,
+Effect** (tilt-shift blur, film grain) and **Postprocessing** (brightness, contrast and saturation
+from −100 to 100, and sepia from 0 to 100; in `map.effects`, values outside those ranges or not a
+number are refused, leaving the effects unchanged, and `null` keeps the current value). The **Color Vision** simulator shows the map as people with protanopia, deuteranopia,
 tritanopia or achromatopsia see it (on screen only; exports are untouched). **View › Display ›
 Graticule** (`map.graticule`) draws a graticule over the basemap; its arrow picks the type, and
 picking one shows it:
