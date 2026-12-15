@@ -2496,6 +2496,11 @@ fn field_names_arrays_join_with_commas_and_other_option_arrays_are_refused() {
         let err = prepare_job(json!({"input": "pts", "explanatory_fields": bad})).unwrap_err();
         assert!(err.contains("explanatory_fields") && err.contains("separated by commas"), "{bad}: {err}");
     }
+    // A name holding the separator would run as two fields, so it is refused, naming the rule.
+    for bad in [json!(["a,b"]), json!(["x1", "a;b"])] {
+        let err = prepare_job(json!({"input": "pts", "explanatory_fields": bad})).unwrap_err();
+        assert!(err.contains("explanatory_fields") && err.contains("separator"), "{bad}: {err}");
+    }
 
     // Arrays on non-FieldNames scalar options are refused with the parameter name.
     // Call `prepare_with` directly, as a registered GeoLibre tool does: `resolve_params` treats an

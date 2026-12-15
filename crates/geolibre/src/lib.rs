@@ -1175,7 +1175,10 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
                         // through as before.
                         option_value(raw, p.data)
                     } else {
-                        return Err(format!("{}: '{}' takes a single value, not a list", spec.name, p.name));
+                        return Err(format!(
+                            "{}: '{}' takes its value as text, not a list: give one string, with several values separated by commas where the tool takes them",
+                            spec.name, p.name
+                        ));
                     }
                 } else {
                     option_value(raw, p.data)
@@ -1222,6 +1225,13 @@ fn field_names_arg(tool: &str, name: &str, items: &[Value]) -> Result<String, St
         let Some(field) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
             return Err(err());
         };
+        // The runner splits the joined list at `,` (and inputs at `;`), so such a name would run
+        // as two fields; the UI refuses these for field names too.
+        if field.contains([',', ';']) {
+            return Err(format!(
+                "{tool}: '{name}' field '{field}' has a comma or semicolon, which the tool reads as a separator between field names"
+            ));
+        }
         names.push(field);
     }
     Ok(names.join(","))
