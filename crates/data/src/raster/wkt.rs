@@ -558,7 +558,10 @@ fn read_root(root: &Node, code: Option<u32>, text: &str) -> Result<(Crs, Option<
 /// writes for some codes approximates them away from it (Guam's projection, EPSG:3993, 1.5 cm at
 /// 0.1°) and is read back as the code; and a shift on WGS 84 itself, which a WGS 84 or Web
 /// Mercator code's file may give, is none for PROJ anywhere. Web Mercator, which has no area of
-/// use to take the centre of, is compared at 10°E 45°N.
+/// use to take the centre of, is compared at 10°E 45°N. Only [`esri_code`] reaches the
+/// `Crs::Custom` arm (`Crs::from_epsg` returns only `Epsg`, `LonLat` or `WebMercator`, so the
+/// callers in `geotiff.rs` and elsewhere in `wkt.rs` never do), comparing an ESRI system near its
+/// projection origin since ESRI codes have no EPSG area-of-use entry.
 pub(crate) fn places_as(text: &str, crs: Crs) -> bool {
     let (Ok(file), Ok(code)) = (super::crs::transformer_of_wkt(text), super::crs::not_waiting_for_grids(|| crs.transformer())) else {
         return false;
@@ -570,7 +573,15 @@ pub(crate) fn places_as(text: &str, crs: Crs) -> bool {
         // 21 km apart at 45°; at the origin they meet.
         Crs::WebMercator => Some(rustgis_geom::Coord::new(10.0, 45.0)),
         Crs::Custom(_) => code.params().map(|p| {
+            // Step 1° east of the central meridian (wrapping into [-180°, 180°)) so eastings are
+            // away from `x_0` and changes in scale factor, standard parallels or projection
+            // parameters actually separate the two points.
             let lon = (p.lon_0 + p.prime_meridian + 1.0 + 180.0).rem_euclid(360.0) - 180.0;
+            // Near the equator (including projections with `lat_0 = 0`, such as Robinson or
+            // Mercator), sample at 10°N so ellipsoid flattening and meridional scale differences
+            // show up instead of vanishing at `y_0`.
+            // Clamp other origins to ±80° so polar projections (`lat_0 = ±90°`) stay off the
+            // poles, where meridians converge and the longitude offset would collapse to zero.
             let lat = if p.lat_0.abs() < 1.0 { 10.0 } else { p.lat_0.clamp(-80.0, 80.0) };
             rustgis_geom::Coord::new(lon, lat)
         }),

@@ -736,9 +736,9 @@ A raster on another grid or coordinate system was resampled onto the output grid
 
 ### `approximated.map-projection` { #approximated.map-projection }
 
-The map couldn't take a coordinate system as its projection, such as a QGIS project's custom system that no EPSG or ESRI code names, so it is drawn in Web Mercator instead; the layers keep their own systems.
+The map couldn't take a coordinate system as its projection, such as a QGIS project's custom system that no EPSG or ESRI code names or a geographic system on another datum or prime meridian, so it is drawn in Web Mercator or in Equirectangular (plate carrée) on WGS 84 instead; the layers keep their own systems.
 
-**Where you see it:** Import QGIS Project (`project.importQgis`) when the project's coordinate system is a custom definition (a `USER:…` code with embedded WKT or PROJ) that no EPSG or ESRI code names, or one RustGIS can't read or draw a map in. Layers whose files have no coordinate system of their own still take the definition embedded for them.
+**Where you see it:** Import QGIS Project (`project.importQgis`) when the project's coordinate system is a custom definition (a `USER:…` code with embedded WKT or PROJ) that no EPSG or ESRI code names, one RustGIS can't read or draw a map in, or a geographic system on a datum other than WGS 84 or a prime meridian other than Greenwich (drawn in Equirectangular on WGS 84, with longitudes taken as from Greenwich when the meridian differs). Layers whose files have no coordinate system of their own still take the definition embedded for them.
 
 **What to do:** Set the map's projection yourself (map.projection) to an EPSG or ESRI code for the system, or for one near it.
 

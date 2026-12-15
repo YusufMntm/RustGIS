@@ -286,7 +286,12 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
             }
             Ok(()) if degrees.is_some_and(|g| !g.wgs84 || !g.greenwich) => {
                 let meridian = if degrees.is_some_and(|g| !g.greenwich) { ", its longitudes taken as from Greenwich" } else { "" };
-                report.approximated("", format!("the project's coordinate system {shown}, drawn in Equirectangular on WGS 84{meridian}"));
+                report.lost(
+                    "",
+                    NoteKind::Approximated,
+                    LossCode::ApproximatedMapProjection,
+                    format!("the project's coordinate system {shown}, drawn in Equirectangular on WGS 84{meridian}"),
+                );
                 report_crs_note(&mut report, "", "the project's coordinate system", project.crs_note.as_ref());
             }
             Ok(()) => {
