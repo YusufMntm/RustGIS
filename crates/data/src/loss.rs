@@ -237,7 +237,7 @@ loss_codes! {
         "dropped.over-limit",
         Dropped,
         "RustGIS included only part of the data because it is past a size limit.",
-        "Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it."
+        "Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it. For a label expression, shorten it to 10,000 characters or fewer, or a list of at most four entries, for example by splitting it across label classes."
     ),
     DroppedGlyph => (
         "dropped.glyph",
