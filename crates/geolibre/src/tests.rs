@@ -586,7 +586,7 @@ fn input_raster_guessed_numbers_get_their_types() {
             {"name": "output", "io_role": "output", "data_kind": "raster", "required": false, "schema": {"kind": "output"}}
         ]
     });
-    assert!(misread("ordinary_kriging", "cell_size", None, Some("number")).is_none());
+    assert!(misread("ordinary_kriging", "cell_size", Some("input"), Some("number")).is_none());
     let (spec, meta) = spec_of(&declared_number).unwrap();
     assert_eq!(spec.params.iter().find(|p| p.name == "cell_size").map(|p| (p.kind, p.required)), Some((ParamKind::Number, false)));
     let job = prepare_with(&spec, &meta, &f, &json!({"input": "pts", "cell_size": 1000})).unwrap();
@@ -598,7 +598,7 @@ fn input_raster_guessed_numbers_get_their_types() {
 
     let mut stretch_declared = stretch.clone();
     stretch_declared["params"][1] = json!({"name": "greytones", "data_kind": "number", "required": false, "schema": {"kind": "number"}});
-    assert!(misread("piecewise_contrast_stretch", "greytones", None, Some("number")).is_none());
+    assert!(misread("piecewise_contrast_stretch", "greytones", Some("input"), Some("number")).is_none());
     assert_eq!(field_of(&stretch_declared, "greytones").map(|p| p.kind), Some(ParamKind::Number));
     stretch_declared["params"][1] = json!({"name": "greytones", "data_kind": "string", "required": false, "schema": {"kind": "string"}});
     assert_eq!(field_of(&stretch_declared, "greytones").map(|p| p.kind), Some(ParamKind::Text));
