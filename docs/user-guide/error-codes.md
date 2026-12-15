@@ -72,3 +72,21 @@ A required command parameter was not supplied.
 A supplied command parameter has an unsupported type, value or size.
 
 **What to do:** Correct the parameter named in the diagnostic using the accepted type, range or choices in the command description.
+
+### `error.field-not-found` { #error.field-not-found }
+
+The requested field is not in the resolved layer or standalone table.
+
+**What to do:** Check the field name in the target data. Choose an existing field or add it before retrying.
+
+### `error.table-not-found` { #error.table-not-found }
+
+The requested standalone table is not in the current project.
+
+**What to do:** Check the table name or id in the current project. Reopen the source or choose an existing table.
+
+### `error.missing-program` { #error.missing-program }
+
+A required external program or its launch dependency could not be found when starting it.
+
+**What to do:** Check that the external program used by this operation and its runtime dependencies are installed. Check its configured program folder and PATH, then retry.

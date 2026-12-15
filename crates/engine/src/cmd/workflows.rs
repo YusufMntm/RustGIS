@@ -130,7 +130,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"layer"?}"#),
         C::new("data.explore", "Exploratory Analysis", "Analyze › Workflows", explore).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
-            .params(r#"{"layer"?, "fields"?: [numeric fields], "bins"?: number}"#),
+            .params(r#"{"layer"?, "fields"?: [numeric fields], "bins"?: number} → only the features the layer's definition query keeps, reporting rows, definitionQuery and hiddenByQuery (and a notice when rows are left out)"#),
         C::new("data.similar", "Embeddings", "Analyze › Workflows", super::similar::run).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .read_ahead("Find Similar", true, |s, p, _| Ok(super::similar::ahead(s, p).into()))
@@ -208,7 +208,6 @@ impl Input {
     }
 
     /// The layer's name, as the map has it.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn layer_name(&self) -> &str {
         &self.layer_name
     }
@@ -2250,8 +2249,10 @@ fn band_math_plan(
     Ok(Some(BandMathPlan { primary_name, primary_ref_name, primary_bands, step_extras, extras, resampling }))
 }
 
-fn same_raster_grid(a: &Raster, b: &Raster) -> bool {
-    a.width == b.width && a.height == b.height && a.transform == b.transform && a.crs == b.crs
+/// What an `approximated.resampled` notice says of `layer` resampled onto `primary`'s grid by
+/// `method` (its id: `nearest`, `bilinear`…).
+pub(crate) fn resampled_note(layer: &str, primary: &str, method: &str) -> String {
+    format!("{layer} resampled onto {primary}'s grid, {method}")
 }
 
 /// Takes band `band` out of `projected` (made by `warp::project_values` onto `Grid::of(primary)`,
@@ -2350,12 +2351,12 @@ fn load_band_math_extras(
             .and_then(Option::as_ref)
             .ok_or_else(|| format!("step output '{}' is no longer available", se.id))?
             .clone();
-        let same = same_raster_grid(&raster, src);
+        let same = rasterops::same_grid(&raster, src);
         loaded.push((ResampledSource::Step(se.step), se.id.clone(), ExtraSource::Step(raster), vec![0], same));
     }
     for layer in &plan.extras {
         let read = layer.input.read()?;
-        let same = same_raster_grid(&read, src);
+        let same = rasterops::same_grid(&read, src);
         loaded.push((
             ResampledSource::Layer(layer.input.layer_id),
             layer.input.layer_name.clone(),
@@ -3840,16 +3841,41 @@ pub(super) fn numeric_fields(ds: &Dataset, p: &Value) -> Result<Vec<usize>, Stri
     }
 }
 
-/// Histograms and correlations over All resident rows, independent of map filters/selection.
+/// Histograms and correlations over the rows the layer's definition query keeps (#4518), read
+/// through `Layer::query_rows` as the map reads them. On a layer that holds all its rows this
+/// matches `table.statistics`; on a windowed layer a query on `@row_number` counts from the
+/// window's source offset here, as on the map, while `table.statistics` counts resident rows.
 fn explore(s: &mut Session, p: &Value) -> CmdResult {
-    let ds = feature_ds(s, p)?;
+    let id = s.layer_id(p)?;
+    let l = s.map().layer(id).ok_or("no such layer")?;
+    if l.is_raster() {
+        return Err("this works on feature layers".into());
+    }
+    let ds = &l.dataset;
     let fields = numeric_fields(ds, p)?;
     if fields.is_empty() {
         return Err("the layer has no numeric fields".into());
     }
     let bins = p.get("bins").and_then(Value::as_u64).unwrap_or(10).clamp(2, 100) as usize;
-    let cols: Vec<Vec<Option<f64>>> =
-        fields.iter().map(|fi| (0..ds.features.len()).map(|r| ds.value(r, *fi).as_f64().filter(|v| v.is_finite())).collect()).collect();
+    let total_rows = ds.features.len();
+    let (has_query, query_error) = match rustgis_data::rows::Query::compile(l.definition_query.as_deref(), ds) {
+        Ok(query) => (query.is_filtered(), None),
+        Err(error) => (false, Some(error)),
+    };
+    let kept = if has_query { l.query_rows(ds) } else { None };
+    let mut hidden = 0usize;
+    let mut cols: Vec<Vec<Option<f64>>> = fields.iter().map(|_| Vec::new()).collect();
+    for r in 0..total_rows {
+        if !kept.as_deref().is_none_or(|k| k.get(r).copied().unwrap_or(false)) {
+            hidden += 1;
+            continue;
+        }
+        for (fi, col) in fields.iter().zip(&mut cols) {
+            col.push(ds.value(r, *fi).as_f64().filter(|v| v.is_finite()));
+        }
+    }
+    let kept_rows = total_rows.saturating_sub(hidden);
+    let field_names: Vec<String> = fields.iter().filter_map(|fi| ds.fields.get(*fi).map(|f| f.name.clone())).collect();
     let hist: Vec<Value> = fields
         .iter()
         .zip(&cols)
@@ -3878,9 +3904,43 @@ fn explore(s: &mut Session, p: &Value) -> CmdResult {
         (sxx > 0.0 && syy > 0.0).then(|| sxy / (sxx * syy).sqrt())
     };
     let matrix: Vec<Vec<Option<f64>>> = cols.iter().map(|a| cols.iter().map(|b| corr(a, b)).collect()).collect();
-    Ok(
-        json!({"histograms": hist, "fields": fields.iter().filter_map(|fi| ds.fields.get(*fi).map(|f| f.name.clone())).collect::<Vec<_>>(), "correlation": matrix}),
-    )
+    let layer_name = l.name.clone();
+    if let Some(error) = query_error {
+        use crate::notice_text::NoticeText;
+        let detail = NoticeText::format("{layer}: {error}", [("layer", layer_name.clone().into()), ("error", error.into())]);
+        if let Some(notice) = NoticeText::unreadable_queries(1, vec![detail]) {
+            s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+        }
+    }
+    if hidden > 0 {
+        use crate::notice_text::NoticeText;
+        let (template, fields_arg) = if field_names.len() <= 3 {
+            (
+                "{layer}: the exploration of {fields} leaves out the {count} feature(s) its definition query hides",
+                field_names.iter().map(|name| format!("'{name}'")).collect::<Vec<_>>().join(", "),
+            )
+        } else {
+            (
+                "{layer}: the exploration of {fields} fields leaves out the {count} feature(s) its definition query hides",
+                field_names.len().to_string(),
+            )
+        };
+        s.notify_text(
+            NoticeText::format(
+                template,
+                [("layer", layer_name.into()), ("fields", fields_arg.into()), ("count", hidden.to_string().into())],
+            ),
+            false,
+        );
+    }
+    Ok(json!({
+        "histograms": hist,
+        "fields": field_names,
+        "correlation": matrix,
+        "rows": kept_rows,
+        "definitionQuery": has_query,
+        "hiddenByQuery": hidden,
+    }))
 }
 
 /// Converts text on the caller's thread for scripts and browser downloads. A streamed layer
