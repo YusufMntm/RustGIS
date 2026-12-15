@@ -401,7 +401,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
+ "js-sys",
  "num-traits",
+ "wasm-bindgen",
  "windows-link",
 ]
 
@@ -1851,6 +1853,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lzma-rust2"
+version = "0.26.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
+
+[[package]]
 name = "md-5"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2613,7 +2621,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-analysis"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "a5",
  "geo",
@@ -2624,11 +2632,12 @@ dependencies = [
  "s2",
  "serde",
  "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]
 name = "rustgis-data"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2637,6 +2646,8 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "flatgeobuf",
+ "foldhash 0.2.0",
+ "futures-core",
  "geo",
  "geozero",
  "i_overlay 9.2.1",
@@ -2660,6 +2671,7 @@ dependencies = [
  "ruzstd",
  "serde",
  "serde_json",
+ "sevenz-rust2",
  "sha2 0.11.1",
  "shapefile",
  "sysinfo",
@@ -2682,7 +2694,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-engine"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
@@ -2717,7 +2729,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-geom"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "geographiclib-rs",
  "serde",
@@ -2725,9 +2737,10 @@ dependencies = [
 
 [[package]]
 name = "rustgis-map"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base64 0.23.1",
+ "chrono",
  "roxmltree",
  "rustgis-data",
  "rustgis-geom",
@@ -2739,7 +2752,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-plugins"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base64 0.23.1",
  "log",
@@ -2757,7 +2770,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-render"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "ab_glyph",
  "base64 0.23.1",
@@ -2785,7 +2798,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-tiles"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base64 0.23.1",
  "brotli-decompressor",
@@ -3062,6 +3075,18 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "sevenz-rust2"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ab5b2612d7dfdab380507d98c3264f332cd4a4a125de4d853f258c455acdbd0"
+dependencies = [
+ "crc32fast",
+ "js-sys",
+ "lzma-rust2",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -3363,9 +3388,8 @@ dependencies = [
 
 [[package]]
 name = "terrio-crs"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c88b2823724bc5e77166815a6c088796defb98f24f51580ddd7244578dab65e"
+version = "0.4.0"
+source = "git+https://github.com/opengeos/terrio?rev=a9ff7e1e00a3f169000a730d3adcfb74ceefdd2a#a9ff7e1e00a3f169000a730d3adcfb74ceefdd2a"
 dependencies = [
  "geographiclib-rs",
  "libc",

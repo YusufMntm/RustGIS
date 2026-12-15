@@ -794,11 +794,19 @@ each read is held to its command's own limits: a summary's outputs to 8 million 
 trend's pairs of dates to 50 million, refused once its cube is found, before its slices are read;
 and a categorical summary's classes, met as each slice is placed, to 8 million cells × classes for
 frequency and 16 million for the others. Past one, the read fails, saying to take a smaller area,
-a coarser cell size or fewer dates. The summaries read or landed are also held together to 512 MB,
+a coarser cell size or fewer dates. In the web app each of the read's requests (a search page, a
+file's header or window) is also given up when nothing comes in for 30 seconds (for the answer of
+NASA's Harmony, which makes its file first, 3 minutes), and held to 5 minutes in all from when it is sent, however steadily its answer comes in: the reads take one turn
+there, and a server that answers slowly would otherwise hold every other summary back. Past
+either, the read fails, naming the file and the limit, keeps nothing of what came in, and the next
+summary starts. The summaries read or landed are also held together to 512 MB,
 each counted at the most its command can make (a trend's four outputs at its cap count for about
 254 MB, a summary's for 61 MB): a call that would take them past it is refused, saying to run the
 plugin commands waiting for their summaries first, which adds their layers and lets them go. A project opened meanwhile stops the reads of the one before. A cube of layers, bands or a Zarr store is read in the call, as before, and
-`rustgis-cli`, a script or a task waits for the read.
+`rustgis-cli`, a script or a task waits for the read. In the web app a call made directly (Command
+Search, a script, the assistant) answers `{"pending": true, "summary": n}` instead and its layers
+are added once read ([In the web app](user-guide/analysis.md#trend-analysis)); those reads take
+their turns with the plugins' and count toward the same limits of 4 and 512 MB.
 
 While a command waits the window answers, so the user can work and the project can change. The
 status bar says the command is running, and asking for it again with the same parameters does
@@ -911,6 +919,10 @@ out of bounds or of the wrong type (`null` too) is an error, never clamped. They
   counts against the limit: a longer one is an error. A range that runs past the file's end answers
   the octets up to it (one that starts past it is the server's error, usually 416). A server that answers the whole file instead is refused ("the server doesn't answer
   byte-range requests"), unless the whole file fits a range from the start or the tail asked for.
+  A partial answer (206) that holds more octets than were asked for is refused too, and so is one whose
+  `Content-Range` names other octets, or more than it holds (on the desktop, and in the web app where the
+  server's CORS rules expose that header). One that is the whole file isn't held to what it decodes
+  to: stored gzipped, that is another length, so it can answer more octets than were asked for.
   Each range is kept on its own. In the web app the server must allow the `Range` header (CORS).
 - `"encoding": "base64"` answers `{"url", "bytes"}`: the octets in standard padded base64,
   instead of `text`. Use it for a binary file, or for a range that may cut a UTF-8 character in

@@ -54,7 +54,7 @@ pub fn commands() -> Vec<C> {
         C::new("map.exportOrbit", "Export Orbit", "View › Scene", |s, p| super::exports::write_here(s, p, "map.exportOrbit")).inputs(orbit_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .export("Export Orbit", orbit_work)
             .view()
-            .params(r#"{"path": "*.gif" | "*.zip" (PNG frames), "frames"?: 1 to 2000 (default 60), "turn"?: degrees the bearing turns by over the frames (default 360, once round; negative turns the other way), "width"?, "height"?: points, 64 to 4096 (default 640 × 400), "dpi"?: 48 to 600 (default 96), "speed"?: milliseconds a GIF frame shows for (default 50; a GIF keeps it to the hundredth of a second)}"#),
+            .params(r#"{"path": "*.gif" | "*.zip" (PNG frames), "frames"?: 1 to 2000 (default 60), "turn"?: degrees the bearing turns by over the frames (default 360, once round; negative turns the other way), "width"?, "height"?: points (pixels at 96 dpi), 64 to 4096 (default 640 × 400), "dpi"?: 48 to 600 (default 96), "speed"?: milliseconds a GIF frame shows for (default 50; a GIF keeps it to the hundredth of a second)}"#),
         C::new("map.exportBlock", "Export Block", "View › Scene", |s, p| super::exports::write_here(s, p, "map.exportBlock")).inputs(orbit_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .export("Export Block", super::block_model::export_work)
             .view()
@@ -271,6 +271,14 @@ pub(crate) fn orbit_work(s: &Session, p: &Value) -> Result<super::exports::Work,
     let n = frames as usize;
     let (mut map, view_size) = (s.map().detached(), s.view_size);
     let start = map.camera.bearing;
+    // Its frames turn but keep their scale: all hold as much of the view (#4600).
+    let middle = super::share::middle_only(
+        "The orbit",
+        &format!("{w:.0} × {h:.0} frames"),
+        "they show",
+        super::share::view_held(map.camera, view_size, Some(w), Some(h)),
+        false,
+    );
     Ok(Box::new(move || {
         let mut shadows = Vec::new();
         let written = (|| {
@@ -283,6 +291,7 @@ pub(crate) fn orbit_work(s: &Session, p: &Value) -> Result<super::exports::Work,
             let bytes = made?;
             // What the frames said of their cast shadows, once for the export.
             shadows = super::share::shadow_warnings("The orbit", said);
+            shadows.extend(middle);
             rustgis_data::io::write_atomic(std::path::Path::new(&path), &bytes).map_err(|e| format!("{path}: {e}"))?;
             Ok(json!({"path": path, "frames": n, "turn": turn, "bytes": bytes.len()}))
         })();
@@ -626,11 +635,16 @@ fn terrain(s: &mut Session, p: &Value) -> CmdResult {
         Some(Value::Object(w)) => Some(Some(terrain_water(s, w)?)),
         Some(_) => return Err(format!("water is an object ({}), or false to take it off", WATER_KEYS.join(", "))),
     };
-    let exaggeration = match p.get("exaggeration").filter(|v| !v.is_null()) {
+    let (exaggeration, clamped_exaggeration) = match p.get("exaggeration").filter(|v| !v.is_null()) {
         Some(_) => {
-            Some(f(p, "exaggeration").filter(|v| v.is_finite()).ok_or("exaggeration must be a number")?.clamp(0.0, MAX_EXAGGERATION))
+            let given = f(p, "exaggeration").filter(|v| v.is_finite()).ok_or("exaggeration must be a number")?;
+            let clamped = given.clamp(0.0, MAX_EXAGGERATION);
+            // Stores +0.0 for a given -0.0. They compare equal, so the notice check below ignores the sign.
+            let kept = if clamped == 0.0 { 0.0 } else { clamped };
+            let clamped_note = (kept != given).then_some((given, kept));
+            (Some(kept), clamped_note)
         }
-        None => None,
+        None => (None, None),
     };
     let source = match (super::given_layer_name(s.map(), p, "layer")?, ps(p, "tiles")) {
         (Some(_), Some(_)) => return Err("give a layer or tiles, not both".into()),
@@ -948,6 +962,20 @@ fn terrain(s: &mut Session, p: &Value) -> CmdResult {
     let water_layer = t.water.as_ref().filter(|_| water.is_some()).map(|w| w.layer.clone());
     let t_bed = t.block.as_ref().and_then(|b| b.water.as_ref()).and_then(|w| w.bed.clone());
     m.view.terrain = Some(t);
+    if let Some((asked, drawn)) = clamped_exaggeration {
+        let key = if asked > MAX_EXAGGERATION {
+            "Terrain: exaggeration {asked} is above the most the terrain takes (0 to {max}): drawn at {drawn}"
+        } else {
+            "Terrain: exaggeration {asked} is below the least the terrain takes (0 to {max}): drawn at {drawn}"
+        };
+        s.notify_text(
+            crate::notice_text::NoticeText::format(
+                key,
+                [("asked", asked.to_string().into()), ("max", MAX_EXAGGERATION.to_string().into()), ("drawn", drawn.to_string().into())],
+            ),
+            false,
+        );
+    }
     // A polygon block's outline simplified past a third of the finest mesh cell, or short of its
     // smallest rings, to stay under 65 535 sides: said, with how far.
     for said in outline.iter().flat_map(|(layer, o)| outline_simplified(layer, o, "block")) {
