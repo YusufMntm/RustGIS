@@ -398,7 +398,7 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
     note_texts_under_layers_above(&drawn, &mut report);
     add_groups(s, &project, &came_in, &mut report);
     add_relations(s, &project, &came_in, &mut report);
-    go_to_view(s, &project, degrees);
+    go_to_view(s, &project, degrees, projected);
     add_bookmarks(s, &project, &mut report);
     let layouts = add_layouts(s, &mut project, dir.as_deref(), &came_in, &mut pictures, &mut report, !on_copy)?;
     let notes: Vec<Value> = report.notes.iter().map(note_json).collect();
@@ -653,7 +653,8 @@ fn add_styled_layer(
             }
             // For sources that have no CRS of their own (an ASCII grid or Shapefile with no `.prj`
             // beside it, or a DXF), use the layer's embedded CRS from `maplayer/srs/spatialrefsys`.
-            // Never override a real `.prj` sidecar.
+            // Never override a real `.prj` sidecar on an ASCII grid or Shapefile; DXF is exempt
+            // because the DXF reader never reads a `.prj` sidecar.
             let file_path = std::path::Path::new(path);
             let is_ascii = rustgis_data::raster::is_ascii_name(path);
             let is_shp = path.to_ascii_lowercase().ends_with(".shp");
@@ -2487,10 +2488,11 @@ pub(crate) fn web_settings(s: &mut Session, added: &Value, before: Option<u32>, 
     }
 }
 
-/// Goes to the project's saved view, or to its layers when that view shows none of them.
-fn go_to_view(s: &mut Session, project: &qgis::Project, degrees: Option<Geographic>) {
+/// Goes to the project's saved view, or to its layers when that view shows none of them or cannot
+/// be read in the map's projection.
+fn go_to_view(s: &mut Session, project: &qgis::Project, degrees: Option<Geographic>, projected: bool) {
     let data = s.map().full_extent();
-    let saved = saved_view(s, project, degrees);
+    let saved = if projected || degrees.is_some() { saved_view(s, project, degrees) } else { None };
     let target = match saved {
         Some(e) if !e.is_empty() && (data.is_empty() || e.intersects(&data)) => e,
         _ => data,
@@ -4423,6 +4425,11 @@ mod tests {
 
     /// Geographic WKT whose angular unit isn't degrees (grads, radians) must not take the degrees
     /// shortcut: its saved extent isn't treated as degrees, while a degree-based WKT still is.
+    /// The same view, up to the rounding of a projection round trip.
+    fn same_view(a: &rustgis_map::Camera, b: &rustgis_map::Camera) -> bool {
+        (a.center.x - b.center.x).abs() < 1e-6 && (a.center.y - b.center.y).abs() < 1e-6 && a.res == b.res
+    }
+
     #[test]
     fn geographic_wkt_in_non_degree_units_skips_degrees_shortcut() {
         const GRADS_WKT: &str = r#"GEOGCS["WGS 84 (grads)",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["grad",0.015707963267948967]]"#;
@@ -4446,13 +4453,179 @@ mod tests {
             s_grads.losses_given().iter().any(|(code, _)| *code == LossCode::ApproximatedMapProjection),
             "grads WKT should fall back from degrees shortcut: {out_grads}"
         );
-        let grad_proj = qgis::Project { extent: Some([0.0, 40.0, 10.0, 50.0]), ..Default::default() };
-        let grad_view = saved_view(&s_grads, &grad_proj, Geographic::of(GRADS_WKT));
-        assert_ne!(grad_view, Some(Extent::new(0.0, 40.0, 10.0, 50.0)), "grads extent must not be taken as degrees: {grad_view:?}");
+        // Saved view is not used when the project's system falls back (no layers -> default camera).
+        assert!(
+            same_view(&s_grads.map().camera, &Session::new(crate::Project::default()).map().camera),
+            "grads saved view must not be applied when the map falls back to Web Mercator"
+        );
 
         let mut s_deg = Session::new(crate::Project::default());
         s_deg.run("project.importQgis", &json!({"text": qgs(DEGREES_WKT)})).unwrap();
-        let deg_view = saved_view(&s_deg, &grad_proj, Geographic::of(DEGREES_WKT));
+        assert_eq!(s_deg.map().projection, rustgis_map::Projection::Custom("equirectangular".to_string()));
+        let deg_proj = qgis::Project { extent: Some([0.0, 40.0, 10.0, 50.0]), ..Default::default() };
+        let deg_view = saved_view(&s_deg, &deg_proj, Geographic::of(DEGREES_WKT));
         assert_eq!(deg_view, Some(Extent::new(0.0, 40.0, 10.0, 50.0)));
+        let center = s_deg.map().to_lonlat(s_deg.map().camera.center).unwrap();
+        assert!((center.x - 5.0).abs() < 0.5 && (center.y - 45.0).abs() < 0.5, "degree saved view should centre near (5, 45): {center:?}");
+    }
+
+    /// When a QGIS project's CRS falls back to Web Mercator (custom definition no code names, or
+    /// an unreadable definition), its `mapcanvas` extent is in project coordinates and must not be
+    /// interpreted as Web Mercator metres: the view falls back to the layers' extent (or the
+    /// default camera when there are no layers).
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn qgis_import_skips_saved_view_when_project_crs_falls_back() {
+        const PULKOVO_WKT: &str = r#"PROJCS["Pulkovo 1942 / Custom GK7",GEOGCS["Pulkovo 1942",DATUM["Pulkovo_1942",SPHEROID["Krassowsky 1940",6378245,298.3],TOWGS84[23.57,-140.95,-79.8,0,0.35,0.79,-0.22]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",39],PARAMETER["scale_factor",1],PARAMETER["false_easting",7500000],PARAMETER["false_northing",-1000000],UNIT["metre",1]]"#;
+
+        let dir = std::env::temp_dir().join(format!("rustgis-qgis-fallback-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Layer spanning [35°E..75°E, 45°N..56°N] (centred at 55°E, 50.5°N). Its extent overlaps
+        // (~67.4°E, ~48.0°N), which is where the Pulkovo GK7 mapcanvas box [7.5e6, 6.095e6]..
+        // [7.51e6, 6.105e6] would wrongly land if read as Web Mercator metres.
+        std::fs::write(
+            dir.join("region.geojson"),
+            r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[35,45],[75,45],[75,56],[35,56],[35,45]]]},"properties":{"name":"Region"}}]}"#,
+        )
+        .unwrap();
+
+        let extent_xml =
+            "<mapcanvas><extent><xmin>7500000</xmin><ymin>6095000</ymin><xmax>7510000</xmax><ymax>6105000</ymax></extent></mapcanvas>";
+        let layer_xml = r#"<projectlayers><maplayer type="vector"><id>r1</id><layername>Region</layername><provider>ogr</provider><datasource>./region.geojson</datasource></maplayer></projectlayers>"#;
+
+        let custom_srs = format!("<spatialrefsys><authid>USER:100001</authid><wkt>{PULKOVO_WKT}</wkt></spatialrefsys>");
+        let invalid_srs = "<spatialrefsys><authid>USER:100009</authid><wkt>not valid wkt</wkt></spatialrefsys>";
+
+        for (label, srs) in [("custom-fallback", custom_srs.as_str()), ("crs-error-fallback", invalid_srs)] {
+            let qgs = format!(r#"<qgis version="3.40.0"><projectCrs>{srs}</projectCrs>{extent_xml}{layer_xml}</qgis>"#);
+            let mut s = Session::new(crate::Project::default());
+            let out = s.run("project.importQgis", &json!({"text": qgs, "dir": dir.display().to_string()})).unwrap();
+            assert_eq!(out["layers"], json!(["Region"]), "{label}: {out}");
+            assert_eq!(s.map().projection, rustgis_map::Projection::WebMercator, "{label}: {out}");
+            assert!(
+                s.losses_given().iter().any(|(code, _)| *code == LossCode::ApproximatedMapProjection),
+                "{label}: expected ApproximatedMapProjection: {out}"
+            );
+            let imported_camera = s.map().camera;
+            let center = s.map().to_lonlat(imported_camera.center).unwrap();
+            assert!(
+                (center.x - 55.0).abs() < 0.5 && (center.y - 50.5).abs() < 1.0,
+                "{label}: view should fall back to layers (~55E, 50.5N), not saved extent in Web Mercator: {center:?}"
+            );
+            let full = s.map().full_extent();
+            s.zoom_to(&full);
+            assert_eq!(imported_camera, s.map().camera, "{label}: camera should match full layer extent");
+
+            // With no layers, the saved extent is still skipped (camera stays at default).
+            let qgs_empty = format!(r#"<qgis version="3.40.0"><projectCrs>{srs}</projectCrs>{extent_xml}<projectlayers/></qgis>"#);
+            let mut s_empty = Session::new(crate::Project::default());
+            s_empty.run("project.importQgis", &json!({"text": qgs_empty})).unwrap();
+            assert!(
+                same_view(&s_empty.map().camera, &Session::new(crate::Project::default()).map().camera),
+                "{label} (empty): camera should stay default"
+            );
+        }
+
+        // Control: when the project CRS actually is Web Mercator, the same saved extent IS used
+        // (confirming it intersects the layer and would have hijacked the view above).
+        let qgs_merc = format!(
+            r#"<qgis version="3.40.0"><projectCrs><spatialrefsys><authid>EPSG:3857</authid></spatialrefsys></projectCrs>{extent_xml}{layer_xml}</qgis>"#
+        );
+        let mut s_merc = Session::new(crate::Project::default());
+        s_merc.run("project.importQgis", &json!({"text": qgs_merc, "dir": dir.display().to_string()})).unwrap();
+        let merc_center = s_merc.map().to_lonlat(s_merc.map().camera.center).unwrap();
+        assert!(
+            (merc_center.x - 67.42).abs() < 0.2 && (merc_center.y - 47.97).abs() < 0.2,
+            "EPSG:3857 project should use saved extent near (67.4E, 48.0N): {merc_center:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Shapefiles without a `.prj` sidecar take the layer's embedded CRS definition from
+    /// `maplayer/srs/spatialrefsys`, reporting exactly one `approximated.datum` note when
+    /// `TOWGS84` is absent and none when `TOWGS84` is present; a Shapefile with its own `.prj`
+    /// keeps that sidecar CRS instead of taking the embedded one.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn qgis_import_uses_embedded_crs_for_shapefile_without_prj() {
+        use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
+
+        const PULKOVO_WKT: &str = r#"PROJCS["Pulkovo 1942 / Custom GK7",GEOGCS["Pulkovo 1942",DATUM["Pulkovo_1942",SPHEROID["Krassowsky 1940",6378245,298.3],TOWGS84[23.57,-140.95,-79.8,0,0.35,0.79,-0.22]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",39],PARAMETER["scale_factor",1],PARAMETER["false_easting",7500000],PARAMETER["false_northing",-1000000],UNIT["metre",1]]"#;
+        const UNSHIFTED_WKT: &str = r#"PROJCS["Custom Krass Unshifted",GEOGCS["Custom",DATUM["Custom_Unshifted",SPHEROID["Krassowsky 1940",6378245,298.3]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",39],PARAMETER["scale_factor",1],PARAMETER["false_easting",7500000],PARAMETER["false_northing",-1000000],UNIT["metre",1]]"#;
+
+        let dir = std::env::temp_dir().join(format!("rustgis-qgis-shp-crs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let pulkovo_crs = rustgis_data::raster::Crs::parse(PULKOVO_WKT).unwrap();
+        let pulkovo_pt = rustgis_data::raster::Crs::LonLat.to(pulkovo_crs).unwrap().point(Coord::new(39.0, 55.0)).unwrap();
+
+        // Shapefile 1: no `.prj` sidecar, coordinates in Pulkovo 1942 / GK7 metres near 39°E, 55°N.
+        let shp_no_prj = dir.join("sites_custom.shp");
+        let mut ds_custom = Dataset::new("sites_custom", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds_custom.push(Some(Geometry::Point(pulkovo_pt)), vec![Attr::Text("A".into())]);
+        rustgis_data::io::write_path(&ds_custom, &shp_no_prj).unwrap();
+        let _ = std::fs::remove_file(shp_no_prj.with_extension("prj"));
+        assert!(!rustgis_data::raster::has_prj(&shp_no_prj));
+
+        // Shapefile 2: has its own `.prj` sidecar (EPSG:32637, UTM 37N) near 39°E, 55°N.
+        let shp_with_prj = dir.join("sites_utm.shp");
+        let mut ds_utm = Dataset::new("sites_utm", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds_utm.push(Some(Geometry::Point(Coord::new(39.0, 55.0))), vec![Attr::Text("B".into())]);
+        rustgis_data::io::write_path_in(&ds_utm, &shp_with_prj, rustgis_data::raster::Crs::Epsg(32637)).unwrap();
+        assert!(rustgis_data::raster::has_prj(&shp_with_prj));
+
+        let build_qgs = |shp_rel: &str, wkt: &str| {
+            format!(
+                r#"<qgis version="3.40.0"><projectlayers><maplayer type="vector"><id>s1</id><layername>Sites</layername><provider>ogr</provider>
+                <datasource>{shp_rel}</datasource><srs><spatialrefsys><wkt>{wkt}</wkt><authid>USER:100014</authid></spatialrefsys></srs></maplayer></projectlayers></qgis>"#
+            )
+        };
+
+        // 1 & 2. Shapefile without `.prj`: unshifted WKT emits exactly one `approximated.datum`
+        //        note; WKT with `TOWGS84` emits none.
+        for (label, wkt, datum_noted) in [("unshifted", UNSHIFTED_WKT, true), ("shifted", PULKOVO_WKT, false)] {
+            let mut s = Session::new(crate::Project::default());
+            let out = s
+                .run("project.importQgis", &json!({"text": build_qgs("./sites_custom.shp", wkt), "dir": dir.display().to_string()}))
+                .unwrap();
+            assert_eq!(out["layers"], json!(["Sites"]), "{label}: {out}");
+            let datum = s.losses_given().iter().filter(|(code, _)| *code == LossCode::ApproximatedDatum).count();
+            assert_eq!(datum, usize::from(datum_noted), "{label}: {:?}", s.losses_given());
+            let datum_notes = out["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|n| n["layer"] == "Sites" && n["loss"] == LossCode::ApproximatedDatum.spec().id)
+                .count();
+            assert_eq!(datum_notes, usize::from(datum_noted), "{label}: {out}");
+            let layer = s.map().layer_by_name("Sites").expect("Sites loaded");
+            assert!(matches!(layer.dataset.crs, Some(rustgis_data::raster::Crs::Custom(_))), "{label}: {:?}", layer.dataset.crs);
+            let ext = layer.extent();
+            assert!((ext.min_x - 39.0).abs() < 0.05 && (ext.min_y - 55.0).abs() < 0.05, "{label}: expected near (39E, 55N): {ext:?}");
+        }
+
+        // 3. Shapefile WITH its own `.prj` keeps its `.prj` system (EPSG:32637) and ignores the
+        //    embedded WKT, emitting no `approximated.datum` note.
+        let mut s_prj = Session::new(crate::Project::default());
+        let out_prj = s_prj
+            .run("project.importQgis", &json!({"text": build_qgs("./sites_utm.shp", UNSHIFTED_WKT), "dir": dir.display().to_string()}))
+            .unwrap();
+        assert_eq!(out_prj["layers"], json!(["Sites"]), "{out_prj}");
+        assert!(out_prj["notes"].as_array().unwrap().is_empty(), "expected no notes when .prj is kept: {out_prj}");
+        assert!(
+            !s_prj.losses_given().iter().any(|(code, _)| *code == LossCode::ApproximatedDatum),
+            "kept .prj must not emit ApproximatedDatum: {:?}",
+            s_prj.losses_given()
+        );
+        let utm_layer = s_prj.map().layer_by_name("Sites").expect("Sites loaded");
+        assert_eq!(utm_layer.dataset.crs, Some(rustgis_data::raster::Crs::Epsg(32637)));
+        let utm_ext = utm_layer.extent();
+        assert!((utm_ext.min_x - 39.0).abs() < 0.05 && (utm_ext.min_y - 55.0).abs() < 0.05, "expected near (39E, 55N): {utm_ext:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

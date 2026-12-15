@@ -339,7 +339,8 @@ map in Web Mercator, with an
 [`approximated.map-projection`](loss-codes.md#approximated.map-projection) notice. For sources
 without a coordinate system of their own (such as an ASCII grid or Shapefile without a `.prj`
 file, or a DXF), the layer's embedded definition supplies the source coordinate system without
-overriding a standalone `.prj`. A project in degrees (EPSG:4326 and other supported
+overriding a standalone `.prj` on an ASCII grid or Shapefile (the DXF reader never reads a `.prj`
+sidecar, so DXF always takes the layer's definition). A project in degrees (EPSG:4326 and other supported
 longitude/latitude systems) opens in the Equirectangular projection, the plate carrée QGIS draws
 it in; a map QGIS turned keeps its rotation. The project's bookmarks come in at their places (from
 the coordinate system each was saved in), turned as QGIS turns them; their groups are noted. Its
