@@ -2072,7 +2072,10 @@ fn normalize_proj4(p: &str) -> Option<String> {
 
 /// Resolves a `<spatialrefsys>` element (or an element containing one):
 /// 1. `<authid>` when it is a known authority code (`EPSG:…`, `ESRI:…`, `OGC:CRS84`);
-/// 2. `<wkt>` (preferred) via [`rustgis_data::raster::wkt::read_wkt`];
+/// 2. `<wkt>` (preferred) via [`rustgis_data::raster::wkt::read_wkt`]. A WKT whose root names an
+///    EPSG authority is read as that code, the rule `read_wkt` keeps for every caller (GeoTIFF,
+///    `.prj`). QGIS normally gives a modified system a `USER:` authid and no EPSG authority, so the
+///    parameters are not checked against the code again here, as they are for an ESRI code;
 /// 3. `<proj4>` via [`rustgis_data::raster::Crs::parse`].
 ///
 /// Returns `None` when no `<spatialrefsys>` exists or all of `<authid>`, `<wkt>`, `<proj4>` are

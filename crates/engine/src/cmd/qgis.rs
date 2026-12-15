@@ -4441,7 +4441,7 @@ mod tests {
     #[test]
     fn geographic_wkt_with_paris_meridian_is_not_greenwich() {
         const PARIS_WKT: &str = r#"GEOGCS["NTF (Paris)",DATUM["Nouvelle_Triangulation_Francaise_Paris",SPHEROID["Clarke 1880 (IGN)",6378249.2,293.4660212936269]],PRIMEM["Paris",2.33722917],UNIT["degree",0.0174532925199433]]"#;
-        assert!(Geographic::of(PARIS_WKT).is_none_or(|g| !g.greenwich));
+        assert!(Geographic::of(PARIS_WKT).is_some_and(|g| !g.greenwich));
     }
 
     /// Geographic WKT whose angular unit isn't degrees (grads, radians) must not take the degrees

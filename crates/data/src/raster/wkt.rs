@@ -640,7 +640,9 @@ pub fn esri_code(text: &str) -> Option<u32> {
     }
     let code = root.child("AUTHORITY").filter(|a| a.title().eq_ignore_ascii_case("ESRI")).and_then(authority_code)?;
     let by_code = super::crs::esri_crs(code)?;
-    axis_flip(&root).ok()?;
+    if axis_flip(&root).ok()?.is_some() {
+        return None;
+    }
     places_as(text, by_code).then_some(code)
 }
 
