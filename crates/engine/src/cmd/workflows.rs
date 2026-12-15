@@ -2210,6 +2210,7 @@ fn band_math_plan(
     declared_ids: &[DeclaredStepId<'_>],
     current_step: usize,
     in_chain: bool,
+    bound_targets: Option<&(Vec<(u32, u64)>, Vec<String>)>,
 ) -> Result<Option<BandMathPlan>, String> {
     if ps(p, "function") != Some("bandMath") {
         return Ok(None);
@@ -2231,6 +2232,17 @@ fn band_math_plan(
         if !primary_bands.iter().any(|(n, b)| *b == band && n.eq_ignore_ascii_case(&name)) {
             primary_bands.push((name, band));
         }
+    };
+    let check_bound = |name: &str, layer_id: u32| -> Result<(), String> {
+        if let Some((bound_ids, made_names)) = bound_targets {
+            let instance = s.map().layer(layer_id).map(|l| l.instance_id());
+            let allowed = instance.is_some_and(|inst| bound_ids.contains(&(layer_id, inst)))
+                || made_names.iter().any(|n| n.eq_ignore_ascii_case(name));
+            if !allowed {
+                return Err(format!("layer '{name}' was replaced since the chain was set up: rerun or re-pick it"));
+            }
+        }
+        Ok(())
     };
     let mut step_extras: Vec<BandMathStep> = Vec::new();
     let mut extras: Vec<BandMathLayer> = Vec::new();
@@ -2264,6 +2276,7 @@ fn band_math_plan(
         if let BandMathPrimary::Layer(src) = primary
             && s.map().layer_by_name(&r.layer).is_some_and(|l| l.id == src.layer_id)
         {
+            check_bound(&r.layer, src.layer_id)?;
             if r.band >= src.held().band_count() {
                 return Err(format!("layer '{}' has no band {}", src.layer_name, r.band + 1));
             }
@@ -2280,6 +2293,7 @@ fn band_math_plan(
                     }
                     Err(e) => return Err(e),
                 };
+                check_bound(&r.layer, input.layer_id)?;
                 extras.push(BandMathLayer { input, bands: Vec::new() });
                 extras.len() - 1
             }
@@ -2509,7 +2523,7 @@ fn collect_extra_bands<'a>(src: &'a Raster, plan: Option<&'a BandMathPlan>, stor
 fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
     let src = raster_of(s, super::imagery::raster_name(s.map(), p)?)?;
     let target = resample_target(s, p)?;
-    let bm_plan = band_math_plan(s, p, BandMathPrimary::Layer(&src), &[], 0, false)?;
+    let bm_plan = band_math_plan(s, p, BandMathPrimary::Layer(&src), &[], 0, false, None)?;
     // Band math that reads other layers reads its layer whole, never a block at a time: a file
     // too large for that is refused rather than read from an overview, on a coarser grid.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2879,6 +2893,21 @@ pub(crate) fn chain_has_multi_input(steps: &[Value], primary: &str, legacy_raste
     })
 }
 
+/// Refuses a string step `input` that matches more than one layer by name; numeric layer ids
+/// (given as a number or as text when no layer has that name) still identify one layer.
+fn check_unique_step_input_name(
+    map: &rustgis_map::Map,
+    name: &str,
+    layer: &rustgis_map::Layer,
+    step: usize,
+    func: &str,
+) -> Result<(), String> {
+    if map.layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name)).count() > 1 {
+        return Err(format!("step {step} ({func}): two layers are named '{}': rename one, or give the layer's id", layer.name));
+    }
+    Ok(())
+}
+
 /// Runs raster functions one after another, each on the previous one's output (or on a named
 /// earlier step `id` or raster layer via `input`, with `bandMath` able to combine them).
 fn function_chain(s: &mut Session, p: &Value) -> CmdResult {
@@ -2898,6 +2927,7 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
         super::settle_bool(st, "keep");
     }
     let legacy_chain = is_legacy_chain(&steps);
+    let bound_targets = s.bound_chain_targets();
     let func = |st: &Value| st.get("function").and_then(Value::as_str).unwrap_or("?").to_string();
     let mut chain_layers: Vec<Input> = Vec::new();
     let add_layer = |layers: &mut Vec<Input>, input: Input| -> usize {
@@ -2951,6 +2981,7 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
                     let layer = super::given_layer(s.map(), st, "input").and_then(Result::ok).ok_or_else(|| {
                         format!("step {} ({f}): input '{name}' is neither an earlier step's id nor a raster layer", i + 1)
                     })?;
+                    check_unique_step_input_name(s.map(), name, layer, i + 1, &f)?;
                     let input = Input::from_layer(layer, || {
                         format!("step {} ({f}): input '{name}' is neither an earlier step's id nor a raster layer", i + 1)
                     })?;
@@ -2982,7 +3013,8 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
                 (BandMathPrimary::Step { index: prev, legacy_aliases, grid: grid.clone() }, grid)
             }
         };
-        let bm_plan = band_math_plan(s, st, bm_primary, &declared_ids, i, true).map_err(|e| format!("step {} ({f}): {e}", i + 1))?;
+        let bm_plan = band_math_plan(s, st, bm_primary, &declared_ids, i, true, bound_targets.as_ref())
+            .map_err(|e| format!("step {} ({f}): {e}", i + 1))?;
         if let Some(bm) = &bm_plan {
             for extra in &bm.extras {
                 add_layer(&mut chain_layers, extra.input.clone());
@@ -3015,12 +3047,13 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
     let names: Vec<_> = steps.iter().map(func).collect();
     let out = out_name(p, format!("{}_{}", src.layer_name, names.join("_")))?;
     let defaults = s.raster_defaults.clone();
-    // Multi-input chains (and chains with a resample target) read whole rasters at full
-    // resolution, never a block at a time: any layer too large to read whole or holding an
-    // overview that cannot be re-read at full resolution (such as a remote COG opened in place)
-    // is refused rather than run on a coarser grid, including quoted extras and resample targets.
+    // Multi-input chains (and chains using the new chain features with a resample target) read
+    // whole rasters at full resolution, never a block at a time: any layer too large to read whole
+    // or holding an overview that cannot be re-read at full resolution (such as a remote COG
+    // opened in place) is refused rather than run on a coarser grid, including quoted extras and
+    // resample targets. Legacy chains keep their previous admission.
     let multi_input = chain_has_multi_input(&steps, &src.layer_name, Some(&src.held().name));
-    let full_res = multi_input || planned.iter().any(|st| st.target.is_some());
+    let full_res = multi_input || (uses_chain_features && planned.iter().any(|st| st.target.is_some()));
     if full_res {
         for layer in chain_layers.iter().chain(planned.iter().filter_map(|st| st.target.as_ref())) {
             #[cfg(not(target_arch = "wasm32"))]
@@ -3029,7 +3062,7 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
             let too_large = false;
             if too_large || (!layer.reads_local_file() && layer.held().overview.is_some()) {
                 return Err(format!(
-                    "{}: too large to read whole at its full size, which a multi-input function chain needs: clip it to a smaller extent first",
+                    "{}: too large to read whole at its full size, which a chain that reads another layer or resamples onto one needs: clip it to a smaller extent first",
                     layer.layer_name
                 ));
             }
@@ -3086,20 +3119,25 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
         // size (inputs and resample targets, counting shared cached buffers once) before reading
         // the first file.
         #[cfg(not(target_arch = "wasm32"))]
-        if full_res {
+        let whole = if full_res {
             let whole = distinct_whole_read_samples(chain_layers.iter().chain(planned.iter().filter_map(|st| st.target.as_ref())));
             if !super::in_blocks::holds(whole) {
                 return Err(format!(
                     "the layers this chain reads hold {whole} samples at their full size, more than a run reads whole: clip them to a smaller extent first"
                 ));
             }
-        }
+            usize::try_from(whole).unwrap_or(usize::MAX)
+        } else {
+            0
+        };
+        #[cfg(target_arch = "wasm32")]
+        let whole = 0usize;
         let mut loaded_layers: Vec<Read> = Vec::with_capacity(chain_layers.len());
         for layer in &chain_layers {
             let read = layer.read()?;
             if full_res && read.overview.is_some() {
                 return Err(format!(
-                    "{}: too large to read whole at its full size, which a multi-input function chain needs: clip it to a smaller extent first",
+                    "{}: too large to read whole at its full size, which a chain that reads another layer or resamples onto one needs: clip it to a smaller extent first",
                     layer.layer_name
                 ));
             }
@@ -3113,7 +3151,7 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
                 && target.as_ref().is_some_and(|r| r.overview.is_some())
             {
                 return Err(format!(
-                    "step {} ({}): {}: too large to read whole at its full size, which a multi-input function chain needs: clip it to a smaller extent first",
+                    "step {} ({}): {}: too large to read whole at its full size, which a chain that reads another layer or resamples onto one needs: clip it to a smaller extent first",
                     i + 1,
                     st.func,
                     target_input.layer_name
@@ -3154,7 +3192,21 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
                 step_out_grids.push(out_grid);
                 mem_steps.push(ChainMemStep { in_grid, out_grid, last_use: st.last_use, extras });
             }
-            let _ = chain_peak_samples(&mem_steps, chain_sample_limit())?;
+            let limit = chain_sample_limit();
+            if let Err(e) = chain_peak_samples(&mem_steps, limit.saturating_sub(whole)) {
+                if whole > 0 {
+                    let total = chain_peak_samples(&mem_steps, usize::MAX).ok().and_then(|peak| peak.checked_add(whole));
+                    return Err(match total {
+                        Some(total) => format!(
+                            "functionChain needs {total} samples across whole-read layers, kept step outputs, resampled bands and the current output, more than this computer's {limit} samples: project or clip the inputs to a smaller grid first"
+                        ),
+                        None => format!(
+                            "functionChain needs more than this computer's {limit} samples across whole-read layers, kept step outputs, resampled bands and the current output: project or clip the inputs to a smaller grid first"
+                        ),
+                    });
+                }
+                return Err(e);
+            }
         }
 
         let mut step_outputs: Vec<Option<std::sync::Arc<Raster>>> = vec![None; planned.len()];
@@ -4320,16 +4372,22 @@ fn chain_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inp
                     }
                 } else {
                     match super::given_layer(map, step, "input") {
-                        Some(Ok(l)) => push_layer(&mut out, l.id),
+                        Some(Ok(l)) => {
+                            check_unique_step_input_name(map, name, l, i + 1, f)?;
+                            push_layer(&mut out, l.id);
+                        }
                         _ => push_named(&mut out, name),
                     }
                 }
             }
             Some(Value::Number(_)) => {
-                let layer = super::given_layer(map, step, "input").transpose()?.ok_or("input is a layer's name or id")?;
+                let layer = super::given_layer(map, step, "input")
+                    .transpose()
+                    .map_err(|e| format!("step {} ({f}): {e}", i + 1))?
+                    .ok_or_else(|| format!("step {} ({f}): input is a layer's name or id", i + 1))?;
                 push_layer(&mut out, layer.id);
             }
-            Some(_) => return Err("input is a layer's name or id".into()),
+            Some(_) => return Err(format!("step {} ({f}): input is a layer's name or id", i + 1)),
         }
         if let Some(target) = resample_target_name(step)? {
             push_named(&mut out, target);

@@ -928,7 +928,11 @@ fn function_chain_multi_input_refuses_files_too_large_to_read_whole() {
             crate::policy::Outcome::Allowed
         ));
         let e = s.run("raster.functionChain", &p).unwrap_err();
-        assert!(e.contains("too large to read whole") && e.contains("clip"), "{e}");
+        assert!(
+            e.contains("too large to read whole at its full size, which a chain that reads another layer or resamples onto one needs")
+                && e.contains("clip"),
+            "{e}"
+        );
         assert!(s.map().layer_by_name("out").is_none());
     }
     drop(_blocks);
@@ -967,20 +971,35 @@ fn function_chain_multi_input_refuses_files_too_large_to_read_whole() {
     assert!(e.contains("the layers this chain reads") && e.contains("clip"), "{e}");
     assert!(s.map().layer_by_name("too_many").is_none());
 
-    // When the distinct layers fit together (2 * 3M = 6M <= 6M), the multi-input chain succeeds.
-    s.run(
-        "raster.functionChain",
-        &json!({
-            "layer": "checks",
-            "steps": [
-                {"function": "bandMath", "id": "a", "expression": "b1"},
-                {"function": "bandMath", "input": "checks", "expression": "'a' + 'other_file'"}
-            ],
-            "name": "fits"
-        }),
-    )
-    .unwrap();
-    assert!(s.map().layer_by_name("fits").is_some());
+    // Peak check includes whole-read file-backed layers (`whole` = 6M, chain peak = 2M -> 8M total):
+    // when the chain peak alone fits (2M <= 7M) and the files fit `whole_limit` (6M <= 6M), but
+    // whole + peak (8M) exceeds `chain_sample_limit` (7M), the chain is refused.
+    struct ChainLimitGuard;
+    impl Drop for ChainLimitGuard {
+        fn drop(&mut self) {
+            crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(None));
+        }
+    }
+    let fits_chain = json!({
+        "layer": "checks",
+        "steps": [
+            {"function": "bandMath", "id": "a", "expression": "b1"},
+            {"function": "bandMath", "input": "checks", "expression": "'a' + 'other_file'"}
+        ],
+        "name": "fits"
+    });
+    {
+        let _limit_guard = ChainLimitGuard;
+        crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(7_000_000)));
+        let e = s.run("raster.functionChain", &fits_chain).unwrap_err();
+        assert!(e.contains("8000000") && e.contains("7000000") && e.contains("whole-read layers") && e.contains("project or clip"), "{e}");
+        assert!(s.map().layer_by_name("fits").is_none());
+
+        // At 8M (6M whole-read + 2M chain peak), the chain fits and succeeds.
+        crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(8_000_000)));
+        s.run("raster.functionChain", &fits_chain).unwrap();
+        assert!(s.map().layer_by_name("fits").is_some());
+    }
 }
 
 /// Multi-input function chains enforce the whole-read requirement on resample targets too:

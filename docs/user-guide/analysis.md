@@ -2053,8 +2053,11 @@ and [`approximated.resampled`](loss-codes.md#approximated.resampled) notice) and
 standalone Band Math. In a chain that uses neither `id` nor `input`, quoting `layer` (or its
 underlying raster name after a layer rename) in a later step refers to the previous step's output;
 once any step sets `id` or `input`, quoting `layer` reads the original map layer instead. Step
-outputs are dropped as soon as no later step references them, and peak memory across kept outputs,
-resampled bands and the current output is checked against `rasterSamples` before running. Chains
+outputs are dropped as soon as no later step references them. Whole-read chains that use `id`,
+`input`, or `bandMath` references to other layers or earlier steps check peak memory across
+whole-read layers, kept outputs, resampled bands and the current output against `rasterSamples`
+before running; chains without those features keep per-step admission, and chains that read in
+blocks stream and skip that aggregate check. Chains
 with a step `input` other than the immediately preceding step's `id`, or a `bandMath` reference
 beyond the step's current input (another raster layer, or an earlier step output other than the
 immediately preceding step's `id`; quoting `layer` in a chain without `id` or `input` stays on the
