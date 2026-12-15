@@ -1659,6 +1659,12 @@ fn grid_labels_wrap_longitudes_across_the_antimeridian() {
     assert_eq!(g.label(-90.0, false, 15.0), "90°S");
     assert_eq!(signed.label(-45.0, false, 15.0), "-45°");
     assert_eq!(signed.label(45.0, false, 15.0), "45°");
+    // A latitude that rounds to 0 keeps its letter or sign; only longitudes take the rounded-unsigned rule.
+    assert_eq!(g.label(0.001, false, 0.01), "0.00°N");
+    assert_eq!(g.label(-0.001, false, 0.01), "0.00°S");
+    assert_eq!(signed.label(-0.001, false, 0.01), "-0.00°");
+    // An in-range longitude is formatted as given, not round-tripped through the wrap.
+    assert_eq!(dms.label(0.00125, true, 0.00125), "0°00′05″E");
 }
 
 #[test]

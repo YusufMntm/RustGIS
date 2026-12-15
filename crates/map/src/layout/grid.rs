@@ -249,12 +249,14 @@ impl Grid {
 
     /// A graticule label: `v` degrees of longitude (`lon`) or latitude, on lines `step` apart.
     ///
-    /// Longitudes past ±180° (a map frame across the antimeridian) wrap into −180..180. The
+    /// Longitudes past ±180° (a map frame across the antimeridian) wrap into −180..180; those
+    /// inside it are used as given. A longitude that rounds to 0° or 180° at the shown precision
+    /// is unsigned; latitudes keep their N/S letter or sign as before. The
     /// Equator and prime meridian are `0°` (neither hemisphere), and so is the antimeridian
     /// (`180°`). Decimal degrees show as many decimals as the step needs; degrees, minutes and
     /// seconds leave out the minutes and seconds the step doesn't need.
     pub fn label(&self, v: f64, lon: bool, step: f64) -> String {
-        let v = if lon { (v + 180.0).rem_euclid(360.0) - 180.0 } else { v };
+        let v = if lon && !(-180.0..=180.0).contains(&v) { (v + 180.0).rem_euclid(360.0) - 180.0 } else { v };
         // A stepped loop accumulates `+= step`, so 0 and ±180 can be off by rounding error.
         let eps = step.abs().max(1e-9) * 1e-6;
         let a = v.abs();
@@ -270,7 +272,7 @@ impl Grid {
                 (dms(a, step), u)
             }
         };
-        let unsigned = a < eps || (a - 180.0).abs() < eps || rounded_unsigned;
+        let unsigned = a < eps || (a - 180.0).abs() < eps || (lon && rounded_unsigned);
         if unsigned {
             d
         } else if self.hemisphere {
