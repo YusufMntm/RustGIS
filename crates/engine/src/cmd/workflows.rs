@@ -2119,8 +2119,9 @@ enum BandMathPrimary<'a> {
     /// A map raster layer (`raster.function`, or a chain step reading a map layer).
     Layer(&'a Input),
     /// An earlier step's output in `raster.functionChain`: its 0-based index, its optional `id`,
+    /// an optional legacy alias (the chain's primary layer name in chains with no `id` or `input`),
     /// and the display name of its grid (for resampling notices).
-    Step { index: usize, id: Option<&'a str>, grid_name: String },
+    Step { index: usize, id: Option<&'a str>, legacy_alias: Option<&'a str>, grid_name: String },
 }
 
 /// An earlier step in `raster.functionChain` that has an `id`, checked before map layers when
@@ -2134,7 +2135,10 @@ struct StepCandidate<'a> {
 /// quoted references to the primary raster itself, every distinct earlier step output referenced,
 /// every distinct other map layer referenced with its bands, and any explicit resampling override.
 struct BandMathPlan {
+    /// Display name of the primary raster's grid (for resampling notices).
     primary_name: String,
+    /// Quoted name bound to the primary raster's own bands in [`collect_extra_bands`].
+    primary_ref_name: String,
     primary_bands: Vec<usize>,
     step_extras: Vec<BandMathStep>,
     extras: Vec<BandMathLayer>,
@@ -2172,6 +2176,12 @@ fn band_math_plan(
         BandMathPrimary::Step { id: Some(id), .. } => (*id).to_string(),
         BandMathPrimary::Step { id: None, grid_name, .. } => grid_name.clone(),
     };
+    let primary_ref_name = match &primary {
+        BandMathPrimary::Layer(src) => src.layer_name.clone(),
+        BandMathPrimary::Step { id: Some(id), .. } => (*id).to_string(),
+        BandMathPrimary::Step { id: None, legacy_alias: Some(alias), .. } => (*alias).to_string(),
+        BandMathPrimary::Step { id: None, legacy_alias: None, grid_name, .. } => grid_name.clone(),
+    };
     let mut primary_bands = Vec::new();
     let mut step_extras: Vec<BandMathStep> = Vec::new();
     let mut extras: Vec<BandMathLayer> = Vec::new();
@@ -2190,6 +2200,19 @@ fn band_math_plan(
             }
             continue;
         }
+        if let BandMathPrimary::Step { legacy_alias: Some(alias), .. } = primary
+            && r.layer.eq_ignore_ascii_case(alias)
+        {
+            // Legacy chain without `id` or `input`: quoting the primary layer's name keeps
+            // reading the previous step's single-band output, whose name stayed the primary's.
+            if r.band >= 1 {
+                return Err(format!("layer '{alias}' has no band {}", r.band + 1));
+            }
+            if !primary_bands.contains(&0) {
+                primary_bands.push(0);
+            }
+            continue;
+        }
         if let BandMathPrimary::Layer(src) = primary
             && r.layer.eq_ignore_ascii_case(&src.layer_name)
         {
@@ -2204,8 +2227,13 @@ fn band_math_plan(
         let pos = match extras.iter().position(|e| e.input.layer_name.eq_ignore_ascii_case(&r.layer)) {
             Some(pos) => pos,
             None => {
-                let input = raster_of(s, &r.layer)
-                    .map_err(|e| if in_chain { format!("'{}' is neither an earlier step's id nor a raster layer", r.layer) } else { e })?;
+                let input = match raster_of(s, &r.layer) {
+                    Ok(input) => input,
+                    Err(_) if in_chain && s.map().layer_by_name(&r.layer).is_none_or(|l| l.raster.is_none()) => {
+                        return Err(format!("'{}' is neither an earlier step's id nor a raster layer", r.layer));
+                    }
+                    Err(e) => return Err(e),
+                };
                 extras.push(BandMathLayer { input, bands: Vec::new() });
                 extras.len() - 1
             }
@@ -2219,7 +2247,7 @@ fn band_math_plan(
             }
         }
     }
-    Ok(Some(BandMathPlan { primary_name, primary_bands, step_extras, extras, resampling }))
+    Ok(Some(BandMathPlan { primary_name, primary_ref_name, primary_bands, step_extras, extras, resampling }))
 }
 
 fn same_raster_grid(a: &Raster, b: &Raster) -> bool {
@@ -2401,7 +2429,7 @@ fn collect_extra_bands<'a>(src: &'a Raster, plan: Option<&'a BandMathPlan>, stor
     if let Some(plan) = plan {
         for &b in &plan.primary_bands {
             if let Some(band) = src.bands.get(b) {
-                out.push(rasterops::ExtraBand { layer: &plan.primary_name, band: b, data: &band.data, nodata: src.nodata });
+                out.push(rasterops::ExtraBand { layer: &plan.primary_ref_name, band: b, data: &band.data, nodata: src.nodata });
             }
         }
     }
@@ -2755,6 +2783,12 @@ struct ChainStepPlan {
     last_use: Option<usize>,
 }
 
+/// Whether `steps` uses none of the multi-input chain fields (`id` or `input`): a legacy chain
+/// whose later steps keep the primary layer's name, as before multi-input chains were added.
+pub(crate) fn is_legacy_chain(steps: &[Value]) -> bool {
+    !steps.iter().any(|st| st.get("id").is_some_and(|v| !v.is_null()) || st.get("input").is_some_and(|v| !v.is_null()))
+}
+
 /// Runs raster functions one after another, each on the previous one's output (or on a named
 /// earlier step `id` or raster layer via `input`, with `bandMath` able to combine them).
 fn function_chain(s: &mut Session, p: &Value) -> CmdResult {
@@ -2773,6 +2807,7 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
     for st in steps.iter_mut().filter(|st| matches!(ps(st, "function"), Some("remap" | "threshold"))) {
         super::settle_bool(st, "keep");
     }
+    let legacy_chain = is_legacy_chain(&steps);
     let func = |st: &Value| st.get("function").and_then(Value::as_str).unwrap_or("?").to_string();
     let mut chain_layers: Vec<Input> = Vec::new();
     let add_layer = |layers: &mut Vec<Input>, input: Input| -> usize {
@@ -2842,7 +2877,8 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
             ChainStepInput::Step(prev) => {
                 let prev_id = step_ids.get(prev).and_then(Option::as_deref);
                 let gname = step_grid_names.get(prev).cloned().unwrap_or_else(|| src.layer_name.clone());
-                (BandMathPrimary::Step { index: prev, id: prev_id, grid_name: gname.clone() }, gname)
+                let legacy_alias = legacy_chain.then_some(src.layer_name.as_str());
+                (BandMathPrimary::Step { index: prev, id: prev_id, legacy_alias, grid_name: gname.clone() }, gname)
             }
         };
         let bm_plan = band_math_plan(s, st, bm_primary, &candidates, true).map_err(|e| format!("step {} ({f}): {e}", i + 1))?;

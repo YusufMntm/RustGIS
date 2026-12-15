@@ -49,12 +49,13 @@ pub(crate) fn function_halo(function: &str) -> Option<u32> {
     }
 }
 
-/// Whether any step in `steps` reads another raster beyond the chain's `primary` layer and the
-/// previous step's output: an explicit non-null `"input"`, a `bandMath` quoted reference on step 1
-/// to a layer other than `primary`, or any `bandMath` quoted reference on a later step other than
-/// the immediately preceding step's `id`. Such chains read whole rasters and never run a block at a
-/// time.
+/// Whether any step in `steps` reads another raster beyond the step's current input: an explicit
+/// non-null `"input"`, a `bandMath` quoted reference on step 1 to a layer other than `primary`, or
+/// a `bandMath` quoted reference on a later step other than the immediately preceding step's `id`
+/// (or, in a legacy chain with no `id` or `input`, `primary`, which binds to the previous step's
+/// output). Such chains read whole rasters and never run a block at a time.
 pub(crate) fn chain_has_multi_input(steps: &[Value], primary: &str) -> bool {
+    let legacy = super::workflows::is_legacy_chain(steps);
     steps.iter().enumerate().any(|(i, st)| {
         if st.get("input").is_some_and(|v| !v.is_null()) {
             return true;
@@ -66,7 +67,7 @@ pub(crate) fn chain_has_multi_input(steps: &[Value], primary: &str) -> bool {
             return false;
         };
         rustgis_analysis::rasterops::band_math_refs(expr).is_ok_and(|refs| {
-            if i == 0 {
+            if i == 0 || legacy {
                 refs.iter().any(|r| !r.layer.eq_ignore_ascii_case(primary))
             } else {
                 let prev_id = steps.get(i - 1).and_then(|prev| prev.get("id")).and_then(Value::as_str).filter(|id| !id.trim().is_empty());
@@ -823,5 +824,46 @@ impl Source<'_> {
         }
         let (grid, crs) = placed.ok_or_else(|| format!("{}: it has no pixels", self.layer))?;
         Ok((grid, crs, rounded))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{chain_halo, chain_has_multi_input};
+
+    #[test]
+    fn chain_multi_input_eligibility_matches_legacy_and_prev_id_rules() {
+        // Legacy chain quoting primary in a later step reads the previous output and stays eligible.
+        let legacy_primary = vec![json!({"function": "slope"}), json!({"function": "bandMath", "expression": "b1 + 'checks'"})];
+        assert!(!chain_has_multi_input(&legacy_primary, "checks"));
+        assert_eq!(chain_halo(&legacy_primary, "checks"), Some(1));
+
+        // Legacy chain quoting another layer in a later step is genuinely multi-input.
+        let legacy_other = vec![json!({"function": "slope"}), json!({"function": "bandMath", "expression": "b1 + 'other'"})];
+        assert!(chain_has_multi_input(&legacy_other, "checks"));
+        assert_eq!(chain_halo(&legacy_other, "checks"), None);
+
+        // Quoting the immediately preceding step's `id` stays on the current input and can stream.
+        let prev_id =
+            vec![json!({"function": "bandMath", "id": "a", "expression": "b1"}), json!({"function": "bandMath", "expression": "'a' * 2"})];
+        assert!(!chain_has_multi_input(&prev_id, "checks"));
+        assert_eq!(chain_halo(&prev_id, "checks"), Some(0));
+
+        // When the chain uses `id`, quoting the primary layer in a later step reads the original layer.
+        let named_plus_primary =
+            vec![json!({"function": "slope", "id": "s"}), json!({"function": "bandMath", "expression": "'s' + 'checks'"})];
+        assert!(chain_has_multi_input(&named_plus_primary, "checks"));
+        assert_eq!(chain_halo(&named_plus_primary, "checks"), None);
+
+        // Referencing an earlier step output beyond the immediately preceding step is multi-input.
+        let earlier_id = vec![
+            json!({"function": "bandMath", "id": "a", "expression": "b1 * 2"}),
+            json!({"function": "bandMath", "expression": "b1 + 1"}),
+            json!({"function": "bandMath", "expression": "'a' + 1"}),
+        ];
+        assert!(chain_has_multi_input(&earlier_id, "checks"));
+        assert_eq!(chain_halo(&earlier_id, "checks"), None);
     }
 }

@@ -47087,13 +47087,15 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
     // dem + 5 = [5, 5, 55, 105, ...], doubled = [10, 10, 110, 210, ...]. Map layer `cover` is not read.
     assert_eq!(pixels(&s, &res), vec![10.0, 10.0, 110.0, 210.0, 10.0, 10.0, 110.0, 210.0]);
 
-    // Unnamed earlier step: quoting `'dem'` still reads the map layer `dem`, while `b1` is the previous step.
+    // Chain using `id` with an unnamed immediately preceding step: quoting `'dem'` reads the map
+    // layer `dem`, while `b1` is the previous step.
     let res = s
         .run(
             "raster.functionChain",
             &json!({
                 "layer": "dem",
                 "steps": [
+                    {"function": "bandMath", "id": "orig", "expression": "b1"},
                     {"function": "bandMath", "expression": "b1 + 1"},
                     {"function": "bandMath", "expression": "b1 - 'dem'"}
                 ],
@@ -47419,6 +47421,86 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
         )
         .unwrap_err();
     assert!(err.contains("8") && err.contains("7") && err.contains("project or clip"), "{err}");
+}
+
+#[test]
+fn function_chain_legacy_quoted_primary_reads_previous_step_and_preserves_raster_errors() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+
+    let gt = GeoTransform { origin_x: 500_000.0, origin_y: 3_000_000.0, pixel_width: 100.0, pixel_height: -100.0 };
+    let utm = Crs::Epsg(32628);
+    let dem = Raster::new("dem", 2, 2, vec![vec![10.0; 4]], gt, utm, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_raster("dem".to_string(), rustgis_map::raster::RasterLayer::from_path(dem.clone(), "dem.tif".to_string()));
+
+    let pixels = |s: &Session, res: &Value| -> Vec<f32> {
+        let id = res["layer"].as_u64().unwrap() as u32;
+        s.map().layer(id).unwrap().raster.as_ref().unwrap().data.as_ref().unwrap().bands[0].data.clone()
+    };
+
+    // Legacy chain (no `id` or `input`): quoting `'dem'` in step 2 reads step 1's output (20 + 1 = 21).
+    let res = s
+        .run(
+            "raster.functionChain",
+            &json!({
+                "layer": "dem",
+                "steps": [
+                    {"function": "bandMath", "expression": "b1 * 2"},
+                    {"function": "bandMath", "expression": "'dem' + 1"}
+                ]
+            }),
+        )
+        .unwrap();
+    assert_eq!(pixels(&s, &res), vec![21.0; 4]);
+
+    // Chain using `id`: quoting `'dem'` in step 2 reads the original map layer (10 + 1 = 11).
+    let res = s
+        .run(
+            "raster.functionChain",
+            &json!({
+                "layer": "dem",
+                "steps": [
+                    {"function": "bandMath", "id": "doubled", "expression": "b1 * 2"},
+                    {"function": "bandMath", "expression": "'dem' + 1"}
+                ],
+                "name": "named_reads_original"
+            }),
+        )
+        .unwrap();
+    assert_eq!(pixels(&s, &res), vec![11.0; 4]);
+
+    // Existing raster layers with unloaded pixels or a load error keep `raster_of`'s own message,
+    // while missing or non-raster layer names are rewritten as unknown step id / raster layer.
+    let mut unloaded = rustgis_map::raster::RasterLayer::from_path(dem.clone(), "unloaded.tif".to_string());
+    unloaded.data = None;
+    s.map_mut().add_raster("unloaded".to_string(), unloaded);
+
+    let mut broken = rustgis_map::raster::RasterLayer::from_path(dem, "broken.tif".to_string());
+    broken.data = None;
+    broken.error = Some("disk read failed".to_string());
+    s.map_mut().add_raster("broken".to_string(), broken);
+
+    s.map_mut().add_dataset(rustgis_data::Dataset::new("roads", rustgis_data::GeometryType::Polyline, Vec::new()));
+
+    let err = s
+        .run("raster.functionChain", &json!({"layer": "dem", "steps": [{"function": "bandMath", "expression": "'unloaded' + 1"}]}))
+        .unwrap_err();
+    assert!(err.contains("pixels are not loaded") && !err.contains("neither an earlier step's id"), "{err}");
+
+    let err = s
+        .run("raster.functionChain", &json!({"layer": "dem", "steps": [{"function": "bandMath", "expression": "'broken' + 1"}]}))
+        .unwrap_err();
+    assert!(err.contains("disk read failed") && !err.contains("neither an earlier step's id"), "{err}");
+
+    let err = s
+        .run("raster.functionChain", &json!({"layer": "dem", "steps": [{"function": "bandMath", "expression": "'roads' + 1"}]}))
+        .unwrap_err();
+    assert_eq!(err, "step 1 (bandMath): 'roads' is neither an earlier step's id nor a raster layer");
+
+    let err = s
+        .run("raster.functionChain", &json!({"layer": "dem", "steps": [{"function": "bandMath", "expression": "'absent' + 1"}]}))
+        .unwrap_err();
+    assert_eq!(err, "step 1 (bandMath): 'absent' is neither an earlier step's id nor a raster layer");
 }
 
 #[test]

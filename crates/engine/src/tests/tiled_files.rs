@@ -787,11 +787,12 @@ fn band_math_reading_another_layer_refuses_a_file_too_large_to_read_whole() {
     assert!(s.map().layer_by_name("one").is_some());
 }
 
-/// A multi-input function chain (one with a step `input` or a `bandMath` reference to another
-/// raster) never streams in blocks: over a file too large to read whole at its full size, it
-/// refuses with advice to clip instead of reading an overview, and `in_blocks::writes_file`
-/// agrees. A Band Math step whose only raster is the chain's primary layer stays eligible for
-/// block processing and produces a full-resolution result.
+/// A multi-input function chain (one with a step `input` or a `bandMath` reference beyond the
+/// step's current input) never streams in blocks: over a file too large to read whole at its full
+/// size, it refuses with advice to clip instead of reading an overview, and `in_blocks::writes_file`
+/// agrees. A Band Math step whose only raster is the chain's primary layer (including a legacy
+/// chain quoting the primary layer in a later step, which reads the previous output) stays
+/// eligible for block processing and produces a full-resolution result.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn function_chain_multi_input_refuses_files_too_large_to_read_whole() {
@@ -826,11 +827,46 @@ fn function_chain_multi_input_refuses_files_too_large_to_read_whole() {
     assert_eq!(full.bands[0].data[1], 14.0);
     s.run("layer.remove", &json!({"layer": "primary_only"})).unwrap();
 
+    // A legacy chain (no `id`/`input`) quoting the primary layer in a later step binds to the
+    // previous step's output, so it stays eligible and streams in blocks at full resolution.
+    let legacy_slope = json!({
+        "layer": "checks",
+        "steps": [{"function": "slope"}, {"function": "bandMath", "expression": "b1 + 'checks'"}],
+        "name": "legacy_slope"
+    });
+    assert!(matches!(
+        s.review(&scope, &crate::policy::Call::command("raster.functionChain", legacy_slope.clone())),
+        crate::policy::Outcome::NeedsApproval(_)
+    ));
+    let res = s.run("raster.functionChain", &legacy_slope).unwrap();
+    let written_path = std::path::PathBuf::from(res["path"].as_str().unwrap());
+    let full = rustgis_data::raster::read_path(&written_path).unwrap();
+    assert_eq!((full.width, full.height, full.overview), (1000, 1000, None));
+    s.run("layer.remove", &json!({"layer": "legacy_slope"})).unwrap();
+
+    let legacy_math = json!({
+        "layer": "checks",
+        "steps": [{"function": "bandMath", "expression": "b1 * 2"}, {"function": "bandMath", "expression": "'checks' + 1"}],
+        "name": "legacy_math"
+    });
+    assert!(matches!(
+        s.review(&scope, &crate::policy::Call::command("raster.functionChain", legacy_math.clone())),
+        crate::policy::Outcome::NeedsApproval(_)
+    ));
+    let res = s.run("raster.functionChain", &legacy_math).unwrap();
+    let written_path = std::path::PathBuf::from(res["path"].as_str().unwrap());
+    let full = rustgis_data::raster::read_path(&written_path).unwrap();
+    assert_eq!((full.width, full.height, full.overview), (1000, 1000, None));
+    assert_eq!(full.bands[0].data[0], 1.0);
+    assert_eq!(full.bands[0].data[1], 15.0);
+    s.run("layer.remove", &json!({"layer": "legacy_math"})).unwrap();
+
     for p in [
         json!({"layer": "checks", "steps": [{"function": "slope", "id": "s"}, {"function": "bandMath", "input": "checks", "expression": "'s' + 'other'"}], "name": "out"}),
         json!({"layer": "checks", "steps": [{"function": "slope", "input": "other"}], "name": "out"}),
         json!({"layer": "checks", "steps": [{"function": "bandMath", "expression": "'other' * 2"}], "name": "out"}),
-        json!({"layer": "checks", "steps": [{"function": "slope"}, {"function": "bandMath", "expression": "b1 + 'checks'"}], "name": "out"}),
+        json!({"layer": "checks", "steps": [{"function": "slope"}, {"function": "bandMath", "expression": "b1 + 'other'"}], "name": "out"}),
+        json!({"layer": "checks", "steps": [{"function": "slope", "id": "s"}, {"function": "bandMath", "expression": "'s' + 'checks'"}], "name": "out"}),
     ] {
         // `in_blocks::writes_file` agrees: multi-input chains never stream to a file in blocks.
         assert!(matches!(
