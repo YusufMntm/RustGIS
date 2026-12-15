@@ -3296,17 +3296,15 @@ fn explore(s: &mut Session, p: &Value) -> CmdResult {
     }
     let bins = p.get("bins").and_then(Value::as_u64).unwrap_or(10).clamp(2, 100) as usize;
     let total_rows = ds.features.len();
-    let (query, query_error) = match rustgis_data::rows::Query::compile(l.definition_query.as_deref(), ds) {
-        Ok(query) if query.is_filtered() => (Some(query), None),
-        Ok(_) => (None, None),
-        Err(error) => (None, Some(error)),
+    let (has_query, query_error) = match rustgis_data::rows::Query::compile(l.definition_query.as_deref(), ds) {
+        Ok(query) => (query.is_filtered(), None),
+        Err(error) => (false, Some(error)),
     };
-    let env = rustgis_data::query::Env::default();
-    let has_query = query.is_some();
+    let kept = if has_query { l.query_rows(ds) } else { None };
     let mut hidden = 0usize;
     let mut cols: Vec<Vec<Option<f64>>> = fields.iter().map(|_| Vec::new()).collect();
     for r in 0..total_rows {
-        if !query.as_ref().is_none_or(|q| q.matches(ds, r, &env)) {
+        if !kept.as_deref().is_none_or(|k| k.get(r).copied().unwrap_or(false)) {
             hidden += 1;
             continue;
         }
@@ -3353,15 +3351,25 @@ fn explore(s: &mut Session, p: &Value) -> CmdResult {
         }
     }
     if hidden > 0 {
-        let subject = match field_names.as_slice() {
-            [one] => format!("'{one}'"),
-            [a, b] => format!("'{a}', '{b}'"),
-            [a, b, c] => format!("'{a}', '{b}', '{c}'"),
-            many => format!("{} fields", many.len()),
+        use crate::notice_text::NoticeText;
+        let (template, fields_arg) = if field_names.len() <= 3 {
+            (
+                "{layer}: the exploration of {fields} leaves out the {count} feature(s) its definition query hides",
+                field_names.iter().map(|name| format!("'{name}'")).collect::<Vec<_>>().join(", "),
+            )
+        } else {
+            (
+                "{layer}: the exploration of {fields} fields leaves out the {count} feature(s) its definition query hides",
+                field_names.len().to_string(),
+            )
         };
-        s.say(rustgis_data::loss::Note::plain(format!(
-            "{layer_name}: the exploration of {subject} leaves out the {hidden} feature(s) its definition query hides"
-        )));
+        s.notify_text(
+            NoticeText::format(
+                template,
+                [("layer", layer_name.into()), ("fields", fields_arg.into()), ("count", hidden.to_string().into())],
+            ),
+            false,
+        );
     }
     Ok(json!({
         "histograms": hist,
