@@ -2951,8 +2951,13 @@ impl Geographic {
             if parsed == rustgis_data::raster::Crs::LonLat {
                 return Some(Geographic { wgs84: true, greenwich: true });
             }
-            let pm = parsed.transformer().ok().and_then(|t| t.params().map(|p| p.prime_meridian)).unwrap_or(0.0);
-            let greenwich = pm.abs() < 1e-12;
+            // The meridian from the parsed parameters, else the `+pm=` of its PROJ form; neither
+            // known: not taken as degrees (the view falls back as for other systems).
+            let pm = parsed.transformer().ok().and_then(|t| t.params().map(|p| p.prime_meridian));
+            let greenwich = match pm {
+                Some(pm) => pm.abs() < 1e-12,
+                None => greenwich_pm(&parsed.custom_def()?.proj4),
+            };
             let wgs84 = !parsed.lacks_datum_shift()
                 && parsed.custom_def().is_some_and(|d| {
                     let has = |p: &str| d.proj4.split_whitespace().any(|t| t == p);
@@ -2969,13 +2974,17 @@ impl Geographic {
         let has = |p: &str| def.split_whitespace().any(|t| t == p);
         ["+proj=longlat", "+proj=latlong", "+proj=lonlat", "+proj=latlon"].iter().any(|p| has(p)).then(|| Geographic {
             wgs84: has("+datum=WGS84") || has("+datum=NAD83") || has("+towgs84=0,0,0,0,0,0,0") || has("+towgs84=0,0,0"),
-            // `+pm=` names a meridian or gives its offset in degrees (`0`, `0.0`: Greenwich).
-            greenwich: def
-                .split_whitespace()
-                .filter_map(|t| t.strip_prefix("+pm="))
-                .all(|pm| pm.eq_ignore_ascii_case("greenwich") || pm.parse::<f64>().is_ok_and(|d| d == 0.0)),
+            greenwich: greenwich_pm(def),
         })
     }
+}
+
+/// A PROJ string's longitudes count from Greenwich: no `+pm=`, or one that names Greenwich or
+/// gives a zero offset in degrees (`0`, `0.0`).
+fn greenwich_pm(def: &str) -> bool {
+    def.split_whitespace()
+        .filter_map(|t| t.strip_prefix("+pm="))
+        .all(|pm| pm.eq_ignore_ascii_case("greenwich") || pm.parse::<f64>().is_ok_and(|d| d == 0.0))
 }
 
 fn note_json(n: &qgis::Note) -> Value {
@@ -4423,13 +4432,20 @@ mod tests {
         }
     }
 
-    /// Geographic WKT whose angular unit isn't degrees (grads, radians) must not take the degrees
-    /// shortcut: its saved extent isn't treated as degrees, while a degree-based WKT still is.
     /// The same view, up to the rounding of a projection round trip.
     fn same_view(a: &rustgis_map::Camera, b: &rustgis_map::Camera) -> bool {
         (a.center.x - b.center.x).abs() < 1e-6 && (a.center.y - b.center.y).abs() < 1e-6 && a.res == b.res
     }
 
+    /// A geographic WKT whose prime meridian is Paris isn't read as degrees from Greenwich.
+    #[test]
+    fn geographic_wkt_with_paris_meridian_is_not_greenwich() {
+        const PARIS_WKT: &str = r#"GEOGCS["NTF (Paris)",DATUM["Nouvelle_Triangulation_Francaise_Paris",SPHEROID["Clarke 1880 (IGN)",6378249.2,293.4660212936269]],PRIMEM["Paris",2.33722917],UNIT["degree",0.0174532925199433]]"#;
+        assert!(Geographic::of(PARIS_WKT).is_none_or(|g| !g.greenwich));
+    }
+
+    /// Geographic WKT whose angular unit isn't degrees (grads, radians) must not take the degrees
+    /// shortcut: its saved extent isn't treated as degrees, while a degree-based WKT still is.
     #[test]
     fn geographic_wkt_in_non_degree_units_skips_degrees_shortcut() {
         const GRADS_WKT: &str = r#"GEOGCS["WGS 84 (grads)",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["grad",0.015707963267948967]]"#;
