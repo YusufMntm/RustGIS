@@ -49,33 +49,7 @@ pub(crate) fn function_halo(function: &str) -> Option<u32> {
     }
 }
 
-/// Whether any step in `steps` reads another raster beyond the step's current input: an explicit
-/// non-null `"input"`, a `bandMath` quoted reference on step 1 to a layer other than `primary`, or
-/// a `bandMath` quoted reference on a later step other than the immediately preceding step's `id`
-/// (or, in a legacy chain with no `id` or `input`, `primary`, which binds to the previous step's
-/// output). Such chains read whole rasters and never run a block at a time.
-pub(crate) fn chain_has_multi_input(steps: &[Value], primary: &str) -> bool {
-    let legacy = super::workflows::is_legacy_chain(steps);
-    steps.iter().enumerate().any(|(i, st)| {
-        if st.get("input").is_some_and(|v| !v.is_null()) {
-            return true;
-        }
-        if st.get("function").and_then(Value::as_str) != Some("bandMath") {
-            return false;
-        }
-        let Some(expr) = st.get("expression").and_then(Value::as_str) else {
-            return false;
-        };
-        rustgis_analysis::rasterops::band_math_refs(expr).is_ok_and(|refs| {
-            if i == 0 || legacy {
-                refs.iter().any(|r| !r.layer.eq_ignore_ascii_case(primary))
-            } else {
-                let prev_id = steps.get(i - 1).and_then(|prev| prev.get("id")).and_then(Value::as_str).filter(|id| !id.trim().is_empty());
-                refs.iter().any(|r| !prev_id.is_some_and(|id| r.layer.eq_ignore_ascii_case(id)))
-            }
-        })
-    })
-}
+pub(crate) use super::workflows::chain_has_multi_input;
 
 /// The step-function halo for `steps` without checking multi-input layer references.
 fn chain_halo_steps(steps: &[Value]) -> Option<u32> {
@@ -97,8 +71,8 @@ fn chain_halo_steps(steps: &[Value]) -> Option<u32> {
 /// thresholds after a step over neighbours, as its ranges would then be tested on a block's margin
 /// too, whose cells are made from fewer neighbours than in the whole raster; or when a slope in
 /// percent, whose cells past Float32's range are counted where they're kept, isn't its last step.
-pub(crate) fn chain_halo(steps: &[Value], primary: &str) -> Option<u32> {
-    if chain_has_multi_input(steps, primary) {
+pub(crate) fn chain_halo(steps: &[Value], primary: &str, legacy_raster_name: Option<&str>) -> Option<u32> {
+    if chain_has_multi_input(steps, primary, legacy_raster_name) {
         return None;
     }
     chain_halo_steps(steps)
@@ -239,7 +213,10 @@ pub(crate) fn writes_file(context: &impl super::InputSource, id: &str, params: &
         return false;
     }
     if id == "raster.functionChain"
-        && params.get("steps").and_then(Value::as_array).is_some_and(|steps| chain_has_multi_input(steps, input.layer_name()))
+        && params
+            .get("steps")
+            .and_then(Value::as_array)
+            .is_some_and(|steps| chain_has_multi_input(steps, input.layer_name(), Some(&input.held().name)))
     {
         return false;
     }
@@ -837,25 +814,54 @@ mod tests {
     fn chain_multi_input_eligibility_matches_legacy_and_prev_id_rules() {
         // Legacy chain quoting primary in a later step reads the previous output and stays eligible.
         let legacy_primary = vec![json!({"function": "slope"}), json!({"function": "bandMath", "expression": "b1 + 'checks'"})];
-        assert!(!chain_has_multi_input(&legacy_primary, "checks"));
-        assert_eq!(chain_halo(&legacy_primary, "checks"), Some(1));
+        assert!(!chain_has_multi_input(&legacy_primary, "checks", Some("checks")));
+        assert_eq!(chain_halo(&legacy_primary, "checks", Some("checks")), Some(1));
+
+        // Legacy chain on a renamed layer: quoting its held raster name still reads the previous
+        // output and stays eligible for block streaming.
+        let legacy_renamed =
+            vec![json!({"function": "bandMath", "expression": "b1 * 2"}), json!({"function": "bandMath", "expression": "'dem' + 1"})];
+        assert!(!chain_has_multi_input(&legacy_renamed, "elevation", Some("dem")));
+        assert_eq!(chain_halo(&legacy_renamed, "elevation", Some("dem")), Some(0));
+
+        // Once any step declares `id`, quoting the old raster name is no longer a legacy alias.
+        let named_renamed = vec![
+            json!({"function": "bandMath", "id": "s", "expression": "b1 * 2"}),
+            json!({"function": "bandMath", "expression": "'dem' + 1"}),
+        ];
+        assert!(chain_has_multi_input(&named_renamed, "elevation", Some("dem")));
+        assert_eq!(chain_halo(&named_renamed, "elevation", Some("dem")), None);
 
         // Legacy chain quoting another layer in a later step is genuinely multi-input.
         let legacy_other = vec![json!({"function": "slope"}), json!({"function": "bandMath", "expression": "b1 + 'other'"})];
-        assert!(chain_has_multi_input(&legacy_other, "checks"));
-        assert_eq!(chain_halo(&legacy_other, "checks"), None);
+        assert!(chain_has_multi_input(&legacy_other, "checks", Some("checks")));
+        assert_eq!(chain_halo(&legacy_other, "checks", Some("checks")), None);
 
         // Quoting the immediately preceding step's `id` stays on the current input and can stream.
         let prev_id =
             vec![json!({"function": "bandMath", "id": "a", "expression": "b1"}), json!({"function": "bandMath", "expression": "'a' * 2"})];
-        assert!(!chain_has_multi_input(&prev_id, "checks"));
-        assert_eq!(chain_halo(&prev_id, "checks"), Some(0));
+        assert!(!chain_has_multi_input(&prev_id, "checks", Some("checks")));
+        assert_eq!(chain_halo(&prev_id, "checks", Some("checks")), Some(0));
+
+        // Explicit `input` naming the immediately preceding step's `id` is single-input like the
+        // default and stays eligible to stream in blocks.
+        let explicit_prev_input =
+            vec![json!({"function": "slope", "id": "s"}), json!({"function": "bandMath", "input": "s", "expression": "b1 * 2"})];
+        assert!(!chain_has_multi_input(&explicit_prev_input, "checks", Some("checks")));
+        assert_eq!(chain_halo(&explicit_prev_input, "checks", Some("checks")), Some(1));
+
+        // Explicit `input` naming the previous step's `id` still becomes multi-input if its
+        // expression quotes another raster.
+        let explicit_prev_plus_other =
+            vec![json!({"function": "slope", "id": "s"}), json!({"function": "bandMath", "input": "s", "expression": "b1 + 'other'"})];
+        assert!(chain_has_multi_input(&explicit_prev_plus_other, "checks", Some("checks")));
+        assert_eq!(chain_halo(&explicit_prev_plus_other, "checks", Some("checks")), None);
 
         // When the chain uses `id`, quoting the primary layer in a later step reads the original layer.
         let named_plus_primary =
             vec![json!({"function": "slope", "id": "s"}), json!({"function": "bandMath", "expression": "'s' + 'checks'"})];
-        assert!(chain_has_multi_input(&named_plus_primary, "checks"));
-        assert_eq!(chain_halo(&named_plus_primary, "checks"), None);
+        assert!(chain_has_multi_input(&named_plus_primary, "checks", Some("checks")));
+        assert_eq!(chain_halo(&named_plus_primary, "checks", Some("checks")), None);
 
         // Referencing an earlier step output beyond the immediately preceding step is multi-input.
         let earlier_id = vec![
@@ -863,7 +869,7 @@ mod tests {
             json!({"function": "bandMath", "expression": "b1 + 1"}),
             json!({"function": "bandMath", "expression": "'a' + 1"}),
         ];
-        assert!(chain_has_multi_input(&earlier_id, "checks"));
-        assert_eq!(chain_halo(&earlier_id, "checks"), None);
+        assert!(chain_has_multi_input(&earlier_id, "checks", Some("checks")));
+        assert_eq!(chain_halo(&earlier_id, "checks", Some("checks")), None);
     }
 }

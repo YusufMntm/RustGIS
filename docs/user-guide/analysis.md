@@ -2048,18 +2048,19 @@ two optional fields:
   on another grid switches the current grid from that step on without resampling.
 
 A `bandMath` step inside a chain resolves quoted names (`'name'`, `'name'.b2`) to earlier step
-`id`s first, then to raster layers (in chains that use neither `id` nor `input`, quoting `layer` in
-a later step keeps referring to the previous step's output), using the same grid-matching,
-resampling (`resampling` override and
-[`approximated.resampled`](loss-codes.md#approximated.resampled) notice) and memory rules as
-standalone Band Math. Step outputs are dropped as soon as no later step references them, and peak
-memory across kept outputs, resampled bands and the current output is checked against
-`rasterSamples` before running. Chains with any `input` or a `bandMath` reference beyond the step's
-current input (another raster layer, or an earlier step output other than the immediately preceding
-step's `id`; quoting `layer` in a chain without `id` or `input` stays on the current input) read
-whole rasters rather than streaming in blocks, refusing files too large to read whole with advice
-to clip first. For example, combining slope from `dem` with a land-cover layer `cover` in one
-chain:
+`id`s first, then to raster layers, using the same grid-matching, resampling (`resampling` override
+and [`approximated.resampled`](loss-codes.md#approximated.resampled) notice) and memory rules as
+standalone Band Math. In a chain that uses neither `id` nor `input`, quoting `layer` (or its
+underlying raster name after a layer rename) in a later step refers to the previous step's output;
+once any step sets `id` or `input`, quoting `layer` reads the original map layer instead. Step
+outputs are dropped as soon as no later step references them, and peak memory across kept outputs,
+resampled bands and the current output is checked against `rasterSamples` before running. Chains
+with a step `input` other than the immediately preceding step's `id`, or a `bandMath` reference
+beyond the step's current input (another raster layer, or an earlier step output other than the
+immediately preceding step's `id`; quoting `layer` in a chain without `id` or `input` stays on the
+current input), read whole rasters rather than streaming in blocks, refusing files or held overviews
+too large to read whole with advice to clip first. For example, combining slope from `dem` with a
+land-cover layer `cover` in one chain:
 
 ```json
 {"layer":"dem","steps":[{"function":"slope","id":"s"},{"function":"bandMath","input":"dem","expression":"con('s' > 10 and 'cover' == 2, 1, 0)"}],"name":"steep_forest"}

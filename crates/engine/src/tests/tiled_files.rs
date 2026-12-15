@@ -861,6 +861,60 @@ fn function_chain_multi_input_refuses_files_too_large_to_read_whole() {
     assert_eq!(full.bands[0].data[1], 15.0);
     s.run("layer.remove", &json!({"layer": "legacy_math"})).unwrap();
 
+    // Explicit `input` naming the previous step's `id` is single-input like the default, so it
+    // streams in blocks at full resolution and gives the same cells as omitting `input`.
+    let explicit_prev = json!({
+        "layer": "checks",
+        "steps": [
+            {"function": "slope", "id": "s"},
+            {"function": "bandMath", "input": "s", "expression": "b1 * 2"}
+        ],
+        "name": "explicit_prev"
+    });
+    let implicit_prev = json!({
+        "layer": "checks",
+        "steps": [
+            {"function": "slope", "id": "s"},
+            {"function": "bandMath", "expression": "b1 * 2"}
+        ],
+        "name": "implicit_prev"
+    });
+    assert!(matches!(
+        s.review(&scope, &crate::policy::Call::command("raster.functionChain", explicit_prev.clone())),
+        crate::policy::Outcome::NeedsApproval(_)
+    ));
+    let res_explicit = s.run("raster.functionChain", &explicit_prev).unwrap();
+    let res_implicit = s.run("raster.functionChain", &implicit_prev).unwrap();
+    let full_explicit = rustgis_data::raster::read_path(std::path::Path::new(res_explicit["path"].as_str().unwrap())).unwrap();
+    let full_implicit = rustgis_data::raster::read_path(std::path::Path::new(res_implicit["path"].as_str().unwrap())).unwrap();
+    assert_eq!((full_explicit.width, full_explicit.height, full_explicit.overview), (1000, 1000, None));
+    assert_eq!(full_explicit.bands[0].data, full_implicit.bands[0].data);
+    s.run("layer.remove", &json!({"layer": "explicit_prev"})).unwrap();
+    s.run("layer.remove", &json!({"layer": "implicit_prev"})).unwrap();
+
+    // Renaming a tiled layer leaves its held raster name (`checks`) unchanged: a legacy chain
+    // quoting `'checks'` in step 2 still routes through block streaming and reads step 1's output.
+    s.run("layer.rename", &json!({"layer": "checks", "name": "elev_checks"})).unwrap();
+    let legacy_renamed = json!({
+        "layer": "elev_checks",
+        "steps": [
+            {"function": "bandMath", "expression": "b1 * 2"},
+            {"function": "bandMath", "expression": "'checks' + 1"}
+        ],
+        "name": "legacy_renamed"
+    });
+    assert!(matches!(
+        s.review(&scope, &crate::policy::Call::command("raster.functionChain", legacy_renamed.clone())),
+        crate::policy::Outcome::NeedsApproval(_)
+    ));
+    let res = s.run("raster.functionChain", &legacy_renamed).unwrap();
+    let full = rustgis_data::raster::read_path(std::path::Path::new(res["path"].as_str().unwrap())).unwrap();
+    assert_eq!((full.width, full.height, full.overview), (1000, 1000, None));
+    assert_eq!(full.bands[0].data[0], 1.0);
+    assert_eq!(full.bands[0].data[1], 15.0);
+    s.run("layer.remove", &json!({"layer": "legacy_renamed"})).unwrap();
+    s.run("layer.rename", &json!({"layer": "elev_checks", "name": "checks"})).unwrap();
+
     for p in [
         json!({"layer": "checks", "steps": [{"function": "slope", "id": "s"}, {"function": "bandMath", "input": "checks", "expression": "'s' + 'other'"}], "name": "out"}),
         json!({"layer": "checks", "steps": [{"function": "slope", "input": "other"}], "name": "out"}),

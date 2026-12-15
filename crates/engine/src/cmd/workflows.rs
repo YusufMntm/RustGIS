@@ -218,6 +218,19 @@ impl Input {
         self.file.as_deref().map(|path| (self.layer_name.as_str(), path))
     }
 
+    /// Whether [`Input::read`] can re-read a full-resolution raster from a local file on this
+    /// computer instead of returning the held raster as-is.
+    fn reads_local_file(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.file.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
     /// The open guard the layer kept, which its file is read under (#4005).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn open_guard(&self) -> &rustgis_data::open_guard::Kept {
@@ -639,20 +652,27 @@ enum ResampledSource {
     Step(usize),
 }
 
+/// One distinct `(target grid, method)` resampling applied to a source raster in `bandMath`.
+struct ResampledDetail {
+    target_layer_id: u32,
+    target_name: String,
+    method: &'static str,
+}
+
 /// One distinct raster resampled in `bandMath`, with every distinct `(target grid, method)` applied
 /// to it in encounter order.
 struct ResampledEntry {
     source: ResampledSource,
     name: String,
-    details: Vec<(String, &'static str)>,
+    details: Vec<ResampledDetail>,
 }
 
 impl ResampledEntry {
-    fn format(self) -> String {
+    fn format(&self, target_label: &impl Fn(&ResampledDetail) -> String) -> String {
         match self.details.as_slice() {
-            [(target, method)] => format!("{} resampled onto {target}'s grid, {method}", self.name),
-            _ => {
-                let ops: Vec<String> = self.details.iter().map(|(t, m)| format!("onto {t}'s grid ({m})")).collect();
+            [d] => format!("{} resampled onto {}'s grid, {}", self.name, target_label(d), d.method),
+            details => {
+                let ops: Vec<String> = details.iter().map(|d| format!("onto {}'s grid ({})", target_label(d), d.method)).collect();
                 format!("{} resampled {}", self.name, ops.join(", "))
             }
         }
@@ -678,13 +698,17 @@ struct Remaps {
 }
 
 impl Remaps {
-    fn record_resampled(&mut self, source: ResampledSource, name: String, target: &str, method: &'static str) {
+    fn record_resampled(&mut self, source: ResampledSource, name: String, target_layer_id: u32, target_name: &str, method: &'static str) {
         if let Some(entry) = self.resampled.iter_mut().find(|e| e.source == source) {
-            if !entry.details.iter().any(|(t, m)| t == target && *m == method) {
-                entry.details.push((target.to_string(), method));
+            if !entry.details.iter().any(|d| d.target_layer_id == target_layer_id && d.method == method) {
+                entry.details.push(ResampledDetail { target_layer_id, target_name: target_name.to_string(), method });
             }
         } else {
-            self.resampled.push(ResampledEntry { source, name, details: vec![(target.to_string(), method)] });
+            self.resampled.push(ResampledEntry {
+                source,
+                name,
+                details: vec![ResampledDetail { target_layer_id, target_name: target_name.to_string(), method }],
+            });
         }
     }
 
@@ -719,12 +743,29 @@ impl Remaps {
         }
         let cell_scale = cell_scale_note(&self.cell_scale);
         // One notice for every distinct raster resampled, naming each with its method(s).
+        // When two distinct retained target grids share a display name, disambiguate with their layer id.
+        let mut target_ids_by_name: std::collections::HashMap<String, Vec<u32>> = std::collections::HashMap::new();
+        for entry in &self.resampled {
+            for d in &entry.details {
+                let ids = target_ids_by_name.entry(d.target_name.to_ascii_lowercase()).or_default();
+                if !ids.contains(&d.target_layer_id) {
+                    ids.push(d.target_layer_id);
+                }
+            }
+        }
+        let target_label = |d: &ResampledDetail| -> String {
+            if target_ids_by_name.get(&d.target_name.to_ascii_lowercase()).is_some_and(|ids| ids.len() > 1) {
+                format!("{} (layer {})", d.target_name, d.target_layer_id)
+            } else {
+                d.target_name.clone()
+            }
+        };
         let resampled = match self.resampled.len() {
             0 => None,
-            1 => self.resampled.into_iter().next().map(ResampledEntry::format),
+            1 => self.resampled.first().map(|e| e.format(&target_label)),
             n => Some(format!(
                 "{n} layers resampled: {}",
-                self.resampled.into_iter().map(ResampledEntry::format).collect::<Vec<_>>().join("; ")
+                self.resampled.iter().map(|e| e.format(&target_label)).collect::<Vec<_>>().join("; ")
             )),
         };
         Box::new(move |s, _| {
@@ -2113,19 +2154,27 @@ struct BandMathStep {
     id: String,
 }
 
+/// Identity and display name of the map layer whose grid a chain step currently uses.
+#[derive(Clone)]
+struct GridOrigin {
+    layer_id: u32,
+    name: String,
+}
+
 /// What a `bandMath` step's primary raster (its `b1`, `b2`…) is when planning quoted names.
 enum BandMathPrimary<'a> {
     /// A map raster layer (`raster.function`, or a chain step reading a map layer).
     Layer(&'a Input),
-    /// An earlier step's output in `raster.functionChain`: its 0-based index, its optional `id`,
-    /// an optional legacy alias (the chain's primary layer name in chains with no `id` or `input`),
-    /// and the display name of its grid (for resampling notices).
-    Step { index: usize, id: Option<&'a str>, legacy_alias: Option<&'a str>, grid_name: String },
+    /// An earlier step's output in `raster.functionChain`: its 0-based index, optional legacy
+    /// aliases (`(map_layer_name, held_raster_name)` in chains with no `id` or `input`), and the
+    /// origin layer of its grid (for resampling notices and deduplication).
+    Step { index: usize, legacy_aliases: Option<(&'a str, &'a str)>, grid: GridOrigin },
 }
 
-/// An earlier step in `raster.functionChain` that has an `id`, checked before map layers when
-/// resolving quoted names in `bandMath`.
-struct StepCandidate<'a> {
+/// A declared step `id` in `raster.functionChain` with its 0-based step index: indices before the
+/// current step resolve to that earlier step's output, while current or later indices are refused
+/// as forward references before falling back to map layers.
+struct DeclaredStepId<'a> {
     index: usize,
     id: &'a str,
 }
@@ -2134,11 +2183,13 @@ struct StepCandidate<'a> {
 /// quoted references to the primary raster itself, every distinct earlier step output referenced,
 /// every distinct other map layer referenced with its bands, and any explicit resampling override.
 struct BandMathPlan {
+    /// Map layer id of the primary raster's grid (for resampling deduplication).
+    primary_layer_id: u32,
     /// Display name of the primary raster's grid (for resampling notices).
     primary_name: String,
-    /// Quoted name bound to the primary raster's own bands in [`collect_extra_bands`].
-    primary_ref_name: String,
-    primary_bands: Vec<usize>,
+    /// Quoted `(layer_name, band)` pairs bound to the primary raster's own bands in
+    /// [`collect_extra_bands`].
+    primary_bands: Vec<(String, usize)>,
     step_extras: Vec<BandMathStep>,
     extras: Vec<BandMathLayer>,
     resampling: Option<rustgis_analysis::warp::Method>,
@@ -2156,7 +2207,8 @@ fn band_math_plan(
     s: &Session,
     p: &Value,
     primary: BandMathPrimary<'_>,
-    candidates: &[StepCandidate<'_>],
+    declared_ids: &[DeclaredStepId<'_>],
+    current_step: usize,
     in_chain: bool,
 ) -> Result<Option<BandMathPlan>, String> {
     if ps(p, "function") != Some("bandMath") {
@@ -2170,57 +2222,52 @@ fn band_math_plan(
     };
     let expr = ps(p, "expression").ok_or("expression is required (b1, b2… with + - * /)")?;
     let refs = rasterops::band_math_refs(expr)?;
-    let primary_name = match &primary {
-        BandMathPrimary::Layer(src) => src.layer_name.clone(),
-        BandMathPrimary::Step { id: Some(id), .. } => (*id).to_string(),
-        BandMathPrimary::Step { id: None, grid_name, .. } => grid_name.clone(),
+    let (primary_layer_id, primary_name) = match &primary {
+        BandMathPrimary::Layer(src) => (src.layer_id, src.layer_name.clone()),
+        BandMathPrimary::Step { grid, .. } => (grid.layer_id, grid.name.clone()),
     };
-    let primary_ref_name = match &primary {
-        BandMathPrimary::Layer(src) => src.layer_name.clone(),
-        BandMathPrimary::Step { id: Some(id), .. } => (*id).to_string(),
-        BandMathPrimary::Step { id: None, legacy_alias: Some(alias), .. } => (*alias).to_string(),
-        BandMathPrimary::Step { id: None, legacy_alias: None, grid_name, .. } => grid_name.clone(),
+    let mut primary_bands: Vec<(String, usize)> = Vec::new();
+    let mut push_primary_band = |name: String, band: usize| {
+        if !primary_bands.iter().any(|(n, b)| *b == band && n.eq_ignore_ascii_case(&name)) {
+            primary_bands.push((name, band));
+        }
     };
-    let mut primary_bands = Vec::new();
     let mut step_extras: Vec<BandMathStep> = Vec::new();
     let mut extras: Vec<BandMathLayer> = Vec::new();
     for r in refs {
-        if let Some(cand) = candidates.iter().find(|c| c.id.eq_ignore_ascii_case(&r.layer)) {
+        if let Some(decl) = declared_ids.iter().find(|c| c.id.eq_ignore_ascii_case(&r.layer)) {
+            if decl.index >= current_step {
+                return Err(format!("'{}' cannot reference step {}'s id before it runs", r.layer, decl.index + 1));
+            }
             // Every function chain step produces a single-band raster.
             if r.band >= 1 {
-                return Err(format!("layer '{}' has no band {}", cand.id, r.band + 1));
+                return Err(format!("layer '{}' has no band {}", decl.id, r.band + 1));
             }
-            if matches!(primary, BandMathPrimary::Step { index, .. } if index == cand.index) {
-                if !primary_bands.contains(&0) {
-                    primary_bands.push(0);
-                }
-            } else if !step_extras.iter().any(|e| e.step == cand.index) {
-                step_extras.push(BandMathStep { step: cand.index, id: cand.id.to_string() });
+            if matches!(primary, BandMathPrimary::Step { index, .. } if index == decl.index) {
+                push_primary_band(r.layer, 0);
+            } else if !step_extras.iter().any(|e| e.step == decl.index) {
+                step_extras.push(BandMathStep { step: decl.index, id: decl.id.to_string() });
             }
             continue;
         }
-        if let BandMathPrimary::Step { legacy_alias: Some(alias), .. } = primary
-            && r.layer.eq_ignore_ascii_case(alias)
+        if let BandMathPrimary::Step { legacy_aliases: Some((layer_alias, raster_alias)), .. } = primary
+            && (r.layer.eq_ignore_ascii_case(layer_alias) || r.layer.eq_ignore_ascii_case(raster_alias))
         {
-            // Legacy chain without `id` or `input`: quoting the primary layer's name keeps
-            // reading the previous step's single-band output, whose name stayed the primary's.
+            // Legacy chain without `id` or `input`: quoting either the primary layer's name or its
+            // held raster name keeps reading the previous step's single-band output.
             if r.band >= 1 {
-                return Err(format!("layer '{alias}' has no band {}", r.band + 1));
+                return Err(format!("layer '{}' has no band {}", r.layer, r.band + 1));
             }
-            if !primary_bands.contains(&0) {
-                primary_bands.push(0);
-            }
+            push_primary_band(r.layer, 0);
             continue;
         }
         if let BandMathPrimary::Layer(src) = primary
-            && r.layer.eq_ignore_ascii_case(&src.layer_name)
+            && s.map().layer_by_name(&r.layer).is_some_and(|l| l.id == src.layer_id)
         {
             if r.band >= src.held().band_count() {
                 return Err(format!("layer '{}' has no band {}", src.layer_name, r.band + 1));
             }
-            if !primary_bands.contains(&r.band) {
-                primary_bands.push(r.band);
-            }
+            push_primary_band(r.layer, r.band);
             continue;
         }
         let pos = match extras.iter().position(|e| e.input.layer_name.eq_ignore_ascii_case(&r.layer)) {
@@ -2246,7 +2293,7 @@ fn band_math_plan(
             }
         }
     }
-    Ok(Some(BandMathPlan { primary_name, primary_ref_name, primary_bands, step_extras, extras, resampling }))
+    Ok(Some(BandMathPlan { primary_layer_id, primary_name, primary_bands, step_extras, extras, resampling }))
 }
 
 /// What an `approximated.resampled` notice says of `layer` resampled onto `primary`'s grid by
@@ -2419,7 +2466,7 @@ fn load_band_math_extras(
         // `project_values` leaves every cell without a value NaN: a resampled value equal to the
         // source's no-data marker (one bilinear made) is a value.
         let nodata = None;
-        remaps.record_resampled(source_id, layer_name.clone(), &plan.primary_name, used.id());
+        remaps.record_resampled(source_id, layer_name.clone(), plan.primary_layer_id, &plan.primary_name, used.id());
         storage.push(ExtraStorage::Resampled { layer: layer_name, bands: kept, nodata });
     }
     Ok(storage)
@@ -2428,9 +2475,9 @@ fn load_band_math_extras(
 fn collect_extra_bands<'a>(src: &'a Raster, plan: Option<&'a BandMathPlan>, storage: &'a [ExtraStorage]) -> Vec<rasterops::ExtraBand<'a>> {
     let mut out = Vec::new();
     if let Some(plan) = plan {
-        for &b in &plan.primary_bands {
-            if let Some(band) = src.bands.get(b) {
-                out.push(rasterops::ExtraBand { layer: &plan.primary_ref_name, band: b, data: &band.data, nodata: src.nodata });
+        for (layer, b) in &plan.primary_bands {
+            if let Some(band) = src.bands.get(*b) {
+                out.push(rasterops::ExtraBand { layer, band: *b, data: &band.data, nodata: src.nodata });
             }
         }
     }
@@ -2462,7 +2509,7 @@ fn collect_extra_bands<'a>(src: &'a Raster, plan: Option<&'a BandMathPlan>, stor
 fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
     let src = raster_of(s, super::imagery::raster_name(s.map(), p)?)?;
     let target = resample_target(s, p)?;
-    let bm_plan = band_math_plan(s, p, BandMathPrimary::Layer(&src), &[], false)?;
+    let bm_plan = band_math_plan(s, p, BandMathPrimary::Layer(&src), &[], 0, false)?;
     // Band math that reads other layers reads its layer whole, never a block at a time: a file
     // too large for that is refused rather than read from an overview, on a coarser grid.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2790,6 +2837,48 @@ pub(crate) fn is_legacy_chain(steps: &[Value]) -> bool {
     !steps.iter().any(|st| st.get("id").is_some_and(|v| !v.is_null()) || st.get("input").is_some_and(|v| !v.is_null()))
 }
 
+/// Whether any step in `steps` reads another raster beyond the step's current input: an explicit
+/// non-null `"input"` other than the immediately preceding step's `id`, a `bandMath` quoted reference
+/// on step 1 to a layer other than `primary`, or a `bandMath` quoted reference on a later step
+/// other than the immediately preceding step's `id` (or, in a legacy chain with no `id` or `input`,
+/// `primary` or `legacy_raster_name`, which both bind to the previous step's output). Such chains
+/// read whole rasters and never run a block at a time.
+pub(crate) fn chain_has_multi_input(steps: &[Value], primary: &str, legacy_raster_name: Option<&str>) -> bool {
+    let legacy = is_legacy_chain(steps);
+    let prev_id = |i: usize| -> Option<&str> {
+        (i > 0)
+            .then(|| steps.get(i - 1).and_then(|prev| prev.get("id")).and_then(Value::as_str).filter(|id| !id.trim().is_empty()))
+            .flatten()
+    };
+    steps.iter().enumerate().any(|(i, st)| {
+        if let Some(v) = st.get("input")
+            && !v.is_null()
+        {
+            let matches_prev = v.as_str().is_some_and(|name| prev_id(i).is_some_and(|id| name.eq_ignore_ascii_case(id)));
+            if !matches_prev {
+                return true;
+            }
+        }
+        if st.get("function").and_then(Value::as_str) != Some("bandMath") {
+            return false;
+        }
+        let Some(expr) = st.get("expression").and_then(Value::as_str) else {
+            return false;
+        };
+        rasterops::band_math_refs(expr).is_ok_and(|refs| {
+            if i == 0 {
+                refs.iter().any(|r| !r.layer.eq_ignore_ascii_case(primary))
+            } else if legacy {
+                refs.iter()
+                    .any(|r| !r.layer.eq_ignore_ascii_case(primary) && !legacy_raster_name.is_some_and(|n| r.layer.eq_ignore_ascii_case(n)))
+            } else {
+                let prev = prev_id(i);
+                refs.iter().any(|r| !prev.is_some_and(|id| r.layer.eq_ignore_ascii_case(id)))
+            }
+        })
+    })
+}
+
 /// Runs raster functions one after another, each on the previous one's output (or on a named
 /// earlier step `id` or raster layer via `input`, with `bandMath` able to combine them).
 fn function_chain(s: &mut Session, p: &Value) -> CmdResult {
@@ -2820,8 +2909,6 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
         }
     };
     let mut step_ids: Vec<Option<String>> = Vec::with_capacity(steps.len());
-    let mut step_grid_names: Vec<String> = Vec::with_capacity(steps.len());
-    let mut planned: Vec<ChainStepPlan> = Vec::with_capacity(steps.len());
     for (i, st) in steps.iter().enumerate() {
         let f = func(st);
         let id = match st.get("id") {
@@ -2834,8 +2921,14 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
             }
             Some(_) => return Err(format!("step {} ({f}): id must be a non-empty string", i + 1)),
         };
-        let candidates: Vec<StepCandidate<'_>> =
-            step_ids.iter().enumerate().filter_map(|(idx, sid)| sid.as_deref().map(|id| StepCandidate { index: idx, id })).collect();
+        step_ids.push(id);
+    }
+    let declared_ids: Vec<DeclaredStepId<'_>> =
+        step_ids.iter().enumerate().filter_map(|(idx, sid)| sid.as_deref().map(|id| DeclaredStepId { index: idx, id })).collect();
+    let mut step_grids: Vec<GridOrigin> = Vec::with_capacity(steps.len());
+    let mut planned: Vec<ChainStepPlan> = Vec::with_capacity(steps.len());
+    for (i, st) in steps.iter().enumerate() {
+        let f = func(st);
         let step_input = match st.get("input") {
             None | Some(Value::Null) => {
                 if i == 0 {
@@ -2845,8 +2938,15 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
                 }
             }
             Some(Value::String(name)) => {
-                if let Some(cand) = candidates.iter().find(|c| c.id.eq_ignore_ascii_case(name)) {
-                    ChainStepInput::Step(cand.index)
+                if let Some(decl) = declared_ids.iter().find(|c| c.id.eq_ignore_ascii_case(name)) {
+                    if decl.index >= i {
+                        return Err(format!(
+                            "step {} ({f}): input '{name}' cannot reference step {}'s id before it runs",
+                            i + 1,
+                            decl.index + 1
+                        ));
+                    }
+                    ChainStepInput::Step(decl.index)
                 } else {
                     let layer = super::given_layer(s.map(), st, "input").and_then(Result::ok).ok_or_else(|| {
                         format!("step {} ({f}): input '{name}' is neither an earlier step's id nor a raster layer", i + 1)
@@ -2870,27 +2970,26 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
             Some(_) => return Err(format!("step {} ({f}): input is a layer's name or id", i + 1)),
         };
         let target = resample_target(s, st).map_err(|e| format!("step {} ({f}): {e}", i + 1))?;
-        let (bm_primary, in_grid_name) = match step_input {
+        let (bm_primary, in_grid) = match step_input {
             ChainStepInput::Layer(idx) => {
                 let layer = chain_layers.get(idx).ok_or("missing chain input layer")?;
-                (BandMathPrimary::Layer(layer), layer.layer_name.clone())
+                (BandMathPrimary::Layer(layer), GridOrigin { layer_id: layer.layer_id, name: layer.layer_name.clone() })
             }
             ChainStepInput::Step(prev) => {
-                let prev_id = step_ids.get(prev).and_then(Option::as_deref);
-                let gname = step_grid_names.get(prev).cloned().unwrap_or_else(|| src.layer_name.clone());
-                let legacy_alias = legacy_chain.then_some(src.layer_name.as_str());
-                (BandMathPrimary::Step { index: prev, id: prev_id, legacy_alias, grid_name: gname.clone() }, gname)
+                let grid =
+                    step_grids.get(prev).cloned().unwrap_or_else(|| GridOrigin { layer_id: src.layer_id, name: src.layer_name.clone() });
+                let legacy_aliases = legacy_chain.then_some((src.layer_name.as_str(), src.held().name.as_str()));
+                (BandMathPrimary::Step { index: prev, legacy_aliases, grid: grid.clone() }, grid)
             }
         };
-        let bm_plan = band_math_plan(s, st, bm_primary, &candidates, true).map_err(|e| format!("step {} ({f}): {e}", i + 1))?;
+        let bm_plan = band_math_plan(s, st, bm_primary, &declared_ids, i, true).map_err(|e| format!("step {} ({f}): {e}", i + 1))?;
         if let Some(bm) = &bm_plan {
             for extra in &bm.extras {
                 add_layer(&mut chain_layers, extra.input.clone());
             }
         }
-        let out_grid_name = target.as_ref().map(|t| t.layer_name.clone()).unwrap_or(in_grid_name);
-        step_grid_names.push(out_grid_name);
-        step_ids.push(id);
+        let out_grid = target.as_ref().map(|t| GridOrigin { layer_id: t.layer_id, name: t.layer_name.clone() }).unwrap_or(in_grid);
+        step_grids.push(out_grid);
         planned.push(ChainStepPlan { step: st.clone(), func: f, input: step_input, target, bm_plan, last_use: None });
     }
     // Track the last step index that reads each step's output so unreferenced outputs drop early.
@@ -2916,15 +3015,19 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
     let names: Vec<_> = steps.iter().map(func).collect();
     let out = out_name(p, format!("{}_{}", src.layer_name, names.join("_")))?;
     let defaults = s.raster_defaults.clone();
-    // Multi-input chains (any step `input` or a `bandMath` reference to another raster/step) read
-    // whole rasters, never a block at a time: a file too large for that is refused rather than
-    // read from an overview on a coarser grid, including resample targets.
-    #[cfg(not(target_arch = "wasm32"))]
-    let multi_input = super::in_blocks::chain_has_multi_input(&steps, &src.layer_name);
-    #[cfg(not(target_arch = "wasm32"))]
-    if multi_input {
+    // Multi-input chains (and chains with a resample target) read whole rasters at full
+    // resolution, never a block at a time: any layer too large to read whole or holding an
+    // overview that cannot be re-read at full resolution (such as a remote COG opened in place)
+    // is refused rather than run on a coarser grid, including quoted extras and resample targets.
+    let multi_input = chain_has_multi_input(&steps, &src.layer_name, Some(&src.held().name));
+    let full_res = multi_input || planned.iter().any(|st| st.target.is_some());
+    if full_res {
         for layer in chain_layers.iter().chain(planned.iter().filter_map(|st| st.target.as_ref())) {
-            if super::in_blocks::plan_read(layer).is_some() {
+            #[cfg(not(target_arch = "wasm32"))]
+            let too_large = super::in_blocks::plan_read(layer).is_some();
+            #[cfg(target_arch = "wasm32")]
+            let too_large = false;
+            if too_large || (!layer.reads_local_file() && layer.held().overview.is_some()) {
                 return Err(format!(
                     "{}: too large to read whole at its full size, which a multi-input function chain needs: clip it to a smaller extent first",
                     layer.layer_name
@@ -2937,7 +3040,7 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
     // made so ([`super::in_blocks::chain_halo`]) reads the file as before.
     #[cfg(not(target_arch = "wasm32"))]
     if !multi_input
-        && let Some(halo) = super::in_blocks::chain_halo(&steps, &src.layer_name)
+        && let Some(halo) = super::in_blocks::chain_halo(&steps, &src.layer_name, Some(&src.held().name))
         && let Some(blocks) = super::in_blocks::plan(s, &src, &out)?
     {
         let last = planned.last().map(|st| st.step.clone()).unwrap_or_default();
@@ -2983,7 +3086,7 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
         // size (inputs and resample targets, counting shared cached buffers once) before reading
         // the first file.
         #[cfg(not(target_arch = "wasm32"))]
-        if multi_input {
+        if full_res {
             let whole = distinct_whole_read_samples(chain_layers.iter().chain(planned.iter().filter_map(|st| st.target.as_ref())));
             if !super::in_blocks::holds(whole) {
                 return Err(format!(
@@ -2994,8 +3097,7 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
         let mut loaded_layers: Vec<Read> = Vec::with_capacity(chain_layers.len());
         for layer in &chain_layers {
             let read = layer.read()?;
-            #[cfg(not(target_arch = "wasm32"))]
-            if multi_input && layer.file().is_some() && read.overview.is_some() {
+            if full_res && read.overview.is_some() {
                 return Err(format!(
                     "{}: too large to read whole at its full size, which a multi-input function chain needs: clip it to a smaller extent first",
                     layer.layer_name
@@ -3006,10 +3108,8 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
         let mut loaded_targets: Vec<Option<Read>> = Vec::with_capacity(planned.len());
         for (i, st) in planned.iter().enumerate() {
             let target = read_target(st.target.as_ref()).map_err(|e| format!("step {} ({}): {e}", i + 1, st.func))?;
-            #[cfg(not(target_arch = "wasm32"))]
-            if multi_input
+            if full_res
                 && let Some(target_input) = &st.target
-                && target_input.file().is_some()
                 && target.as_ref().is_some_and(|r| r.overview.is_some())
             {
                 return Err(format!(
@@ -4195,15 +4295,36 @@ fn chain_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inp
     };
     let primary = super::imagery::raster_name(map, p)?;
     push_named(&mut out, primary);
-    let mut step_ids: Vec<&str> = Vec::new();
-    for step in p.get("steps").and_then(Value::as_array).ok_or("steps is required")? {
+    let primary_held_name =
+        map.layer_by_name(primary).and_then(|l| l.raster.as_ref()).and_then(|rl| rl.data.as_ref()).map(|r| r.name.as_str());
+    let steps = p.get("steps").and_then(Value::as_array).ok_or("steps is required")?;
+    let legacy_chain = is_legacy_chain(steps);
+    let mut declared_ids: Vec<(usize, &str)> = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        if let Some(id) = ps(step, "id").filter(|id| !id.trim().is_empty()) {
+            declared_ids.push((i, id));
+        }
+    }
+    for (i, step) in steps.iter().enumerate() {
+        let f = step.get("function").and_then(Value::as_str).unwrap_or("?");
         match step.get("input") {
             None | Some(Value::Null) => {}
-            Some(Value::String(name)) if step_ids.iter().any(|id| id.eq_ignore_ascii_case(name)) => {}
-            Some(Value::String(name)) => match super::given_layer(map, step, "input") {
-                Some(Ok(l)) => push_layer(&mut out, l.id),
-                _ => push_named(&mut out, name),
-            },
+            Some(Value::String(name)) => {
+                if let Some((decl_idx, _)) = declared_ids.iter().find(|(_, id)| id.eq_ignore_ascii_case(name)) {
+                    if *decl_idx >= i {
+                        return Err(format!(
+                            "step {} ({f}): input '{name}' cannot reference step {}'s id before it runs",
+                            i + 1,
+                            decl_idx + 1
+                        ));
+                    }
+                } else {
+                    match super::given_layer(map, step, "input") {
+                        Some(Ok(l)) => push_layer(&mut out, l.id),
+                        _ => push_named(&mut out, name),
+                    }
+                }
+            }
             Some(Value::Number(_)) => {
                 let layer = super::given_layer(map, step, "input").transpose()?.ok_or("input is a layer's name or id")?;
                 push_layer(&mut out, layer.id);
@@ -4218,13 +4339,25 @@ fn chain_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inp
             && let Ok(refs) = rasterops::band_math_refs(expr)
         {
             for r in refs {
-                if !step_ids.iter().any(|id| id.eq_ignore_ascii_case(&r.layer)) {
-                    push_named(&mut out, &r.layer);
+                if let Some((decl_idx, _)) = declared_ids.iter().find(|(_, id)| id.eq_ignore_ascii_case(&r.layer)) {
+                    if *decl_idx >= i {
+                        return Err(format!(
+                            "step {} ({f}): '{}' cannot reference step {}'s id before it runs",
+                            i + 1,
+                            r.layer,
+                            decl_idx + 1
+                        ));
+                    }
+                    continue;
                 }
+                if i > 0
+                    && legacy_chain
+                    && (r.layer.eq_ignore_ascii_case(primary) || primary_held_name.is_some_and(|n| r.layer.eq_ignore_ascii_case(n)))
+                {
+                    continue;
+                }
+                push_named(&mut out, &r.layer);
             }
-        }
-        if let Some(id) = ps(step, "id").filter(|id| !id.trim().is_empty()) {
-            step_ids.push(id);
         }
     }
     Ok(out)
