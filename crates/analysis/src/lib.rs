@@ -231,6 +231,12 @@ pub trait Inputs {
     fn is_raster(&self, _layer: &str) -> bool {
         false
     }
+    /// Names of the layers and tables already in the project (empty when the provider doesn't
+    /// list them), so outputs named after a tool runs (such as secondary tables of a split CSV
+    /// report) don't collide with them.
+    fn taken_names(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// A vector layer by name as it is held, in its own system ([`Dataset::coord_crs`]), all of
     /// its features, for what is measured of it whole: an interpolation's `extent` naming it
     /// (#4071). Not for reading its rows, which [`Inputs::dataset`] gives in the run's system.

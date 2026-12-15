@@ -5923,9 +5923,11 @@ pub(crate) fn text_type<'a>(vals: impl Iterator<Item = &'a str>) -> FieldType {
     column.ty()
 }
 
-/// [`text_type`] a value at a time, so a column written a chunk at a time is typed as one.
+/// Infers a column's type (`Integer`, `Double`, or `Text`) one value at a time using the CSV
+/// reader's numeric-versus-text rules, so a column scanned or written a chunk at a time is typed as
+/// one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct TextColumn {
+pub struct TextColumn {
     ty: Option<FieldType>,
     /// A whole number a Double can't hold: fine in an Integer column, not in a Double one.
     whole_past_double: bool,
@@ -5933,7 +5935,7 @@ struct TextColumn {
 
 impl TextColumn {
     /// Adds a value's text; one that is empty once trimmed types nothing.
-    fn add(&mut self, v: &str) {
+    pub fn add(&mut self, v: &str) {
         let v = v.trim();
         if v.is_empty() {
             return;
@@ -5977,8 +5979,14 @@ impl TextColumn {
         }
     }
 
+    /// Whether the column has seen a value that keeps it `Text` (such as text, a leading-zero code
+    /// like `001`, or a number too long for `f64`), rather than only numbers or empty cells.
+    pub fn has_text(self) -> bool {
+        matches!(self.ty, Some(FieldType::Text)) || (self.ty == Some(FieldType::Double) && self.whole_past_double)
+    }
+
     /// The column's type: Text without values.
-    fn ty(self) -> FieldType {
+    pub fn ty(self) -> FieldType {
         match self.ty {
             Some(FieldType::Double) if self.whole_past_double => FieldType::Text,
             ty => ty.unwrap_or(FieldType::Text),

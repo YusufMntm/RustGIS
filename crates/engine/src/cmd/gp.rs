@@ -3057,6 +3057,9 @@ impl Inputs for MapInputs<'_> {
         // that same layer ([`inputs_in`]), never a raster.
         self.snap.map.layer_by_name(layer).is_some_and(|l| l.raster.is_some())
     }
+    fn taken_names(&self) -> Vec<String> {
+        self.snap.map.layers.iter().map(|l| l.name.clone()).chain(self.snap.tables.iter().map(|t| t.name.clone())).collect()
+    }
     fn table(&self, id: u32) -> Option<&Dataset> {
         // Converted before the run when the tool's parameters give its number ([`inputs_in`]);
         // else read as it is only in the system the tool works in, as a layer is, or when the
@@ -9628,5 +9631,19 @@ mod fields_alone_tests {
         assert_eq!(data["pts"].fields.len(), 4);
         drop((streamed, whole));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `MapInputs::taken_names` lists both the active map's layers and the project's standalone
+    /// tables so tools that name secondary outputs in `finish` (like split CSV reports) avoid
+    /// colliding with them.
+    #[test]
+    fn map_inputs_taken_names_lists_layers_and_tables() {
+        let mut s = Session::new(crate::Project::default());
+        s.map_mut().add_dataset(points());
+        s.project.add_table(Dataset::new("glr report term", rustgis_data::GeometryType::None, Vec::new()));
+        let inputs = map_inputs(&s, None, &json!({}), Tiled::ByPath).unwrap();
+        let taken = inputs.taken_names();
+        assert!(taken.iter().any(|n| n == "pts"), "{taken:?}");
+        assert!(taken.iter().any(|n| n == "glr report term"), "{taken:?}");
     }
 }

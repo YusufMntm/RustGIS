@@ -653,6 +653,9 @@ pub struct Job {
     /// how the run was set up, not what it gave, so a run that gives nothing else still says it
     /// finished without output.
     staging: Option<Note>,
+    /// Layer and table names already in the project when the run was prepared, so secondary tables
+    /// from a split CSV report don't collide with them in [`finish`].
+    taken: Vec<String>,
 }
 
 impl Job {
@@ -1114,6 +1117,7 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
         crs,
         notes: Vec::new(),
         staging,
+        taken: inputs.taken_names(),
     };
 
     let n_outputs = meta.params.iter().filter(|p| p.role == Role::Output).count();
@@ -1151,7 +1155,11 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
                 // A name a layer, a table or an earlier output of this run has gets a number, so two
                 // runs don't give two layers of one name. Said when it was the name given.
                 let taken = |n: &str| {
-                    inputs.dataset(n).is_some() || inputs.raster(n).is_some() || job.outputs.iter().any(|(_, o)| o.eq_ignore_ascii_case(n))
+                    inputs.dataset(n).is_some()
+                        || inputs.raster(n).is_some()
+                        || inputs.is_raster(n)
+                        || job.taken.iter().any(|o| o.eq_ignore_ascii_case(n))
+                        || job.outputs.iter().any(|(_, o)| o.eq_ignore_ascii_case(n))
                 };
                 let free = numbered(base, &suffix, taken);
                 if given.is_some() && free != name {
@@ -1885,17 +1893,30 @@ fn header_like(block: &[u8]) -> bool {
     true
 }
 
-/// Calls `f(line, column, range)` for each cell of a CSV, by comma, quotes kept (a quoted cell
-/// may hold commas and line breaks); `line` counts records, blank ones included. A step of the
-/// progress, counted once a MiB ([`CANCEL_EVERY`]), when Cancel is looked at too.
-fn for_each_csv_cell(bytes: &[u8], mut f: impl FnMut(usize, usize, std::ops::Range<usize>)) -> rustgis_data::Result<()> {
-    let (mut line, mut col, mut start, mut quoted, mut counted) = (0usize, 0usize, 0usize, false, 0usize);
-    rustgis_data::progress::begin(bytes.len());
-    for (at, &b) in bytes.iter().enumerate() {
-        if at == 0 || at >= counted + CANCEL_EVERY {
+/// Where the header record starts in a CSV, following `csv::Reader` (and `read_csv_with_budget`):
+/// after an optional UTF-8 byte-order mark and any leading empty lines (`\n`, `\r\n`, `\r`). A line
+/// with spaces or quotes is not empty and starts the header itself.
+fn csv_header_start(bytes: &[u8]) -> usize {
+    let mut i = if bytes.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
+    while bytes.get(i).is_some_and(|&b| b == b'\n' || b == b'\r') {
+        i += 1;
+    }
+    i
+}
+
+/// Calls `f(line, column, range)` for each cell of a CSV from `start_at` onward, by comma, quotes
+/// kept (a quoted cell may hold commas and line breaks); `line` counts records from the header
+/// (`0`). A step of the progress, counted once a MiB ([`CANCEL_EVERY`]), when Cancel is looked at
+/// too.
+fn for_each_csv_cell(bytes: &[u8], start_at: usize, mut f: impl FnMut(usize, usize, std::ops::Range<usize>)) -> rustgis_data::Result<()> {
+    let (mut line, mut col, mut start, mut quoted, mut counted) = (0usize, 0usize, start_at, false, start_at);
+    rustgis_data::progress::begin(bytes.len().saturating_sub(start_at));
+    for at in start_at..bytes.len() {
+        if at == start_at || at >= counted + CANCEL_EVERY {
             rustgis_data::progress::step(at - counted)?;
             counted = at;
         }
+        let Some(&b) = bytes.get(at) else { break };
         match b {
             b'"' => quoted = !quoted,
             b',' if !quoted => {
@@ -1904,6 +1925,10 @@ fn for_each_csv_cell(bytes: &[u8], mut f: impl FnMut(usize, usize, std::ops::Ran
                 start = at + 1;
             }
             b'\n' if !quoted => {
+                f(line, col, start..at);
+                (line, col, start) = (line + 1, 0, at + 1);
+            }
+            b'\r' if !quoted && bytes.get(at + 1) != Some(&b'\n') => {
                 f(line, col, start..at);
                 (line, col, start) = (line + 1, 0, at + 1);
             }
@@ -1921,7 +1946,7 @@ fn for_each_csv_cell(bytes: &[u8], mut f: impl FnMut(usize, usize, std::ops::Ran
 fn cell_text(cell: &[u8]) -> &str {
     let Ok(text) = std::str::from_utf8(cell) else { return "\u{fffd}" };
     let text = text.trim_matches(|c: char| c == '\r' || c == ' ' || c == '\t');
-    text.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(text)
+    text.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(text).trim_matches(|c: char| c == '\r' || c == ' ' || c == '\t')
 }
 
 /// Whether a cell is a number that isn't finite, as the runner writes one (`NaN`, `inf`, `-inf`).
@@ -1931,61 +1956,69 @@ fn non_finite_cell(text: &str) -> bool {
 }
 
 /// Empties, in place, the cells of a staged CSV (or one table of it) that aren't a finite number
-/// (`NaN`, `inf`) in columns whose other cells are all numbers, and says how many: the runner
-/// writes a value it has none for that way (Generalized Linear Regression's VIF for the
-/// Intercept, #4501), and the CSV reader would read the whole column as text. 0, leaving it as it
-/// was, when there is none. The header line is left as it is. No second copy of the file is kept:
-/// each cell is moved back over the ones emptied before it. The only cell of a line is written as
-/// `""`, so the row stays. Each pass is a step of the progress,
-/// counted once a MiB, when Cancel is looked at too: stopped while counting, the file is left as it
-/// was; while emptying, it is left half-written, not to be read.
+/// (`NaN`, `inf`) in columns whose other cells are all numbers under the CSV reader's own rule
+/// ([`rustgis_data::io::TextColumn`]), and says how many: the runner writes a value it has none
+/// for that way (Generalized Linear Regression's VIF for the Intercept, #4501), and the CSV
+/// reader would read the whole column as text. 0, leaving it as it was, when there is none. The
+/// header line (found after any leading empty records the CSV reader skips, [`csv_header_start`])
+/// is left as it is. No second copy of the file is kept: each cell is moved back over the ones
+/// emptied before it. The only cell of a line is written as `""`, so the row stays. Each pass is a
+/// step of the progress, counted once a MiB, when Cancel is looked at too: stopped while counting,
+/// the file is left as it was; while emptying, it is left half-written, not to be read.
 fn non_finite_cells_emptied(bytes: &mut Vec<u8>) -> rustgis_data::Result<usize> {
-    // Per column: whether every other non-empty cell is a finite number, and whether one isn't.
-    let mut numeric: Vec<(bool, bool)> = Vec::new();
-    for_each_csv_cell(bytes, |line, col, range| {
+    let header_start = csv_header_start(bytes);
+    // Per column: the CSV reader's inferred type for the other cells, and whether one is non-finite.
+    let mut columns: Vec<(rustgis_data::io::TextColumn, bool)> = Vec::new();
+    for_each_csv_cell(bytes, header_start, |line, col, range| {
         if line == 0 {
             return;
         }
-        if numeric.len() <= col {
-            numeric.resize(col + 1, (true, false));
+        if columns.len() <= col {
+            columns.resize(col + 1, (rustgis_data::io::TextColumn::default(), false));
         }
         let text = cell_text(bytes.get(range).unwrap_or_default());
-        if let Some(c) = numeric.get_mut(col) {
+        if let Some((column, some)) = columns.get_mut(col) {
             if non_finite_cell(text) {
-                c.1 = true;
-            } else if !text.is_empty() && !text.parse::<f64>().is_ok_and(f64::is_finite) {
-                c.0 = false;
+                *some = true;
+            } else if !rustgis_data::Value::is_null_marker(text) {
+                column.add(text);
             }
         }
     })?;
-    let emptied = |col: usize| numeric.get(col).is_some_and(|&(all, some)| all && some);
-    if !(0..numeric.len()).any(emptied) {
+    let emptied = |col: usize| columns.get(col).is_some_and(|&(column, some)| some && !column.has_text());
+    if !(0..columns.len()).any(emptied) {
         return Ok(0);
     }
     // Read at `read`, written back at `written` (never past it): a cell is copied as it is read,
     // and taken back at its end when it is one to empty, but for a `\r` ending its line.
     let (mut line, mut col, mut quoted, mut cell_at, mut written, mut counted, mut count) =
-        (0usize, 0usize, false, 0usize, 0usize, 0usize, 0usize);
-    rustgis_data::progress::begin(bytes.len());
+        (0usize, 0usize, false, header_start, header_start, header_start, 0usize);
+    rustgis_data::progress::begin(bytes.len().saturating_sub(header_start));
     let len = bytes.len();
-    for read in 0..=len {
-        if read == 0 || read >= counted + CANCEL_EVERY {
+    for read in header_start..=len {
+        if read == header_start || read >= counted + CANCEL_EVERY {
             rustgis_data::progress::step(read - counted)?;
             counted = read;
         }
         let b = bytes.get(read).copied();
+        let line_end = match b {
+            Some(b'\n') => !quoted,
+            Some(b'\r') if bytes.get(read + 1) != Some(&b'\n') => !quoted,
+            _ => false,
+        };
         let end = match b {
             Some(b'"') => {
                 quoted = !quoted;
                 false
             }
-            Some(b',' | b'\n') => !quoted,
+            Some(b',') => !quoted,
+            _ if line_end => true,
             Some(_) => false,
             None => true,
         };
         if end {
             if line > 0 && emptied(col) && non_finite_cell(cell_text(bytes.get(cell_at..written).unwrap_or_default())) {
-                let cr = bytes.get(cell_at..written).is_some_and(|c| c.ends_with(b"\r"));
+                let cr = b == Some(b'\n') && bytes.get(cell_at..written).is_some_and(|c| c.ends_with(b"\r"));
                 written = cell_at;
                 // A line of one cell is kept as `""`, as a blank line is no row at all; the word
                 // emptied (at least three bytes) leaves room for it and a `\r`.
@@ -1998,7 +2031,7 @@ fn non_finite_cells_emptied(bytes: &mut Vec<u8>) -> rustgis_data::Result<usize> 
                 }
                 count += 1;
             }
-            if b == Some(b'\n') {
+            if line_end {
                 (line, col) = (line + 1, 0);
             } else {
                 col += 1;
@@ -2017,31 +2050,74 @@ fn non_finite_cells_emptied(bytes: &mut Vec<u8>) -> rustgis_data::Result<usize> 
     Ok(count)
 }
 
-/// The name of a later block of a multi-table report: the output's, then the block's first header
-/// cell ("glr report term"), or its number where that cell is empty or the name is taken.
-fn block_name(output: &str, bytes: &[u8], block: &std::ops::Range<usize>, taken: &[String]) -> String {
-    let line = bytes.get(block.clone()).unwrap_or_default();
-    let line = line.split(|&b| b == b'\n').next().unwrap_or_default();
-    let first = line.split(|&b| b == b',').next().unwrap_or_default();
-    let first = String::from_utf8_lossy(first);
-    let first = first.trim().trim_matches('"').trim();
-    let name = format!("{output} {first}");
-    if !first.is_empty() && !taken.contains(&name) {
-        return name;
+/// The first cell of the first non-empty CSV record in `bytes`, parsed with CSV quoting rules
+/// (RFC 4180: a quoted cell may hold commas and line breaks, and `""` is a literal `"`), trimmed.
+fn first_csv_cell(bytes: &[u8]) -> String {
+    let start = csv_header_start(bytes);
+    let rest = bytes.get(start..).unwrap_or_default();
+    if rest.first() == Some(&b'"') {
+        let mut cell = Vec::new();
+        let mut i = 1;
+        let mut in_quotes = true;
+        while let Some(&b) = rest.get(i) {
+            if in_quotes {
+                if b == b'"' {
+                    if rest.get(i + 1) == Some(&b'"') {
+                        cell.push(b'"');
+                        i += 2;
+                        continue;
+                    }
+                    in_quotes = false;
+                } else {
+                    cell.push(b);
+                }
+            } else if matches!(b, b',' | b'\n' | b'\r') {
+                break;
+            } else {
+                cell.push(b);
+            }
+            i += 1;
+        }
+        String::from_utf8_lossy(&cell).trim().to_string()
+    } else {
+        let end = rest.iter().position(|&b| matches!(b, b',' | b'\n' | b'\r')).unwrap_or(rest.len());
+        String::from_utf8_lossy(rest.get(..end).unwrap_or_default()).trim().to_string()
     }
-    (taken.len() + 1..).map(|n| format!("{output} {n}")).find(|n| !taken.contains(n)).unwrap_or(name)
+}
+
+/// The name of a later block of a multi-table report: the output's, then the block's first header
+/// cell ("glr report term"), numbered with [`numbered`] where that cell is empty or the name is
+/// already taken (by an existing layer or table, or by another output of this run).
+fn block_name(output: &str, bytes: &[u8], block: &std::ops::Range<usize>, taken: &[String]) -> String {
+    let first = first_csv_cell(bytes.get(block.clone()).unwrap_or_default());
+    let suffix = if first.is_empty() {
+        String::new()
+    } else {
+        let capped: String = first.chars().take(MAX_OUTPUT_NAME / 2).collect();
+        format!(" {capped}")
+    };
+    let is_taken = |n: &str| n.eq_ignore_ascii_case(output) || taken.iter().any(|t| t.eq_ignore_ascii_case(n));
+    numbered(output, &suffix, is_taken)
 }
 
 /// What a split report says: how many tables it holds, and the ones read (one that couldn't be
 /// read says why).
 fn blocks_note(output: &str, tables: usize, read: &[String]) -> String {
     let names: Vec<String> = read.iter().map(|n| format!("'{n}'")).collect();
-    format!("{output}: the report holds {tables} tables of different widths, each read under its own header: {}", names.join(", "))
+    let how = if read.len() == tables {
+        "each read under its own header".to_string()
+    } else if read.len() == 1 {
+        "1 read under its own header".to_string()
+    } else {
+        format!("{} read under their own headers", read.len())
+    };
+    format!("{output}: the report holds {tables} tables of different widths, {how}: {}", names.join(", "))
 }
 
 /// [`load`], for a staged `.csv` output (or one table of it) first with its cells that aren't a
 /// finite number emptied in numeric columns ([`non_finite_cells_emptied`]), counted in `emptied`
-/// for the output's one notice ([`emptied_note`]). Any other output is read as it is.
+/// for the output's one notice ([`emptied_note`]) only when the table actually loads. Any other
+/// output is read as it is.
 #[expect(clippy::too_many_arguments, reason = "load's arguments, and the count for the output's one notice")]
 fn load_csv_part(
     file_name: &str,
@@ -2054,16 +2130,21 @@ fn load_csv_part(
     emptied: &mut usize,
 ) -> Option<OutputLayer> {
     let csv = Path::new(file_name).extension().is_some_and(|e| e.eq_ignore_ascii_case("csv"));
+    let mut part_emptied = 0;
     if csv {
         match non_finite_cells_emptied(bytes) {
-            Ok(n) => *emptied += n,
+            Ok(n) => part_emptied = n,
             Err(e) => {
                 messages.push(format!("{layer_name}: {e}"));
                 return None;
             }
         }
     }
-    load(file_name, bytes, layer_name, job, dir, messages, losses)
+    let loaded = load(file_name, bytes, layer_name, job, dir, messages, losses);
+    if loaded.is_some() {
+        *emptied += part_emptied;
+    }
+    loaded
 }
 
 /// The one notice for an output's cells read as empty ([`load_csv_part`]), all its tables
@@ -2102,6 +2183,7 @@ pub fn finish(job: &Job, files: &mut [(String, Vec<u8>)], lines: &[String], dir:
     }
     messages.extend(lines.into_iter().take(40).map(str::to_string));
 
+    let mut taken: Vec<String> = job.taken.iter().chain(job.outputs.iter().map(|(_, n)| n)).cloned().collect();
     let mut layers = Vec::new();
     for (file, name) in &job.outputs {
         // A tool may pick its own extension (a shapefile for a vector output).
@@ -2135,18 +2217,19 @@ pub fn finish(job: &Job, files: &mut [(String, Vec<u8>)], lines: &[String], dir:
         // A report made of tables of different widths (Generalized Linear Regression's model
         // block, then its terms, #4501): each is read as its own table under its own header, so
         // none loses the columns past the first's. The first keeps the output's name; the others
-        // are named after their header's first cell.
-        // The names given (each block's, read or not) and the tables read, which the note lists:
-        // one that wasn't read has said why.
-        let (mut given, mut read) = (Vec::new(), Vec::new());
+        // are named after their header's first cell, numbered against existing project names and
+        // earlier outputs of this run.
+        let mut read = Vec::new();
         for (i, block) in blocks.iter().enumerate() {
-            let block_name = if i == 0 { name.clone() } else { block_name(name, bytes, block, &given) };
+            let block_name = if i == 0 { name.clone() } else { block_name(name, bytes, block, &taken) };
             let mut part = bytes.get(block.clone()).unwrap_or_default().to_vec();
             if let Some(l) = load_csv_part(f, &mut part, &block_name, job, dir, &mut messages, &mut losses, &mut emptied) {
                 layers.push(l);
                 read.push(block_name.clone());
             }
-            given.push(block_name);
+            if i > 0 {
+                taken.push(block_name);
+            }
         }
         emptied_note(name, emptied, &mut losses);
         if !read.is_empty() {
