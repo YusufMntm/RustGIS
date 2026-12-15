@@ -50,7 +50,7 @@ fn definition_query_filters_histograms_and_clearing_restores_all_rows() {
             ]
     ));
 
-    // Matches `table.statistics` on the same filtered layer.
+    // Matches `table.statistics` on the same filtered layer (not windowed, so both count rows alike).
     let stats = s.run("table.statistics", &json!({"layer": "pontos", "field": "v"})).unwrap();
     assert_eq!((v["rows"].clone(), v["hiddenByQuery"].clone()), (stats["rows"].clone(), stats["hiddenByQuery"].clone()));
     assert_eq!((v["histograms"][0]["min"].clone(), v["histograms"][0]["max"].clone()), (stats["min"].clone(), stats["max"].clone()));

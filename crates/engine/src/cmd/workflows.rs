@@ -3281,8 +3281,10 @@ pub(super) fn numeric_fields(ds: &Dataset, p: &Value) -> Result<Vec<usize>, Stri
     }
 }
 
-/// Histograms and correlations over the rows the layer's definition query keeps, matching
-/// `table.statistics` (#4518).
+/// Histograms and correlations over the rows the layer's definition query keeps (#4518), read
+/// through `Layer::query_rows` as the map reads them. On a layer that holds all its rows this
+/// matches `table.statistics`; on a windowed layer a query on `@row_number` counts from the
+/// window's source offset here, as on the map, while `table.statistics` counts resident rows.
 fn explore(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let l = s.map().layer(id).ok_or("no such layer")?;
