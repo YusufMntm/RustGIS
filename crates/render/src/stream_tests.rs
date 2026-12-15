@@ -804,6 +804,7 @@ fn layout_export_keeps_all_drawn_legend_classes() {
             extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -1632,6 +1633,7 @@ fn layout_export_rejects_unopened_local_shapefiles_and_required_masks() {
                 extent_fill: None,
                 more_extents: Vec::new(),
                 extent_numbers: false,
+                hide_graticule: false,
                 border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
                 border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
                 bearing: 0.0,
@@ -2721,6 +2723,25 @@ fn shapefile_draw_fields_match_resident_pixels() {
     resident.layers[0].source = Some(SourceLayer::from_path(path.to_string_lossy(), None, Box::new(source)));
     let rendered = render_cpu(&mut resident, &view, true, false, &mut None, &Env::default()).unwrap();
     assert_eq!(rendered.pixmap.data(), expected.pixmap.data());
+}
+
+/// A streamed draw reads the fields a label class's callout line starts at (#4558).
+#[test]
+fn a_streamed_draw_reads_the_callout_line_fields() {
+    let ds = Dataset::new(
+        "lines",
+        GeometryType::Point,
+        vec![Field::new("spare", FieldType::Text), Field::new("FROM_X", FieldType::Double), Field::new("FROM_Y", FieldType::Double)],
+    );
+    let mut map = Map::new("lines");
+    map.basemap = rustgis_map::Basemap::Blank;
+    map.add_dataset(ds);
+    let layer = &mut map.layers[0];
+    layer.labels.enabled = true;
+    layer.labels.default.field = "spare".into();
+    assert_eq!(draw_fields(layer), Some(vec![0]));
+    layer.labels.default.callout_from = Some(["FROM_X".into(), "FROM_Y".into()]);
+    assert_eq!(draw_fields(layer), Some(vec![0, 1, 2]));
 }
 
 /// A broad interactive draw says when it samples, and a zoomed view within the same

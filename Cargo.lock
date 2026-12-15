@@ -3446,6 +3446,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lzma-rust2"
+version = "0.26.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
+
+[[package]]
 name = "md-5"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5339,6 +5345,7 @@ dependencies = [
  "flatbuffers",
  "flate2",
  "flatgeobuf",
+ "foldhash 0.2.0",
  "futures-core",
  "geo",
  "geozero",
@@ -5369,6 +5376,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sevenz-rust2",
  "sha2 0.11.3",
  "shapefile",
  "sysinfo",
@@ -6027,6 +6035,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sevenz-rust2"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ab5b2612d7dfdab380507d98c3264f332cd4a4a125de4d853f258c455acdbd0"
+dependencies = [
+ "crc32fast",
+ "js-sys",
+ "lzma-rust2",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6483,9 +6503,8 @@ dependencies = [
 
 [[package]]
 name = "terrio-crs"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d124e9e86edd71bee6c3fb601d90e689b583e35aa48b349a908559bfebbe4407"
+version = "0.4.0"
+source = "git+https://github.com/opengeos/terrio?rev=a9ff7e1e00a3f169000a730d3adcfb74ceefdd2a#a9ff7e1e00a3f169000a730d3adcfb74ceefdd2a"
 dependencies = [
  "geographiclib-rs",
  "libc",
