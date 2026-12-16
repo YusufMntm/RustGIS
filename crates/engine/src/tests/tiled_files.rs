@@ -895,8 +895,26 @@ fn function_chain_multi_input_refuses_files_too_large_to_read_whole() {
     s.run("layer.remove", &json!({"layer": "implicit_prev"})).unwrap();
 
     // Renaming a tiled layer leaves its held raster name (`checks`) unchanged: a legacy chain
-    // quoting `'checks'` in step 2 still routes through block streaming and reads step 1's output.
+    // quoting `'checks'` in step 1 or step 2 still routes through block streaming.
     s.run("layer.rename", &json!({"layer": "checks", "name": "elev_checks"})).unwrap();
+    let legacy_renamed_step1 = json!({
+        "layer": "elev_checks",
+        "steps": [
+            {"function": "bandMath", "expression": "'checks' * 2 + 1"}
+        ],
+        "name": "legacy_renamed_step1"
+    });
+    assert!(matches!(
+        s.review(&scope, &crate::policy::Call::command("raster.functionChain", legacy_renamed_step1.clone())),
+        crate::policy::Outcome::NeedsApproval(_)
+    ));
+    let res = s.run("raster.functionChain", &legacy_renamed_step1).unwrap();
+    let full = rustgis_data::raster::read_path(std::path::Path::new(res["path"].as_str().unwrap())).unwrap();
+    assert_eq!((full.width, full.height, full.overview), (1000, 1000, None));
+    assert_eq!(full.bands[0].data[0], 1.0);
+    assert_eq!(full.bands[0].data[1], 15.0);
+    s.run("layer.remove", &json!({"layer": "legacy_renamed_step1"})).unwrap();
+
     let legacy_renamed = json!({
         "layer": "elev_checks",
         "steps": [

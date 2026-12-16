@@ -48234,6 +48234,15 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
     let bad_input_type = json!({"layer": "dem", "steps": [{"function": "slope", "input": true}]});
     assert_eq!(spec.inputs.unwrap()(&ctx, &bad_input_type).err().unwrap(), "step 1 (slope): input is a layer's name or id");
 
+    // Step-count bounds apply in `chain_inputs` before scanning step ids.
+    let empty_steps = json!({"layer": "dem", "steps": []});
+    assert_eq!(spec.inputs.unwrap()(&ctx, &empty_steps).err().unwrap(), "give 1 to 20 steps");
+    let too_many_steps = json!({
+        "layer": "dem",
+        "steps": (0..21).map(|i| json!({"function": "slope", "id": format!("s{i}")})).collect::<Vec<_>>()
+    });
+    assert_eq!(spec.inputs.unwrap()(&ctx, &too_many_steps).err().unwrap(), "give 1 to 20 steps");
+
     // 8. Resampling the same layer twice with different methods counts it once by source identity
     // and keeps both target/method details in the notice.
     let mark = s.notice_mark();
@@ -48316,9 +48325,9 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
     assert_eq!(err, "step 1 (bandMath): two layers are named 'dup': rename one, or give the layer's id");
     assert_eq!(err_inputs, err);
 
-    // Quoting a name shared by two raster layers is refused with the same wording as a duplicate
-    // string `input`, whether `input` selects the shadowed `dup1` or the top `dup2`, and in
-    // `raster.function` as well.
+    // Quoting a name shared by two raster layers is refused without suggesting a layer id (quoted
+    // bandMath names cannot take an id), whether `input` selects the shadowed `dup1` or the top
+    // `dup2`, in `raster.function`, and in legacy chains without `id`/`input`.
     let dup_mixed = json!({
         "layer": "dem",
         "steps": [{"function": "bandMath", "input": dup1_id, "expression": "b1 + 'dup'"}],
@@ -48327,7 +48336,7 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
     let ctx = crate::cmd::InputSource::input_context(&s);
     let err_inputs = spec.inputs.unwrap()(&ctx, &dup_mixed).err().unwrap();
     let err = s.run("raster.functionChain", &dup_mixed).unwrap_err();
-    assert_eq!(err, "step 1 (bandMath): two layers are named 'dup': rename one, or give the layer's id");
+    assert_eq!(err, "step 1 (bandMath): two layers are named 'dup': rename one");
     assert_eq!(err_inputs, err);
 
     let dup_same = json!({
@@ -48338,7 +48347,7 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
     let ctx = crate::cmd::InputSource::input_context(&s);
     let err_inputs = spec.inputs.unwrap()(&ctx, &dup_same).err().unwrap();
     let err = s.run("raster.functionChain", &dup_same).unwrap_err();
-    assert_eq!(err, "step 1 (bandMath): two layers are named 'dup': rename one, or give the layer's id");
+    assert_eq!(err, "step 1 (bandMath): two layers are named 'dup': rename one");
     assert_eq!(err_inputs, err);
 
     let fn_spec = s.registry.get("raster.function").unwrap();
@@ -48351,7 +48360,32 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
     let ctx = crate::cmd::InputSource::input_context(&s);
     let err_inputs = fn_spec.inputs.unwrap()(&ctx, &dup_fn).err().unwrap();
     let err = s.run("raster.function", &dup_fn).unwrap_err();
-    assert_eq!(err, "two layers are named 'dup': rename one, or give the layer's id");
+    assert_eq!(err, "two layers are named 'dup': rename one");
+    assert_eq!(err_inputs, err);
+
+    let dup_legacy_step1 = json!({
+        "layer": "dem",
+        "steps": [{"function": "bandMath", "expression": "b1 + 'dup'"}],
+        "name": "dup_legacy_step1"
+    });
+    let ctx = crate::cmd::InputSource::input_context(&s);
+    let err_inputs = spec.inputs.unwrap()(&ctx, &dup_legacy_step1).err().unwrap();
+    let err = s.run("raster.functionChain", &dup_legacy_step1).unwrap_err();
+    assert_eq!(err, "step 1 (bandMath): two layers are named 'dup': rename one");
+    assert_eq!(err_inputs, err);
+
+    let dup_legacy_step2 = json!({
+        "layer": "dem",
+        "steps": [
+            {"function": "bandMath", "expression": "b1 * 2"},
+            {"function": "bandMath", "expression": "b1 + 'dup'"}
+        ],
+        "name": "dup_legacy_step2"
+    });
+    let ctx = crate::cmd::InputSource::input_context(&s);
+    let err_inputs = spec.inputs.unwrap()(&ctx, &dup_legacy_step2).err().unwrap();
+    let err = s.run("raster.functionChain", &dup_legacy_step2).unwrap_err();
+    assert_eq!(err, "step 2 (bandMath): two layers are named 'dup': rename one");
     assert_eq!(err_inputs, err);
 
     // Two distinct grids sharing display name `dup_grid` selected by numeric `input`, both
@@ -48443,6 +48477,56 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
         )
         .unwrap_err();
     assert!(err.contains("8") && err.contains("7") && err.contains("project or clip"), "{err}");
+
+    // Mode resampling (and `average` on a palette source, which runs `mode`) charges ~3× the
+    // source samples one target cell covers, while non-palette `average` stays unchanged.
+    // Resampling 4×2 (100m) onto 2×1 (200m): each target cell covers 2×2 = 4 source pixels ->
+    // mode scratch = 12, projected = 2, peak = 14; non-palette average peak = 2 * (1 + 1) = 4.
+    let palette = Raster::new(
+        "pal_fine",
+        4,
+        2,
+        vec![vec![1.0, 1.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0]],
+        gt,
+        utm,
+        None,
+        ColorHint::Palette(vec![[0, 0, 0, 255], [255, 0, 0, 255], [0, 255, 0, 255]]),
+        "UInt8",
+    )
+    .unwrap();
+    s.map_mut().add_raster("pal_fine".to_string(), rustgis_map::raster::RasterLayer::from_path(palette, "pal_fine.tif".to_string()));
+    crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(10)));
+    s.run(
+        "raster.functionChain",
+        &json!({
+            "layer": "cover_coarse",
+            "steps": [{"function": "bandMath", "expression": "b1 + 'dem'", "resampling": "average"}],
+            "name": "avg_non_palette_ok"
+        }),
+    )
+    .unwrap();
+    let err = s
+        .run(
+            "raster.functionChain",
+            &json!({
+                "layer": "cover_coarse",
+                "steps": [{"function": "bandMath", "expression": "b1 + 'dem'", "resampling": "mode"}],
+                "name": "mode_refused"
+            }),
+        )
+        .unwrap_err();
+    assert!(err.contains("14") && err.contains("10") && err.contains("project or clip"), "{err}");
+    let err = s
+        .run(
+            "raster.functionChain",
+            &json!({
+                "layer": "cover_coarse",
+                "steps": [{"function": "bandMath", "expression": "b1 + 'pal_fine'", "resampling": "average"}],
+                "name": "palette_avg_refused"
+            }),
+        )
+        .unwrap_err();
+    assert!(err.contains("14") && err.contains("10") && err.contains("project or clip"), "{err}");
 }
 
 #[test]
@@ -48536,6 +48620,38 @@ fn function_chain_legacy_quoted_primary_reads_previous_step_and_preserves_raster
     let elev_key = (map_id, s.map().layer_by_name("elevation").unwrap().id);
     let new_dem_key = (map_id, s.map().layer_by_name("dem").unwrap().id);
 
+    // Legacy step 1 also preserves quoting the primary's held raster name (`'dem'`) after rename,
+    // without binding the unrelated new `dem` layer (10 + 1 = 11, not 100 + 1 = 101).
+    let legacy_step1_old_name = json!({
+        "layer": "elevation",
+        "steps": [
+            {"function": "bandMath", "expression": "'dem' + 1"}
+        ],
+        "name": "legacy_step1_renamed_old"
+    });
+    let ctx = crate::cmd::InputSource::input_context(&s);
+    let bound = spec.inputs.unwrap()(&ctx, &legacy_step1_old_name).unwrap();
+    assert_eq!(bound.layers, vec![elev_key]);
+    let res = s.run("raster.functionChain", &legacy_step1_old_name).unwrap();
+    assert_eq!(pixels(&s, &res), vec![11.0; 4]);
+
+    // Multi-band primary renamed: legacy step 1 quoting its held raster name reads any of its bands.
+    let multi =
+        Raster::new("multi_orig", 2, 2, vec![vec![1.0; 4], vec![7.0; 4]], gt, utm, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+    s.map_mut().add_raster("multi_orig".to_string(), rustgis_map::raster::RasterLayer::from_path(multi, "multi_orig.tif".to_string()));
+    s.run("layer.rename", &json!({"layer": "multi_orig", "name": "multi_renamed"})).unwrap();
+    let res = s
+        .run(
+            "raster.functionChain",
+            &json!({
+                "layer": "multi_renamed",
+                "steps": [{"function": "bandMath", "expression": "'multi_orig'.b2 + 1"}],
+                "name": "legacy_step1_multiband_old"
+            }),
+        )
+        .unwrap();
+    assert_eq!(pixels(&s, &res), vec![8.0; 4]);
+
     let legacy_old_name = json!({
         "layer": "elevation",
         "steps": [
@@ -48580,7 +48696,21 @@ fn function_chain_legacy_quoted_primary_reads_previous_step_and_preserves_raster
         .unwrap();
     assert_eq!(pixels(&s, &res), vec![40.0; 4]);
 
-    // With `id` present, the new rules apply: `'dem'` reads the new map layer `dem` (100 + 1 = 101).
+    // With `id` present, the new rules apply on both step 1 and step 2: `'dem'` reads the new map
+    // layer `dem` (100 + 1 = 101).
+    let named_step1_renamed = json!({
+        "layer": "elevation",
+        "steps": [
+            {"function": "bandMath", "id": "s", "expression": "'dem' + 1"}
+        ],
+        "name": "named_step1_renamed"
+    });
+    let ctx = crate::cmd::InputSource::input_context(&s);
+    let bound = spec.inputs.unwrap()(&ctx, &named_step1_renamed).unwrap();
+    assert_eq!(bound.layers, vec![elev_key, new_dem_key]);
+    let res = s.run("raster.functionChain", &named_step1_renamed).unwrap();
+    assert_eq!(pixels(&s, &res), vec![101.0; 4]);
+
     let named_renamed = json!({
         "layer": "elevation",
         "steps": [
@@ -48676,11 +48806,13 @@ fn function_chain_refuses_quoted_layer_replaced_after_binding() {
     let cover = Raster::new("cover", 2, 2, vec![vec![2.0; 4]], gt, utm, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
 
     let mut s = Session::new(Project::default());
-    s.map_mut().add_raster("dem".to_string(), rustgis_map::raster::RasterLayer::from_path(dem, "dem.tif".to_string()));
+    let dem_id = s.map_mut().add_raster("dem".to_string(), rustgis_map::raster::RasterLayer::from_path(dem, "dem.tif".to_string()));
     let cover_id = s.map_mut().add_raster("cover".to_string(), rustgis_map::raster::RasterLayer::from_path(cover, "cover.tif".to_string()));
 
     // Under an approved plan where `cover` is bound by id, renaming `cover` and creating a new
-    // raster with the reused name `cover` must be refused when `bandMath` quotes `'cover'`.
+    // raster with the reused name `cover` must be refused when `bandMath` quotes `'cover'`, when a
+    // step uses string `"input": "cover"`, or when primary `"layer": "dem"` is replaced while an
+    // earlier numeric `input` still satisfies the plan's original layer id.
     let scope = Scope::assistant(453201, std::sync::Arc::new(Live));
     let replaced_script = format!(
         "layer.rename {{\"layer\":\"cover\",\"name\":\"cover_old\"}}\n\
@@ -48694,6 +48826,34 @@ fn function_chain_refuses_quoted_layer_replaced_after_binding() {
     let err = s.run_permitted(scope.clone(), pending.allow(), &call).unwrap_err();
     assert!(err.contains("step 1 (bandMath)") && err.contains("cover") && err.contains("replaced since the chain was set up"), "{err}");
     assert!(s.map().layer_by_name("replaced_out").is_none());
+
+    // String step `input`: layer renamed and its name reused by another raster after binding -> refused.
+    let replaced_input_script = format!(
+        "layer.rename {{\"layer\":\"cover\",\"name\":\"cover_old\"}}\n\
+         raster.function {{\"layer\":\"dem\",\"function\":\"bandMath\",\"expression\":\"b1 + 100\",\"name\":\"cover\"}}\n\
+         raster.functionChain {{\"layer\":\"dem\",\"steps\":[{{\"function\":\"bandMath\",\"id\":\"orig\",\"input\":{cover_id},\"expression\":\"b1\"}},{{\"function\":\"bandMath\",\"input\":\"cover\",\"expression\":\"b1 + 'orig'\"}}],\"name\":\"replaced_input_out\"}}"
+    );
+    let call = Call::command("script.run", json!({"script": replaced_input_script}));
+    let Outcome::NeedsApproval(pending) = s.review(&scope, &call) else {
+        panic!("script.run must ask for approval");
+    };
+    let err = s.run_permitted(scope.clone(), pending.allow(), &call).unwrap_err();
+    assert!(err.contains("step 2 (bandMath)") && err.contains("cover") && err.contains("replaced since the chain was set up"), "{err}");
+    assert!(s.map().layer_by_name("replaced_input_out").is_none());
+
+    // Primary `layer`: renamed and its name reused by another raster after binding -> refused.
+    let replaced_primary_script = format!(
+        "layer.rename {{\"layer\":\"dem\",\"name\":\"dem_old\"}}\n\
+         raster.function {{\"layer\":\"cover\",\"function\":\"bandMath\",\"expression\":\"b1 + 100\",\"name\":\"dem\"}}\n\
+         raster.functionChain {{\"layer\":\"dem\",\"steps\":[{{\"function\":\"bandMath\",\"input\":{dem_id},\"expression\":\"b1 + 1\"}}],\"name\":\"replaced_primary_out\"}}"
+    );
+    let call = Call::command("script.run", json!({"script": replaced_primary_script}));
+    let Outcome::NeedsApproval(pending) = s.review(&scope, &call) else {
+        panic!("script.run must ask for approval");
+    };
+    let err = s.run_permitted(scope.clone(), pending.allow(), &call).unwrap_err();
+    assert!(err.contains("dem") && err.contains("replaced since the chain was set up"), "{err}");
+    assert!(s.map().layer_by_name("replaced_primary_out").is_none());
 
     // Without replacement, the same approved script runs normally.
     let ok_script = format!(
