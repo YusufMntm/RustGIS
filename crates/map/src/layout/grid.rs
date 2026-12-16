@@ -256,7 +256,8 @@ impl Grid {
     /// (`180°`). Decimal degrees show as many decimals as the step needs; degrees, minutes and
     /// seconds leave out the minutes and seconds the step doesn't need.
     pub fn label(&self, v: f64, lon: bool, step: f64) -> String {
-        let v = if lon && !(-180.0..=180.0).contains(&v) { (v + 180.0).rem_euclid(360.0) - 180.0 } else { v };
+        // Subtracting whole turns keeps the value exact where `rem_euclid` would round it again.
+        let v = if lon && !(-180.0..=180.0).contains(&v) { v - 360.0 * ((v + 180.0) / 360.0).floor() } else { v };
         // A stepped loop accumulates `+= step`, so 0 and ±180 can be off by rounding error.
         let eps = step.abs().max(1e-9) * 1e-6;
         let a = v.abs();
