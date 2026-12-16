@@ -2492,7 +2492,7 @@ pub(crate) fn web_settings(s: &mut Session, added: &Value, before: Option<u32>, 
 /// be read in the map's projection.
 fn go_to_view(s: &mut Session, project: &qgis::Project, degrees: Option<Geographic>, projected: bool) {
     let data = s.map().full_extent();
-    let saved = if projected || degrees.is_some() { saved_view(s, project, degrees) } else { None };
+    let saved = if projected { saved_view(s, project, degrees) } else { None };
     let target = match saved {
         Some(e) if !e.is_empty() && (data.is_empty() || e.intersects(&data)) => e,
         _ => data,
