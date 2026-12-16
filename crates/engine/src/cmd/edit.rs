@@ -20,7 +20,7 @@ pub fn commands() -> Vec<C> {
         C::new("edit.applyShapeConversion", "Apply Shape Conversion", "Edit › Features", crate::shape_conversion::apply).inputs(crate::shape_conversion::apply_inputs)
             .roles(&[crate::ParamRole {key:"preview",role:crate::Role::Opaque}]).effects(crate::policy::Effects::NONE).atomic()
             .when(crate::shape_conversion::need_editing).params(r#"{"preview":result of edit.previewShapeConversion,"confirm":true}"#),
-        C::new("edit.calculateGeometry", "Calculate Geometry", "Attribute Table", crate::geometry_calc::run).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("edit.calculateGeometry", "Calculate Geometry", "Attribute Table", crate::geometry_calc::run).inputs(super::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(super::design::need_editable)
             .params(r#"{"layer"?, "field": string (the exact name first; a name matching several fields only ignoring case is refused), "create": bool, "overwrite": bool, "property": string, "unit": string, "epsg"?: number (x/y with unit projected: the system they are given in; area, perimeter, length: measured planar in this projected system, a geographic one refused; left out: on the WGS 84 ellipsoid), "scope": "all"|"selected"}"#),
         C::new("edit.addPoint", "Create Point by Coordinates", "Edit › Features", add_point).inputs(point_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -34,48 +34,63 @@ pub fn commands() -> Vec<C> {
         C::new("edit.delete", "Delete", "Edit › Features", delete).roles(&[]).effects(crate::policy::Effects::NONE).key("Delete").when(super::design::need_editable_selection_or_graphics)
             .table_edit("Delete Rows", delete)
             .params(r#"{"table"?: name|id (a standalone table: deletes its "rows"; left out, every layer's selected features are deleted), "rows"?: [number|[first, last]] (with "table": the rows to delete, numbered from 0 as the read_features tool's _row; [first, last] is a run of rows, both deleted)}"#),
-        C::new("edit.setValue", "Edit Attribute", "Attribute Table", set_value).roles(&[]).effects(crate::policy::Effects::NONE).atomic()
+        C::new("edit.setValue", "Edit Attribute", "Attribute Table", set_value).inputs(target_inputs).roles(&[]).effects(crate::policy::Effects::NONE).atomic()
             .table_edit("Edit Attribute", set_value)
             .when(super::design::need_editable_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "row": number, "field": string (the exact name first; a name matching several fields only ignoring case is refused), "value": any, "classStyle"?: bool (a layer text field: ensure the applied class has a Unique Values colour rule, in the same undoable transaction)}"#),
-        C::new("edit.addField", "Add Field", "Data › Data Design › Fields", add_field).roles(&[]).effects(crate::policy::Effects::NONE).atomic()
+        C::new("edit.addField", "Add Field", "Data › Data Design › Fields", add_field).inputs(target_inputs).roles(&[]).effects(crate::policy::Effects::NONE).atomic()
             .table_edit("Add Field", add_field)
             .when(need_layer_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "name": string, "type": "long"|"double"|"text"|"boolean"|"date"|"datetime"}"#),
-        C::new("edit.deleteField", "Delete Field", "Data › Data Design › Fields", delete_field).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("edit.deleteField", "Delete Field", "Data › Data Design › Fields", delete_field).inputs(target_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .table_edit("Delete Field", delete_field)
             .when(need_layer_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "field": string (the exact name first; a name matching several fields only ignoring case is refused)}"#),
-        C::new("edit.fieldAlias", "Rename Column", "Attribute Table", field_alias).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("edit.fieldAlias", "Rename Column", "Attribute Table", field_alias).inputs(target_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_layer_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "field": string (the exact name first; a name matching several fields only ignoring case is refused), "alias"?: string|null (the column's display name, at most 255 characters; the field keeps its name; empty, null or left out shows the name again)}"#),
-        C::new("edit.convertField", "Convert Field to Dates", "Attribute Table", convert_field).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("edit.convertField", "Convert Field to Dates", "Attribute Table", convert_field).inputs(target_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .table_edit("Convert Field", convert_field)
             .when(need_layer_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "field": string (the exact name first; a name matching several fields only ignoring case is refused), "type": "date"|"datetime", "format"?: "iso" (default)|strftime numeric pattern|"excel1900"|"excel1904", "pivotYear"?: first year of the 100-year window for %y}"#),
-        C::new("edit.calculateField", "Calculate Field", "Attribute Table", calculate_field).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("edit.calculateField", "Calculate Field", "Attribute Table", calculate_field).inputs(target_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .table_edit("Calculate Field", calculate_field)
             .when(super::design::need_editable_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer: every row), "field": string (the exact name first; a name matching several fields only ignoring case is refused), "expression": expression (fields, 'text', numbers, + - * / % ^ ||, functions: see the Expressions page)}"#),
         C::new("edit.addBox", "Add Rotated Box", "Edit › Features", crate::box_edit::add).inputs(crate::box_edit::new_box_inputs).roles(box_roles).effects(crate::policy::Effects::NONE)
             .read_ahead("Read Surface Elevation", true, super::reads::surface_ahead)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?: name|id, "box": {"center":[x,y],"width":number,"height":number,"angle":clockwise degrees,"frame"?:{"epsg":number,"width":pixels,"height":pixels,"affine":[x0,xc,xr,y0,yc,yr]}},"attributes"?:{field:value},"template"?:string}"#),
-        C::new("edit.updateBox", "Update Rotated Box", "Edit › Features", crate::box_edit::update).roles(&[crate::ParamRole { key: "box", role: crate::Role::Opaque }]).effects(crate::policy::Effects::NONE)
+        C::new("edit.updateBox", "Update Rotated Box", "Edit › Features", crate::box_edit::update).inputs(super::Inputs::single_layer).roles(&[crate::ParamRole { key: "box", role: crate::Role::Opaque }]).effects(crate::policy::Effects::NONE)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?:name|id,"row":number,"featureId"?:number,"box":as edit.addBox}"#),
-        C::new("edit.deleteBox", "Delete Box", "Edit › Features", crate::box_edit::delete_box).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("edit.deleteBox", "Delete Box", "Edit › Features", crate::box_edit::delete_box).inputs(super::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?:name|id,"row":number,"featureId"?:number}"#),
-        C::new("edit.boxInfo", "Box Construction", "Edit › Features", crate::box_edit::info).roles(&[]).effects(crate::policy::Effects::NONE).view()
+        C::new("edit.boxInfo", "Box Construction", "Edit › Features", crate::box_edit::info).inputs(super::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE).view()
             .params(r#"{"layer"?:name|id,"row":number}"#),
         C::new("edit.addCircle", "Add Circle", "Edit › Features", crate::circle_edit::add).inputs(crate::circle_edit::new_circle_inputs).roles(&[crate::ParamRole { key: "circle", role: crate::Role::Opaque }, crate::ParamRole { key: "attributes", role: crate::Role::Opaque }]).effects(crate::policy::Effects::NONE)
             .read_ahead("Read Surface Elevation", true, super::reads::surface_ahead)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?: name|id, "circle": {"center":[x,y],"radius":number,"tolerance"?:number (default 0.25 grid units),"frame"?:{"epsg":number,"width":pixels,"height":pixels,"affine":[x0,xc,xr,y0,yc,yr]}},"attributes"?:{field:value},"template"?:string}"#),
-        C::new("edit.updateCircle", "Update Circle", "Edit › Features", crate::circle_edit::update).roles(&[crate::ParamRole { key: "circle", role: crate::Role::Opaque }]).effects(crate::policy::Effects::NONE)
+        C::new("edit.updateCircle", "Update Circle", "Edit › Features", crate::circle_edit::update).inputs(super::Inputs::single_layer).roles(&[crate::ParamRole { key: "circle", role: crate::Role::Opaque }]).effects(crate::policy::Effects::NONE)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?:name|id,"row":number,"featureId"?:number,"circle":as edit.addCircle}"#),
-        C::new("edit.deleteCircle", "Delete Circle", "Edit › Features", crate::circle_edit::delete_circle).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("edit.deleteCircle", "Delete Circle", "Edit › Features", crate::circle_edit::delete_circle).inputs(super::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?:name|id,"row":number,"featureId"?:number}"#),
-        C::new("edit.circleInfo", "Circle Construction", "Edit › Features", crate::circle_edit::info).roles(&[]).effects(crate::policy::Effects::NONE).view()
+        C::new("edit.circleInfo", "Circle Construction", "Edit › Features", crate::circle_edit::info).inputs(super::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE).view()
             .params(r#"{"layer"?:name|id,"row":number}"#),
     ]
+}
+
+/// Matches the scalar layer branch of target; standalone tables have no layer default.
+fn target_inputs(s: &super::InputContext<'_>, p: &Json) -> Result<super::Inputs, String> {
+    if p.get("table").is_none_or(Json::is_null) {
+        super::Inputs::single_layer(s, p)
+    } else {
+        if p.get("layer").is_some_and(|l| !l.is_null()) {
+            return Err("give a layer or a standalone table (\"table\"), not both".into());
+        }
+        let id = s.project.tables.get(s.table_index(p)?).map(|t| t.id).ok_or("no such table")?;
+        let mut inputs = super::Inputs::layers(std::iter::empty());
+        inputs.tables.push(id);
+        Ok(inputs)
+    }
 }
 
 /// Whether this layer can receive a coordinate point without loading a streamed source.
@@ -292,7 +307,11 @@ pub(crate) fn kept_field(ds: &Dataset, name: &str, what: &'static str) -> Result
 /// A table's rows change only while editing is on, as a layer's features do
 /// ([`super::design::apply`]); its fields, as a layer's, change either way.
 fn editing_on(s: &Session) -> Result<(), String> {
-    if s.map().editing.settings.enabled { Ok(()) } else { Err("editing is turned off (Edit › Edit)".into()) }
+    if s.map().editing.settings.enabled {
+        Ok(())
+    } else {
+        Err(rustgis_data::error::ErrorCode::EditingDisabled.message(crate::cmd::design::EDITING_DISABLED))
+    }
 }
 
 /// `edit.addFeature`: a feature of the given geometry and attributes (else its template's
@@ -307,7 +326,9 @@ pub(crate) fn add_feature(s: &mut Session, p: &Json) -> CmdResult {
         Target::Layer(id) => id,
     };
     let g = geometry_param(p)?;
-    add_geometry(s, id, p, g)
+    let done = add_geometry(s, id, p, g)?;
+    say_dropped_heights(s, p.get("geometry"));
+    Ok(done)
 }
 
 /// [`add_feature`] with `g` in layer `id`'s own coordinates, written as it is: for a shape made
@@ -538,6 +559,20 @@ pub(crate) fn geometry_param(p: &Json) -> Result<Geometry, String> {
         }
     }
     Err("geometry must be a GeoJSON geometry".into())
+}
+
+/// What an edit says of the Z or M values (heights or measures) in `given`, a GeoJSON geometry it
+/// took: a layer keeps x and y only, so they were dropped (#726). Said once the edit is made.
+pub(crate) const DROPPED_HEIGHTS: &str =
+    "{n} vertex(es) of the geometry given had Z or M values (heights or measures), which were dropped: RustGIS keeps x and y only";
+
+/// Says, as [`DROPPED_HEIGHTS`], how many positions of `given` had a height or measure, if any:
+/// a notice the edit's rollback takes back with it (a script failing on a later line).
+pub(crate) fn say_dropped_heights(s: &mut Session, given: Option<&Json>) {
+    let n = given.map_or(0, rustgis_data::io::geojson_zm_positions);
+    if n > 0 {
+        s.notify_loss(LossCode::DroppedZm, NoticeText::format(DROPPED_HEIGHTS, [("n", n.to_string().into())]));
+    }
 }
 
 /// Rejects empty or degenerate geometry, which would break extents, labels and rendering.
@@ -1039,7 +1074,7 @@ fn delete(s: &mut Session, p: &Json) -> CmdResult {
     // reaches `delete` without them.
     let editing = s.map().editing.settings.enabled;
     if !editing && s.map().layers.iter().any(|l| !l.selection.is_empty() && !super::design::deletes_without_editing(l)) {
-        return Err("editing is turned off (Edit › Edit)".into());
+        return Err(rustgis_data::error::ErrorCode::EditingDisabled.message(crate::cmd::design::EDITING_DISABLED));
     }
     let mut n = 0;
     let mut removed: Vec<(u32, Vec<super::design::Change>)> = Vec::new();
@@ -2674,7 +2709,7 @@ impl Calculation {
             }
             return Ok(Calculation::Calc(c));
         }
-        match rustgis_data::query::parse(expr, ds) {
+        match rustgis_data::query::parse_with_diagnostics(expr, ds) {
             Ok(e) => Ok(Calculation::Expr(e)),
             Err(err) => match Calc::parse(expr, ds) {
                 Ok(c) if date_field(&c).is_some() => Err(err),
@@ -2829,6 +2864,63 @@ fn split_op(e: &str) -> (&str, Option<char>, Option<&str>) {
 mod tests {
     use super::*;
     use rustgis_data::{Dataset, Field};
+
+    /// A geometry given with heights or measures, to each command that takes one, says once that
+    /// they were dropped, as `dropped.zm`, counting the vertices that had them; one of x and y
+    /// only, or an edit refused, says nothing (#726).
+    #[test]
+    fn given_heights_are_said_dropped() {
+        let mut s = Session::new(crate::Project::default());
+        s.run("layer.template", &json!({"template": "polygons", "name": "parcels"})).unwrap();
+        s.map_mut().editing.settings.enabled = true;
+        let dropped = |s: &Session, mark| -> Vec<String> {
+            s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedZm)).map(|n| n.text.clone()).collect()
+        };
+        // Each command given `z` as a height or measure on some of its vertices: the square on two
+        // (its first and last), the reshape on two, the cut on one (a measure after a `null`
+        // height). A `null` there isn't one.
+        let runs = |z: Json| {
+            let square = json!({"type": "Polygon", "coordinates": [[[0.0, 0.0, z], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0, z]]]});
+            let bump = json!({"type": "LineString", "coordinates": [[0.5, 0.5], [0.5, -1.0, z], [0.7, -1.0, z], [0.7, 0.5]]});
+            let across = json!({"type": "LineString", "coordinates": [[0.4, -2.0], [0.4, 0.5, null, z], [0.4, 2.0]]});
+            [
+                ("edit.addFeature", json!({"layer": "parcels", "geometry": square}), 2),
+                ("edit.setGeometry", json!({"layer": "parcels", "row": 0, "geometry": square}), 2),
+                ("edit.reshape", json!({"line": bump}), 2),
+                ("edit.cutPolygon", json!({"line": across}), 1),
+            ]
+        };
+        for z in [Json::Null, json!(5.0)] {
+            for (cmd, p, n) in runs(z.clone()) {
+                s.map_mut().layers[0].selection = vec![0];
+                let mark = s.notice_mark();
+                s.run(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+                let said = dropped(&s, mark);
+                if z.is_null() {
+                    assert!(said.is_empty(), "{cmd}: {said:?}");
+                } else {
+                    assert_eq!(said.len(), 1, "{cmd}: {said:?}");
+                    assert!(said[0].starts_with(&format!("{n} vertex(es) ")) && said[0].contains("heights or measures"), "{cmd}: {said:?}");
+                }
+            }
+        }
+        let raised = runs(json!(5.0))[1].1["geometry"].clone();
+        // Refused, the edit drops nothing, so says nothing; nor does one a script's later failure
+        // rolls back.
+        let mark = s.notice_mark();
+        s.run("edit.setGeometry", &json!({"layer": "parcels", "row": 99, "geometry": raised})).unwrap_err();
+        assert!(dropped(&s, mark).is_empty());
+        let rows = s.map().layers[0].dataset.features.len();
+        let script = format!(
+            "edit.addFeature {}\nedit.setGeometry {}",
+            json!({"layer": "parcels", "geometry": raised}),
+            json!({"layer": "parcels", "row": 99, "geometry": raised})
+        );
+        let mark = s.notice_mark();
+        s.run("script.run", &json!({"script": script})).unwrap_err();
+        assert_eq!(s.map().layers[0].dataset.features.len(), rows, "the script's edit is rolled back");
+        assert!(dropped(&s, mark).is_empty(), "{:?}", dropped(&s, mark));
+    }
 
     #[test]
     fn named_field_and_table_lookup_errors_keep_their_codes() {

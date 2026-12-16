@@ -422,14 +422,14 @@ loss_codes! {
     ChangedFrameShape => (
         "changed.frame-shape",
         Changed,
-        "A map frame shaped by a layer's polygons was drawn as its rectangle, because the polygons couldn't shape it: its map has no polygon layer of that name (or more than one), the layer is read in place, the filter doesn't read or picks none of its polygons, they lie wholly outside the frame, the frame's map can't place all of them (a tilted frame whose polygons reach past its horizon, or a polygon across the edge of a world projection's map), or the frame is on a globe.",
-        "Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, or move or untilt the frame's map over them.",
+        "A map frame shaped by a layer's polygons was drawn as its rectangle, because the polygons couldn't shape it: its map has no polygon layer of that name (or more than one), the layer is read in place, the filter doesn't read or picks none of its polygons, they lie wholly outside the frame, an inward buffer leaves nothing of them in the frame, a buffer is too much to work out round so many corners, the frame's map can't place all of them (a tilted frame whose polygons reach past its horizon, or a polygon across the edge of a world projection's map), or the frame is on a globe.",
+        "Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, move or untilt the frame's map over them, or use a smaller buffer or a filter that takes fewer polygons.",
     ),
     ApproximatedFrameShape => (
         "approximated.frame-shape",
         Approximated,
-        "A map frame shaped by a layer's polygons was cut to a thinned outline of them, as a block diagram cut to polygons is: rings narrower than the outline's spacing were left out, or corners close together were merged to stay under 65535 sides.",
-        "Shape the frame by fewer or larger polygons, with a filter, or by a layer of simpler polygons.",
+        "A map frame shaped by a layer's polygons was cut to a thinned outline of them. The notice says what that lost: rings narrower than the outline's spacing; corners merged to stay under 65535 sides; detail finer than the whole layer's outline, where a polygon that can't be placed on the frame's map, or crosses its edge, keeps the frame from having its own; or holes no wider than 0.3 mm on the page, which an inward buffer closed instead of widening.",
+        "Shape the frame by fewer or larger polygons, with a filter, or by a layer of simpler polygons; for detail lost to the whole layer's outline, leave out with a filter the polygons the frame's map can't place or that cross its edge; for a closed hole, draw the frame at a larger scale.",
     ),
     ChangedGridTypeStep => (
         "changed.grid-type-step",
@@ -470,7 +470,7 @@ loss_codes! {
     ApproximatedLabelRepel => (
         "approximated.label-repel",
         Approximated,
-        "Labels of a class that moves its crowded labels apart (repel) were placed one at a time, as a class that doesn't repel places them: labels along a line, turned, curved, moved by hand, all shown or whose duplicates are removed, crowded labels past the 300 one drawing moves apart together, crowded labels whose feature is out of sight in a tilted view, and crowded labels whose moving apart took more work than one drawing allows.",
+        "Labels of a class that moves its crowded labels apart (repel) were placed one at a time, as a class that doesn't repel places them: labels along a line, turned, curved, moved by hand, all shown or whose duplicates are removed, crowded labels past the 300 one drawing moves apart together, crowded labels whose feature is out of sight in a tilted view, and crowded labels whose moving apart took more work than one drawing allows. Or crowded names were left out before every way to break them into lines was tried, as that took more work than one drawing allows.",
         "Use a point or polygon layer's upright, straight labels for the names to move apart, with Show All and Remove Duplicates off; where many are crowded, zoom in, or filter the layer so that fewer of them are drawn.",
     ),
     ApproximatedDatum => (
@@ -520,6 +520,12 @@ loss_codes! {
         Approximated,
         "Symbol levels were drawn less strictly than set: part of a layer was drawn a feature, a point or a batch of features at a time instead of level by level, or a style's levels were read in part (levels past 255 drawn together, a symbol's polygon outlines at different levels drawn as its last one, at its level, the ones under it left out, outlines at different levels among a renderer's classes drawn at one, a lone marker drawn at level 0, a saved fill or outline level that isn't a whole number from 0 to 255 read as the nearest one, or as none: a fill at its place in the stack, an outline with its feature's top fill), so where features overlap, one feature's lower marks, strokes or fills may cover another's upper ones.",
         "Where the overlap matters, filter or clip the layer to fewer features, or draw those features without displacement, or as a layer of their own above the rest; for a symbol's outlines left out, draw them as a line layer of the polygons' outlines."
+    ),
+    ApproximatedMergedFeatures => (
+        "approximated.merged-features",
+        Approximated,
+        "A layer set to merge its features drew them apart, each with its own outline or line ends: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or its lines and polygons have more vertices than memory allows merging.",
+        "Load the whole layer (Load All Features, `layer.loadAll`) to merge its features; on the globe, switch to a flat map to see them merged; style the layer by class, not feature by feature, and without extrusion; filter or clip a layer too large to merge to fewer features.",
     ),
     ApproximatedStyleEffect => (
         "approximated.style-effect",
@@ -599,6 +605,30 @@ loss_codes! {
         "A PDF page's coordinates were left out, because they are in a form RustGIS does not read (OGC /LGIDict): the page opens without them, or is placed by its ISO 32000 viewports alone.",
         "Export the map again as a PDF that stores its coordinates in an ISO 32000 viewport."
     ),
+    DroppedPackageDocument => (
+        "dropped.package-document",
+        Dropped,
+        "An ArcGIS package's project, map, layer or layout file (.aprx, .mapx, .lyrx, .pagx, .mxd, .lyr) was left out: RustGIS opens the data the package holds, not how ArcGIS draws it, so its symbols, labels and layout are not used.",
+        "Style the added layers in RustGIS, or export the map from ArcGIS as a PDF or a picture to see it as drawn there."
+    ),
+    DroppedPackageData => (
+        "dropped.package-data",
+        Dropped,
+        "An ArcGIS package held data outside the folders RustGIS opens (its commondata folder and its newest version folder), in folders nested too deep to look through, in folders or files that couldn't be read, in text files, which may be tables (each is read as one when added by itself), or in files no reader of RustGIS opens, so it was left out.",
+        "Add what RustGIS reads of that data by itself: by its path in the package with Add Data's \"layer\", or from the folder the package was unpacked to, in the packages folder. Data in a format no reader of RustGIS opens stays in that folder: convert it with a program that reads it."
+    ),
+    DroppedUnreadableLayer => (
+        "dropped.unreadable-layer",
+        Dropped,
+        "A layer's data couldn't be read (its file is missing or unreadable, or its source refused the read), so the layer is in the project without its data: maps, exports and tools leave it out until it is read. The layer and its link to the data are kept and saved unchanged.",
+        "Restore the file and open the project again, or point the layer at its data with Repair Data Source."
+    ),
+    DroppedPackageItem => (
+        "dropped.package-item",
+        Dropped,
+        "An ArcGIS package held a geoprocessing toolbox (.atbx, .tbx, .pyt), an ArcGIS style (.stylx, .style), or a style beside a dataset or a text file (.qml, .sld), none of which is used when the package is added, so it was left out.",
+        "Use the toolbox or the ArcGIS style in ArcGIS; the package's data is added without them. A QGIS style (.qml) beside a file, with exactly its name, is applied when that file is added by itself, from the folder the package was unpacked to; apply one beside a geodatabase to its layers with Import QGIS Style. RustGIS does not read a .sld style."
+    ),
     DroppedElement => (
         "dropped.element",
         Dropped,
@@ -664,6 +694,12 @@ loss_codes! {
         Assumed,
         "The computer's time zone could not be read, so {date} and {time} printed the time in UTC.",
         "Set the computer's time zone (on Linux, a TZ that names a zone the system has, or its time zone data installed), then draw or export again."
+    ),
+    AssumedVerticalCrs => (
+        "assumed.vertical-crs",
+        Assumed,
+        "A layer's or table's heights are recorded in a vertical coordinate system RustGIS cannot use, so RustGIS takes them as in an unknown vertical system.",
+        "Open the project in a RustGIS release that reads that vertical system (a newer one, if a newer release saved it), or correct the layer's vertical system in the project file."
     ),
 }
 

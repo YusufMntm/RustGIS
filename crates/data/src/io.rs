@@ -3659,23 +3659,32 @@ fn geojson_feature_workspace(feature: &Json) -> (usize, usize) {
 /// Whether a feature's geometry has a third value in any position (a height, which reading drops),
 /// a GeometryCollection's members included.
 pub(crate) fn geojson_has_z(f: &Json) -> bool {
-    /// Any position under `v` (nested arrays, ending in arrays of numbers) has a number beyond its
-    /// first two values: a height or measure (a `null` there isn't one).
-    fn positions(v: &Json) -> bool {
-        match v.as_array() {
-            Some(a) if a.first().is_some_and(Json::is_number) => a.iter().skip(2).any(Json::is_number),
-            Some(a) => a.iter().any(positions),
-            None => false,
-        }
+    f.get("geometry").is_some_and(|g| geojson_zm_positions(g) > 0)
+}
+
+/// How many positions of a GeoJSON geometry object have a number beyond their first two values: a
+/// height or measure, which [`geometry_from_geojson`] drops (a `null` there isn't one). Read as
+/// that reads it: a collection of one member unwrapped (iteratively, at any depth), and only the
+/// positions its type has; a collection of more or fewer members, which it refuses, has none.
+pub fn geojson_zm_positions(mut g: &Json) -> usize {
+    /// An array's members, or none.
+    fn items(v: &Json) -> &[Json] {
+        v.as_array().map_or(&[], Vec::as_slice)
     }
-    /// A geometry object, or a collection's members, has such a position.
-    fn has_z(g: &Json) -> bool {
-        match g.get("type").and_then(Json::as_str) {
-            Some("GeometryCollection") => g.get("geometries").and_then(Json::as_array).is_some_and(|m| m.iter().any(has_z)),
-            _ => g.get("coordinates").is_some_and(positions),
-        }
+    while g.get("type").and_then(Json::as_str) == Some("GeometryCollection") {
+        let Some([only]) = g.get("geometries").and_then(Json::as_array).map(Vec::as_slice) else { return 0 };
+        g = only;
     }
-    f.get("geometry").is_some_and(has_z)
+    let raised = |p: &Json| p.as_array().is_some_and(|a| a.iter().skip(2).any(Json::is_number));
+    let line = |v: &Json| v.as_array().map_or(0, |ps| ps.iter().filter(|p| raised(p)).count());
+    let Some(c) = g.get("coordinates") else { return 0 };
+    match g.get("type").and_then(Json::as_str) {
+        Some("Point") => usize::from(raised(c)),
+        Some("MultiPoint" | "LineString") => line(c),
+        Some("MultiLineString" | "Polygon") => items(c).iter().map(line).sum(),
+        Some("MultiPolygon") => items(c).iter().map(|p| items(p).iter().map(line).sum::<usize>()).sum(),
+        _ => 0,
+    }
 }
 
 /// A feature's geometry: `Ok(None)` for none, `Err` for one that can't be read.
@@ -6632,6 +6641,8 @@ const SHAPEFILE_SIDECARS: [&str; 4] = ["dbf", "shx", "prj", "cpg"];
 /// same base name, ignoring case, and its `.shx`, `.prj`, `.cpg` and `.cst` when they are there. The zip,
 /// named after the `.shp`, takes its place; its parts go. Other files, and a `.shp` without its
 /// `.dbf`, pass through as they came. A standalone `.dbf` with a `.cpg` or `.cst` is zipped with it too.
+/// Extra spellings of a Shapefile sidecar become zero-byte entries so the ZIP reader can
+/// refuse competing matches unless an explicit override replaces that sidecar.
 /// Files whose parts are too large to read together (more than [`max_bytes`], or the zip
 /// reader's limit) are left out, with an explanation in the messages returned with the files.
 pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>)>, Vec<String>) {
@@ -7054,6 +7065,8 @@ pub fn read_zip_layers(file_name: &str, bytes: &[u8], opts: &CsvOptions) -> Resu
 }
 
 /// Reads the layers of a ZIP, optionally overriding the encoding of its dBASE members.
+/// Refuses the archive before opening layers if case-insensitive Shapefile component matches
+/// are ambiguous, including distinct member names that decoded to the same text.
 pub fn read_zip_layers_with_encoding(file_name: &str, bytes: &[u8], opts: &CsvOptions, encoding: Option<&str>) -> Result<Vec<LayerRead>> {
     read_zip_layers_budget(file_name, bytes, opts, &mut csv_memory_budget(), encoding)
 }
@@ -7155,7 +7168,36 @@ fn read_zip_layers_budget(
     let mut shps: Vec<String> = entries.iter().flatten().filter(|(n, _)| ext_of(n) == "shp").map(|(n, _)| n.clone()).collect();
     shps.sort();
     let shp_stems: std::collections::BTreeSet<_> = shps.iter().map(|n| stem(n)).collect();
-    let mut read_shp_stems = std::collections::BTreeSet::new();
+    // Refuse before taking any parts: choosing the first matching DBF can silently assign
+    // another layer's attributes when names collide after decoding or case folding (#4550).
+    {
+        let mut seen = std::collections::BTreeMap::<_, &str>::new();
+        for (name, _) in entries.iter().flatten() {
+            crate::progress::check()?;
+            let ext = ext_of(name);
+            // Keep this in sync with the `wanted` filter and the sidecars read by `take` below.
+            let used = match ext.as_str() {
+                "shp" | "dbf" | "shx" => true,
+                "prj" => crs.is_none(),
+                "cpg" => encoding.is_none(),
+                _ => false,
+            };
+            if !used {
+                continue;
+            }
+            let Some(base) = shp_stems.get(&stem(name)) else { continue };
+            let key = (base, ext);
+            if let Some(first) = seen.get(&key) {
+                return Err(DataError::Format(format!(
+                    "{file_name}: ambiguous Shapefile members '{}' and '{}' match the same .{} component; rename each Shapefile and its sidecars to distinct matching basenames and re-zip the archive",
+                    name_said(first),
+                    name_said(name),
+                    key.1
+                )));
+            }
+            seen.insert(key, name.as_str());
+        }
+    }
     let take = |entries: &mut Vec<Option<(String, Vec<u8>)>>, base: &str, ext: &str| -> Option<(String, Vec<u8>)> {
         entries.iter_mut().find(|e| e.as_ref().is_some_and(|(n, _)| ext_of(n) == ext && stem(n) == base))?.take()
     };
@@ -7195,7 +7237,6 @@ fn read_zip_layers_budget(
             Ok((mut dataset, mut report)) => {
                 report.messages.extend(advisory.prefixed(&name));
                 dataset.source = Some(format!("{file_name}/{n}"));
-                read_shp_stems.insert(base);
                 out.push(LayerRead { dataset, report, styles: Vec::new(), group: None });
             }
             Err(DataError::Cancelled) => return Err(DataError::Cancelled),
@@ -7222,25 +7263,6 @@ fn read_zip_layers_budget(
             }
             Err(DataError::Cancelled) => return Err(DataError::Cancelled),
             Err(e) => skipped.push(format!("{n} ({e})")),
-        }
-    }
-    // Collect competing spellings after all Shapefiles have used their parts. A DBF without a
-    // matching Shapefile still opens as a standalone table below.
-    let mut extra_companions = Vec::new();
-    for entry in &mut entries {
-        let Some((name, _)) = entry.as_ref() else { continue };
-        let ext = ext_of(name);
-        let base = stem(name);
-        let extra = match ext.as_str() {
-            "dbf" => shp_stems.contains(&base),
-            "prj" => crs.is_none() && read_shp_stems.contains(&base),
-            "cpg" => encoding.is_none() && read_shp_stems.contains(&base),
-            "shx" => read_shp_stems.contains(&base),
-            _ => false,
-        };
-        if extra {
-            extra_companions.push(format!("{name} (an extra .{ext} sidecar of a Shapefile)"));
-            *entry = None;
         }
     }
     let mut others: Vec<(String, Vec<u8>)> = entries
@@ -7386,9 +7408,6 @@ fn read_zip_layers_budget(
             list
         }
     };
-    if out.is_empty() {
-        skipped.append(&mut extra_companions);
-    }
     let mut skipped = cap(skipped);
     let mut geotiffs = geotiffs.into_inner();
     geotiffs.sort();
@@ -7428,16 +7447,6 @@ fn read_zip_layers_budget(
         && let Some(said) = geotiffs
     {
         first.report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{file_name}: {said}")));
-    }
-    if let Some(first) = out.first_mut()
-        && !extra_companions.is_empty()
-    {
-        let count = extra_companions.len();
-        let file = if count == 1 { "file" } else { "files" };
-        first.report.messages.push(crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedShapefileCompanion,
-            format!("{file_name}: {count} extra Shapefile companion {file} left unread: {}", cap(extra_companions).join("; ")),
-        ));
     }
     // One notice for every table that lacked a column named, with how many took the columns given.
     if let Some(first) = out.first_mut()
@@ -12088,6 +12097,29 @@ mod tests {
         );
     }
 
+    /// Heights are counted as [`geometry_from_geojson`] reads the geometry: by its type's positions,
+    /// through collections of one member at any depth without recursing, none in one it refuses.
+    #[test]
+    fn heights_counted_as_the_geometry_is_read() {
+        let polygons = json!({"type": "MultiPolygon", "coordinates": [[[[0, 0, 1], [1, 0], [1, 1, null, 2], [0, 0, 1]]], [[[5, 5, 3], [6, 5], [6, 6], [5, 5]]]]});
+        assert_eq!(geojson_zm_positions(&polygons), 4);
+        assert_eq!(geojson_zm_positions(&json!({"type": "Point", "coordinates": [1, 2, null]})), 0);
+        let two = json!({"type": "GeometryCollection", "geometries": [polygons.clone(), polygons.clone()]});
+        assert_eq!(geojson_zm_positions(&two), 0);
+        // Deeper than any stack would hold were each level a call, as a caller's own JSON value may be.
+        let mut g = json!({"type": "Point", "coordinates": [1, 2, 3]});
+        for _ in 0..200_000 {
+            let mut wrap = Map::new();
+            wrap.insert("type".into(), "GeometryCollection".into());
+            wrap.insert("geometries".into(), Json::Array(vec![g]));
+            g = Json::Object(wrap);
+        }
+        assert_eq!(geojson_zm_positions(&g), 1);
+        assert!(geometry_from_geojson(&g).is_some());
+        // Its drop recurses as deep (serde_json's own), which this test isn't about.
+        std::mem::forget(g);
+    }
+
     /// Z and M values RustGIS doesn't keep are said when read, whole or in place, and the mark
     /// that exports will lack them survives a project save; 2D data says nothing.
     #[cfg(not(target_arch = "wasm32"))]
@@ -14910,7 +14942,7 @@ mod tests {
     }
 
     #[test]
-    fn gathered_shapefile_reports_the_companions_it_does_not_use() {
+    fn gathered_shapefile_refuses_competing_companions() {
         let mut ds = Dataset::new("places", GeometryType::Point, vec![]);
         ds.push_next(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![]);
         let (parts, _) = shapefile_parts(&ds).unwrap();
@@ -14929,12 +14961,12 @@ mod tests {
                 let entries = crate::zip::read_matching(bytes, |n| n == "places.SHX").unwrap();
                 assert_eq!(entries, [("places.SHX".into(), Vec::new())]);
             }
-            let layers = read_zip(name, bytes).unwrap();
-            let notes: Vec<_> =
-                layers[0].1.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedShapefileCompanion)).collect();
-            assert_eq!(notes.len(), usize::from(duplicate), "{notes:?}");
-            if let Some(note) = notes.first() {
-                assert!(note.contains("places.SHX"), "{note:?}");
+            if duplicate {
+                let error = read_zip(name, bytes).unwrap_err().to_string();
+                assert!(error.contains("ambiguous Shapefile") && error.contains("places.SHX"), "{error}");
+            } else {
+                let layers = read_zip(name, bytes).unwrap();
+                assert!(layers[0].1.messages.is_empty());
             }
         }
     }
@@ -14948,15 +14980,11 @@ mod tests {
         entries.push(("places.CPG".into(), b"UTF-8".to_vec()));
         entries.push(("places.PRJ".into(), Vec::new()));
         let zip = crate::zip::write(&entries).unwrap();
-        let layers = read_zip("places.zip", &zip).unwrap();
-        let extras = |messages: &crate::loss::Notes| {
-            messages.iter().find(|note| note.loss == Some(crate::loss::LossCode::DroppedShapefileCompanion)).cloned()
-        };
-        let extra = extras(&layers[0].1.messages).unwrap();
-        assert!(extra.contains("places.CPG") && extra.contains("places.PRJ"), "{extra:?}");
+        let error = read_zip("places.zip", &zip).unwrap_err().to_string();
+        assert!(error.contains("ambiguous Shapefile"), "{error}");
         let options = CsvOptions { crs: Some(Crs::from_epsg(4326).unwrap()), ..Default::default() };
         let layers = read_zip_layers_with_encoding("places.zip", &zip, &options, Some("UTF-8")).unwrap();
-        assert!(extras(&layers[0].report.messages).is_none());
+        assert!(layers[0].report.messages.iter().all(|n| n.loss != Some(crate::loss::LossCode::DroppedShapefileCompanion)));
     }
 
     #[test]
@@ -15006,17 +15034,10 @@ mod tests {
         assert_eq!(mixed[0].0.features.len(), 2);
         assert_eq!(mixed[0].0.value(1, 0), &Value::Text("two".into()));
         assert!(mixed.iter().all(|(_, r)| r.messages.is_empty()));
-        // A second `.dbf` beside the Shapefile, its name differing only in case, isn't its table.
+        // A second `.dbf` beside the Shapefile makes its companion match ambiguous.
         entries.push(("shapes/PLACES.dbf".into(), dbf.clone()));
-        let twice = read_zip("county.zip", &crate::zip::write(&entries).unwrap()).unwrap();
-        assert!(
-            twice[0].1.messages.iter().any(|m| {
-                m.loss == Some(crate::loss::LossCode::DroppedShapefileCompanion)
-                    && m.contains("shapes/PLACES.dbf (an extra .dbf sidecar of a Shapefile)")
-            }),
-            "{:?}",
-            twice[0].1.messages
-        );
+        let error = read_zip("county.zip", &crate::zip::write(&entries).unwrap()).unwrap_err().to_string();
+        assert!(error.contains("ambiguous Shapefile") && error.contains("shapes/PLACES.dbf"), "{error}");
         // Tables count toward the same 32-item budget as layers.
         let entries: Vec<_> = (0..33).map(|i| (format!("tables/table{i:02}.dbf"), dbf.clone())).collect();
         let limited = read_zip("tables.zip", &crate::zip::write(&entries).unwrap()).unwrap();

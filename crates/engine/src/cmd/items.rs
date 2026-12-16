@@ -589,7 +589,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             }
             // An older map file's plain COG tile layers open as raster layers read in place, as a
             // project's do (a project imported had them opened as it was read).
-            super::tiles::cog_tiles_to_rasters(&mut m);
+            super::tiles::cog_tiles_to_rasters(&mut m, |text| s.notify(text, false));
             for notice in crate::project::label_losses::map_notices(&text, &m, true, false) {
                 s.say_read(notice);
             }
@@ -603,6 +603,9 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
                 s.notify_text(notice, false);
             }
             for (code, text) in crate::style_read_notices(&m.layers, []) {
+                s.notify_loss(code, text);
+            }
+            if let Some((code, text)) = crate::vertical_unread_notice(m.layers.iter().map(|l| (l.name.as_str(), &l.dataset))) {
                 s.notify_loss(code, text);
             }
             m.layers.iter_mut().for_each(rustgis_map::Layer::clear_read_counts);
@@ -684,6 +687,11 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     for notice in s.project.normalize_after(when, defer_databases) {
         s.say_read(notice);
     }
+    // Both a single map file and a project's maps pass here. Leave the maps already open alone.
+    let added = s.project.maps.iter().skip(first_map).flat_map(|m| &m.tiles);
+    for notice in added.filter_map(super::tiles::ignored_tms).collect::<Vec<_>>() {
+        s.notify(notice, false);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if defer_databases && s.project.maps.iter().flat_map(|m| &m.layers).any(super::project::database_needs_open) {
         // The command's own authority: nothing is replaced. With none, a still that never
@@ -698,6 +706,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     // What the imported maps' block diagrams can't draw their walls, top band or water bed
     // from, as when a project opens.
     super::project::say_block_layers(s, first_map..s.project.maps.len());
+    super::project::clamp_opened_terrain_exaggeration(s, first_map..s.project.maps.len());
     super::raster::say_relief_out_of_range(s, first_map..s.project.maps.len(), |_| true);
     super::connections::note_waiting(s);
     if let Some(n) = names.last()
@@ -1380,17 +1389,8 @@ fn run_task_steps(s: &mut Session, p: &Value) -> CmdResult {
                 crate::project_log::log_identifier(&st.command)
             ))
         })?;
-        // As when run directly, a step naming a layer is checked against that layer.
-        if st.params.get("layer").is_some()
-            && let Ok(id) = s.layer_id(&st.params)
-        {
-            s.active_layer = Some(id);
-        }
-        // And a step naming a standalone table, against that table.
-        let blocked = s.check_conditions(&spec, &st.params).0.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        if let Some(why) = blocked {
-            return Err(ErrorCode::with_context(&s.condition_error(&spec, &st.params, why), format!("step {} ({})", i + 1, st.title)));
-        }
+        s.composite_conditions(&spec, &st.params)
+            .map_err(|error| ErrorCode::with_context(&error, format!("step {} ({})", i + 1, st.title)))?;
         // A step that panics fails the task instead of the app (the whole task is one undo step).
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let op = s.authorize(&st.command, &st.params)?;

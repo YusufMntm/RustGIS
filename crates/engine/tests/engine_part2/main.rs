@@ -2633,8 +2633,8 @@ fn geojson_collection_import_reports_loss_even_without_surviving_geometry() {
 }
 
 /// A PostGIS layer in a project names its connection without the password, and opening the
-/// project never sends the user's own credentials: a server that wants one is reported, with how
-/// to connect again.
+/// project never sends the user's own credentials. A refused transport is reported without
+/// password advice; a login refusal retains its separate recovery guidance.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn postgis_layers_reopen_without_secrets() {
@@ -2645,7 +2645,8 @@ fn postgis_layers_reopen_without_secrets() {
     }))
     .unwrap();
     let e = src.open().unwrap_err();
-    assert!(e.contains("connect again with Home › Add › Add Data › Database"), "{e}");
+    assert!(e.to_ascii_lowercase().contains("refused"), "{e}");
+    assert!(!e.contains("giving its password"), "a transport refusal is not a password refusal: {e}");
     assert!(!src.is_open());
     // Saved again, it keeps its table and never a password.
     let saved = serde_json::to_string(&src).unwrap();
@@ -2703,7 +2704,8 @@ fn mysql_layers_reopen_without_secrets() {
     }))
     .unwrap();
     let e = src.open().unwrap_err();
-    assert!(e.contains("connect again with Home › Add › Add Data › Database"), "{e}");
+    assert!(e.to_ascii_lowercase().contains("refused"), "{e}");
+    assert!(!e.contains("giving its password"), "a transport refusal is not a password refusal: {e}");
     assert!(!src.is_open());
     let saved = serde_json::to_string(&src).unwrap();
     assert!(saved.contains("\"mysql\":{") && saved.contains("\"table\":\"roads\"") && !saved.contains("password"), "{saved}");
@@ -2769,7 +2771,8 @@ fn sqlserver_layers_reopen_without_secrets() {
     }))
     .unwrap();
     let e = src.open().unwrap_err();
-    assert!(e.contains("connect again with Home › Add › Add Data › Database"), "{e}");
+    assert!(e.to_ascii_lowercase().contains("refused"), "{e}");
+    assert!(!e.contains("giving its password"), "a transport refusal is not a password refusal: {e}");
     assert!(!src.is_open());
     let saved = serde_json::to_string(&src).unwrap();
     assert!(saved.contains("\"sqlserver\":{") && saved.contains("\"table\":\"roads\"") && !saved.contains("password"), "{saved}");
@@ -10839,6 +10842,52 @@ fn interpolation_says_the_cells_past_the_range_of_32_bit_floats() {
             assert!(past.is_empty(), "{past:?}");
         }
     }
+}
+
+/// The Geostatistical Wizard's surface stays within the poles (#4592): around points reaching
+/// 89.9° N its box is padded up to the pole, not past it, so no cell is centred beyond; and an
+/// environment extent reaching past Web Mercator's limit, for a surface made in it, says the
+/// surface stops there.
+#[test]
+fn the_wizards_surface_stays_within_the_poles_and_says_where_it_is_cut() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    use rustgis_geom::Coord;
+    let mut s = world();
+    let mut arctic = Dataset::new("arctic", GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
+    for (x, y, v) in [(-20.0, 80.0, 1.0), (20.0, 88.0, 2.0), (0.0, 89.9, 3.0), (10.0, 84.0, 4.0)] {
+        arctic.push(Some(Geometry::Point(Coord::new(x, y))), vec![V::Float(v)]);
+    }
+    rustgis_engine::cmd::layer::add_dataset(&mut s, arctic);
+    let v = s
+        .run("analysis.interpolate", &json!({"layer": "arctic", "field": "v", "crs": "EPSG:4326", "cellSize": 0.1, "name": "arctic_gw"}))
+        .unwrap();
+    let r = s.map().layer(v["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().data.clone().unwrap();
+    let top = r.transform.to_world(0.5, 0.5).y;
+    assert!(top <= 90.0, "the first row's centre is at {top}");
+
+    s.run("gp.env", &json!({"extent": [-70.0, -20.0, -30.0, 89.0]})).unwrap();
+    let mark = s.notice_mark();
+    s.run("analysis.interpolate", &json!({"layer": "arctic", "field": "v", "crs": "EPSG:3857", "cellSize": 50000, "name": "merc_gw"}))
+        .unwrap();
+    let cut: Vec<_> =
+        s.notices_since(mark).iter().filter(|n| n.text.contains("Web Mercator stops")).map(|n| (n.text.clone(), n.loss())).collect();
+    assert_eq!(cut.len(), 1, "{:?}", s.notices_since(mark));
+    assert!(cut[0].0.starts_with("merc_gw: the environment's extent reaches 20°S to 89°N"), "{cut:?}");
+    // A loss, with its code, so --strict sees it.
+    assert_eq!(cut[0].1, Some(rustgis_data::loss::LossCode::DroppedCells));
+
+    // An extent wholly past the limit is refused, and the error still says what was left out of
+    // the points, as any other surface that can't be made.
+    let mut gaps = Dataset::new("gaps", GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
+    for (x, y, v) in [(-20.0, 80.0, 1.0), (20.0, 84.0, 2.0), (10.0, 82.0, 4.0)] {
+        gaps.push(Some(Geometry::Point(Coord::new(x, y))), vec![V::Float(v)]);
+    }
+    gaps.push(None, vec![V::Float(5.0)]);
+    rustgis_engine::cmd::layer::add_dataset(&mut s, gaps);
+    s.run("gp.env", &json!({"extent": [-10.0, 86.0, 10.0, 89.0]})).unwrap();
+    let e = s.run("analysis.interpolate", &json!({"layer": "gaps", "field": "v", "crs": "EPSG:3857", "cellSize": 50000})).unwrap_err();
+    assert!(e.starts_with("the environment's extent reaches 86°N to 89°N, wholly past Web Mercator's limit"), "{e}");
+    assert!(e.ends_with("(1 features with no geometry or no usable point left out)"), "{e}");
 }
 
 /// `share.exportMap` to a `.tif` writes the view placed on the ground (#1561): in the map's

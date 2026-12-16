@@ -500,6 +500,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Buffer | `buffer` | Analysis › Proximity |
 | Near | `near` | Analysis › Proximity |
 | Service Area | `serviceArea` | Analysis › Network |
+| Trace Network | `traceNetwork` | Analysis › Network |
 | OD Cost Matrix | `odCostMatrix` | Analysis › Network |
 | Clip | `clip` | Analysis › Extract |
 | Split | `split` | Analysis › Extract |
@@ -889,6 +890,8 @@ In a raster made in degrees, IDW Interpolation, Ordinary Kriging and the Wizard 
 past a latitude of ±90 or a longitude of ±360, whether an extent is given or the grid is to be made
 around the points. The error counts them and names Define Projection, to give
 the layer the system its coordinates are in; when only some points are wrong, fix those.
+
+In degrees, no cell of the three is centred past a pole. The box around points at or near one is padded only up to it. A row that would be centred past a pole is left out, and a notice says where the grid starts or stops instead (`dropped.cells`): the last row, when the cell size doesn't divide the latitudes, or the first, when a raster named as the extent reaches half its cell past the north pole. Under a cell size too large for any row to be centred within the poles, as over points spanning less than a cell by the south pole, the grid is one row centred on the pole. A cell size of more than 360°, such as one given in metres, is refused. A grid made in Web Mercator over an extent reaching past 85.05°, a layer's or the environment's, stops there too, and a notice (`dropped.cells`) gives the latitudes asked for and those the grid covers; an extent wholly past that latitude is refused, naming a polar system that holds it.
 
 **Ordinary Kriging** (`kriging`) estimates both a value and its uncertainty. Set `input` and a
 numeric `field`, then choose a `model`: **Spherical** (default), **Exponential** or **Gaussian**.
@@ -1511,11 +1514,60 @@ instead.
 
 ### Network tools
 
+**Trace Network** (`traceNetwork` in **Run Tool**)
+follows a line layer from a point layer. For example, to find where a spill can reach in 500 metres:
+
+```text
+gp.run={"tool":"traceNetwork","params":{"network":"streams","starts":"spill","direction":"downstream","limit":500}}
+```
+
+Lines join at shared vertices. By default flow follows the vertices from first to last.
+Use `upstream` to reverse the walk or `connected` to travel both ways regardless of flow.
+Select features to restrict the inputs. Starts and optional `barriers`
+snap to the nearest segment within `snapDistance` metres (default 1000). A barrier stops the walk
+at the point itself. Set `includeBarriers` to false to omit the line the barrier snapped to from
+the result. If that excludes every reached line, the tool reports the exclusion without
+a loss. A barrier at a shared vertex stops all onward travel there.
+
+Trace Network refuses to create a line with a longitude jump over 180° or clip a reach
+to the edge of the network's coordinate system. Use `"result":"selection"` to identify
+whole original lines by their geographic reach. Selection leaves the original drawing
+unchanged, so a line across the antimeridian may still span the map. It creates no new
+geometry to trace again.
+If consecutive vertices describe the same place with different
+longitudes (180° and −180° on the same latitude, or two longitudes at a pole), Trace Network
+stops before producing a layer or changing the selection. Use one longitude for that vertex
+across the network and remove duplicate points. Repeated identical vertices are skipped with
+a geometry loss notice.
+
+Leave `limit` empty to trace without a limit. Scripts can omit it or pass JSON null.
+The text `"null"` is invalid. A positive distance clips reached segments, measured
+on the WGS 84 ellipsoid in `units` (Meters by default, or Kilometers, Miles or Feet).
+
+
+The default `features` result combines the reached pieces in a multipart line. Each start has its
+own distance limit. Overlapping intervals count once and gaps stay open. The result records
+`start_fid` (empty for several starts), `length` in the chosen
+units and `line_count` for distinct input features. Set `perStart` to true to separate the traces.
+An empty trace produces no feature. With `perStart`, one `dropped.feature` notice gives the
+start layer, the number omitted and up to four feature IDs. A cycle notice counts back edges
+in the reached graph.
+Alternatively, `"result":"selection"` selects whole reached features on the network layer.
+
+Trace Network, Service Area and OD Cost Matrix report `dropped.feature` for network features
+without a line and for point features left out because they have no usable point, contain
+several points or exceed the snap distance. A point omitted in two roles counts once
+for that layer and reason, even when the selections overlap only in part.
+The CLI stops after the command under `--strict` unless you allow that loss, for example with
+`--allow dropped.feature`.
+
+
 **Service Area** (`serviceArea`) and **OD Cost Matrix** (`odCostMatrix`) search a line layer as a
 network, as the Network Analysis workflow's route does: lines join where their vertices meet, each
 line's length is measured on the WGS 84 ellipsoid, and a **Cost Field** multiplies it (a line with
 no number there costs its length, and one costing 0 or less is closed; each is counted in a
-notice). Every line can be travelled both ways. The network's selection is honoured, and the graph
+notice). If multiplying by a positive cost overflows, the tool closes the line and reports
+`dropped.feature`. Every line can be travelled both ways. The network's selection is honoured, and the graph
 is reused while the lines don't change, shared with routes: a network held in a projected system
 is converted to longitude/latitude only to build it, not on every run.
 
@@ -1831,8 +1883,11 @@ columns; a value or class field can also use text columns.
 
 The text box stays editable for new column names or fields not yet known before a model runs.
 For plural field parameters, each choice appends a name, separated by a comma (or by `;` if the
-text already uses that separator). Follow the parameter's help if its runner needs different
-list syntax, and check the tool's own help for what a weight field left blank means.
+text already uses that separator). From `gp.run` (scripts, the command line, Python or MCP),
+plural field parameters also accept a JSON array of field names such as `["x1", "id"]`, which is
+joined with commas. A text option that holds a matrix, such as `matrix` of Pairwise Comparison
+Weights, takes its JSON array (`[[1, 3], [0.333, 1]]`). Follow the parameter's help if its runner
+needs different list syntax, and check the tool's own help for what a weight field left blank means.
 
 - Raster inputs are passed as their own files; vector layers (or their selection) are written in
   the first raster input's coordinate system, or, with no raster input, the UTM zone around the
@@ -1915,7 +1970,7 @@ click them on the map:
 | Mosaic Rasters | Joins tiles of one grid into one raster, in the order listed, and can write it to a GeoTIFF ([under Imagery](#imagery)) |
 | Suitability Modeler | Scores rasters 1–10 and adds them with weights |
 | Visibility Analysis | A viewshed from a point on an elevation raster, with the Earth's curvature and the refraction of visible light (1/7, as `gdal_viewshed`). The ground along each ray is the cell each point falls in by default; `heights: "bilinear"` (**Ground heights › Between cells (bilinear)** in the Workflows pane) reads it between the cells' centres instead. Both are estimates of the ground between cell centres; between cells is closer on ground that bulges (a hill seen from its top), where the nearest cell can hide cells just inside the horizon. With no radius, or one longer than the raster's diagonal, the viewshed covers the whole raster. The map's **Viewshed N km Here** reads the ground as the Workflows pane's **Ground heights** says. On a raster round the whole Earth the rays don't cross its east–west edge, which the analysis says when the radius reaches it and the way across is shorter: the ground just across the edge is left out, worked out the long way round where the radius reaches the far edge through the raster too (always with no radius), or partly both, near the observer's row and not farther from it. The observer's height must be from 0 to 10,000 m. Ground with no data hides nothing, and next to it bilinear heights take the nearest cell's height; the analysis says how many cells this touched, in a notice. The answer gives both counts (0 when there is nothing to say): `acrossNoData` counts the visible cells whose rays crossed ground with no data (a hidden cell stays hidden whatever that ground is, so it isn't counted, and 0 doesn't mean no ray crossed any); `readNearest` counts every cell, visible or hidden, whose ray took a nearest height next to no data in bilinear mode |
-| Exploratory 3D Analysis | A line of sight between two points, split into seen and hidden parts, with the same curvature and refraction. The ground is read between the cells' centres (bilinear) at 400 points along the line, or at one more point than the line is cells long when that is more (counted along its longer axis on the grid, as the viewshed's rays step), so that each cell along its longer axis is read, as a viewshed's ray reads it (a line clipping a cell's corner can still miss that cell). The points are spread evenly in longitude and latitude; on a projected grid, where that path can bend (a parallel near a pole is an arc on a polar grid), more are read until no two are more than a cell apart. That is at most 10,000 points: a line 10,000 cells long or more on the grid reads them farther apart than a cell, as does a shorter one on a grid whose scale changes a lot along it (Web Mercator toward a pole) where its cells are smallest, and a ridge between two of them can be missed, which a notice ([`approximated.sight-line`](loss-codes.md#approximated.sight-line)) says with the spacing |
+| Exploratory 3D Analysis | A line of sight between two points, split into seen and hidden parts, with the same curvature and refraction. The ground is read between the cells' centres (bilinear) at 400 points along the line, or at one more point than the line is cells long when that is more (counted along its longer axis on the grid, as the viewshed's rays step), so that each cell along its longer axis is read, as a viewshed's ray reads it (a line clipping a cell's corner can still miss that cell). The points are spread evenly in longitude and latitude; on a projected grid, where that path can bend (a parallel near a pole is an arc on a polar grid), more are read until no two are more than a cell apart. That is at most 10,000 points: a line 10,000 cells long or more on the grid reads them farther apart than a cell, as does a shorter one on a grid whose scale changes a lot along it (Web Mercator toward a pole) where its cells are smallest, and a ridge between two of them can be missed, which a notice ([`approximated.sight-line`](loss-codes.md#approximated.sight-line)) says with the spacing. On a raster read in place from a file on this computer, the part of the file under the line is read, at full resolution when it fits what a run holds, in the app on a thread of its own before the line is drawn; read from a coarser level of the file, or from the overview the layer holds where the app couldn't read it first (a desktop script's line, the Assistant, or an agent attached to the app), a notice ([`approximated.overview`](loss-codes.md#approximated.overview)) says which level, its size and the raster's |
 | Geostatistical Wizard | An IDW surface from feature values, using 12 nearest neighbours by default |
 | Network Analysis | The shortest (or cheapest, by a cost field) route over a line layer |
 | Neighborhood Explorer | What lies within a distance of a point, with sums of numeric fields |
@@ -2492,6 +2547,18 @@ commands described here aren't on the tab or part of the extension, and run whet
   file. A raster opened from an overview is warped at that reduced resolution, and the result says
   so. Class names are kept with `nearest`; under `bilinear` or `cubic` they are removed with a
   notice naming the affected bands, because the values can be mixed. Palette images use `nearest`.
+  In the pane the control points are a table: **Add Point** adds a row (its box switches the point
+  in use or out, a point out is left out of every fit), and each row is the column and row in the
+  raster and the longitude and latitude, in WGS 84 whatever the map uses, where it belongs. A point
+  is `[column, row, x, y]` or `[column, row, x, y, on]`, with `on` `true`, `false`, `1` or `0`
+  (another value is refused), and more than 1000 points are refused, with or without `transform`. The
+  **Transformation** list picks the fit (*Shift and scale only*, the default, places the layer itself;
+  any other warps it into a new layer "<layer> georeferenced" and keeps the source, so each Apply
+  starts from the points' own pixels). **Check Fit** shows the RMSE and each point's residual and
+  leave-one-out error for the chosen transformation, and **Compare All** the RMSE and leave-one-out
+  error of every transformation, the recommended one starred, with why one can't be fitted under the
+  table. A warp, Check Fit and Compare All run on a thread of their own with progress and Cancel; a
+  request with `path`, shift and scale, and the browser run where the command runs.
 - **Control Point Fit** (`raster.gcpFit`) fits a similarity, affine, projective, second- or
   third-order polynomial, or thin plate spline transform to control points and reports how well
   it holds: each point's residual in pixels and map units, the RMSE, and each point's error when
@@ -2537,6 +2604,10 @@ commands described here aren't on the tab or part of the extension, and run whet
 - **Change Detection** (difference, ratio, percent), **Indices** (NDVI, NDWI, SAVI, NBR, NDBI,
   EVI, CIgreen and GEMI) and the **Pixel Editor** (set the pixels inside a polygon). `raster.index`
   takes `"index"`: `"ndvi"`, `"ndwi"`, `"savi"`, `"nbr"`, `"ndbi"`, `"evi"`, `"ci"` or `"gemi"`.
+  The Indices box takes the band numbers in the order blue, green, red, NIR, SWIR (up to five): each
+  goes to its own place as typed and a band left out is the command's own (1 to 5). A word that
+  isn't a band number is refused when the index reads that band, and is left aside with a notice
+  when it doesn't; it never moves the bands after it.
   CIgreen (`"ci"`, Gitelson et al.) is near infrared over green, less one: it isn't bounded to
   -1…1, and a cell where green is 0 or below has no value. GEMI (`"gemi"`, Pinty and Verstraete
   1992) reads near infrared and red as **reflectance from 0 to 1**, so apply the scale and offset
@@ -2926,6 +2997,35 @@ refuses more than 1,000 class columns or 10 million output values. On the deskto
 the background with progress and Cancel; independent zones use several threads within the
 mask memory budget. Each zone's mask is filled as one step before its cells are scanned, so
 Cancel can wait for that mask fill to finish.
+
+## LiDAR terrain and surface
+
+In **Analyze › Geoprocessing**, choose **LiDAR Terrain and Surface**. Use a complete
+point layer in a local projected coordinate system with numeric `z` and
+`classification` fields. A selection on a fully loaded layer limits the input.
+Clear selections on streamed layers first. Display samples cannot stand in for whole clouds.
+
+Choose a north-up reference raster in the same CRS or set a cell size in horizontal
+map units. With a cell size, the first centre is at the minimum x and maximum y of
+the input before filtering. With a reference, missing values in band 1 mask the
+outputs. Ground points outside the mask can still contribute within the search radius.
+If the reference opens at reduced resolution, load a smaller crop at full resolution
+so the output retains the original cell size.
+
+The surface (DSM) records the highest valid elevation in each cell, excluding
+noise classes 7 and 18. The tool reports how many points the DSM skipped,
+counting noise first, then points outside the grid and points on NoData.
+Missing or invalid elevations are reported separately. Terrain (DTM) uses
+class 2 points within the radius of each centre, weighted by inverse squared distance.
+Exact matches take precedence and ties are averaged. Both outputs preserve the
+source elevation units. Empty cells remain NoData in the respective model.
+
+For each ground point, the tool checks a rectangular search window clipped to
+the grid. If these windows total more than 400 million candidate cell-point
+pairs, reduce the search radius, choose a coarser grid or clip the input.
+
+For example, run `lidar.grid` with
+`{"input":"points","cellSize":1,"radius":1.5}`.
 
 ## Checking an elevation model
 

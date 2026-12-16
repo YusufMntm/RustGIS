@@ -1247,14 +1247,10 @@ fn paint_split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect,
                 repaint: None,
             },
         ));
-        for l in labels {
-            draw_label(&painter, l, pos2(rect.min.x + l.x, rect.min.y + l.y));
-        }
+        draw_labels(&painter, labels.iter().map(|l| (l, pos2(rect.min.x + l.x, rect.min.y + l.y))));
     } else if let Some((_, tex, labels)) = &app.map.split {
         painter.image(tex.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-        for l in labels {
-            draw_label(&painter, l, pos2(rect.min.x + l.x, rect.min.y + l.y));
-        }
+        draw_labels(&painter, labels.iter().map(|l| (l, pos2(rect.min.x + l.x, rect.min.y + l.y))));
     }
     painter.line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(2.0, t.border_strong));
     let name = app.session.project.maps.get(other).map(|m| m.name.clone()).unwrap_or_default();
@@ -1615,6 +1611,9 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             if tilted {
                 rustgis_engine::render::sync_tilted_view(app.session.map_mut(), &view);
             }
+            // The worker draws the reads just taken in: its frame's key says so, or the next frame
+            // would draw the same picture again.
+            let key = Key { shown: shown_layers(&app.session), ..key };
             let backend = if gpu_ok { rustgis_engine::render::Backend::GpuLive } else { rustgis_engine::render::Backend::Cpu };
             let upload = gpu_upload(app, gpu_ok);
             app.map.tilt_settle.start_prepared(ui.ctx(), key, app.session.map().clone(), view, backend, upload);
@@ -1655,7 +1654,9 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                 let view = View { width: w, height: h, pixels_per_point: preview_ppp, camera: cam, sky: true };
                 if let Some(r) = rustgis_engine::render::render(app.session.map_mut(), &view) {
                     app.map.gpu_frame = None;
-                    show_frame(app, ui.ctx(), r, &view, (w, h), Key { draft: true, ..key }, time, false);
+                    // With the reads the preview took in as it drew (`Layer::sync_source`).
+                    let shown = shown_layers(&app.session);
+                    show_frame(app, ui.ctx(), r, &view, (w, h), Key { draft: true, shown, ..key }, time, false);
                 }
             }
         }
@@ -1863,6 +1864,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             || app.map.key.is_some_and(|k| k.rev != key.rev || k.size != key.size))
     {
         let t0 = web_time::Instant::now();
+        let shown_before = app.map.last_render;
         let view = View { width: vw, height: vh, pixels_per_point: vppp as f64, camera: cam, sky: true };
         let mut rendered_gpu = false;
         // Tile pictures already drawn stand in for missing ones mid-motion, and pictures are
@@ -1924,6 +1926,16 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         }
         app.map.filling = lacks == Some(Unfinished::Next);
         app.map.render_ms = t0.elapsed().as_millis() as u64;
+        // Drawing it took in the reads of streamed layers that had finished (`Layer::sync_source`),
+        // which changes the layers' state in the key: the frame shows that state, so its key says
+        // so. Otherwise the next frame saw the key change and drew the same picture again, a
+        // second full redraw after every read (12 s on a 448k-parcel layer).
+        if app.map.last_render == time
+            && shown_before != time
+            && let Some(k) = app.map.key.as_mut()
+        {
+            k.shown = shown_layers(&app.session);
+        }
         let view = View { width: vw, height: vh, pixels_per_point: vppp as f64, camera: cam, sky: true };
         app.map.motion_cost = full_cost(t0.elapsed().as_secs_f64() * 1000.0, &view, (w, h), ppp);
         if motion.is_some() {
@@ -2052,13 +2064,14 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     // spreading apart or closing up as it zooms; on the globe each follows its place on the
     // Earth, and those turned behind the horizon drop out.
     let placed = app.map.label_camera;
+    let mut shown = Vec::with_capacity(app.map.labels.len());
     if globe_view && (placed.center != cam.center || placed.res != cam.res) {
         let g = Globe::new(&cam, w, h);
         let screen = |c: &Option<Coord>| c.and_then(|c| g.forward(c)).map(|(x, y)| rect.min + vec2(x as f32, y as f32));
         for (i, (l, c)) in app.map.labels.iter().zip(&app.map.label_lonlat).enumerate() {
             if let Some(at) = screen(c) {
                 let feature = app.map.callout_lonlat.get(i).and_then(screen);
-                draw_label(&painter, &callout_from(l, at, feature), at);
+                shown.push((callout_from(l, at, feature), at));
             }
         }
     } else if (tilt_draped || (app.map.gpu_frame.is_some() && !app.map.label_map.is_empty())) && placed != cam {
@@ -2080,7 +2093,11 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                     l
                 });
                 let feature = app.map.callout_map.get(i).and_then(screen);
-                draw_label(&painter, &callout_from(moved.as_ref().unwrap_or(l), pos, feature), pos);
+                let label = match &moved {
+                    Some(l) => std::borrow::Cow::Owned(callout_from(l, pos, feature).into_owned()),
+                    None => callout_from(l, pos, feature),
+                };
+                shown.push((label, pos));
             }
         }
     } else {
@@ -2089,9 +2106,10 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             let at = tex_rect.min + vec2(l.x, l.y) * s;
             // A callout's feature moves with the map, its text's end with the text.
             let feature = l.collide.callout.filter(|_| s != 1.0).map(|c| tex_rect.min + vec2(l.x + c[0], l.y + c[1]) * s);
-            draw_label(&painter, &callout_from(l, at, feature), at);
+            shown.push((callout_from(l, at, feature), at));
         }
     }
+    draw_labels(&painter, shown.iter().map(|(l, at)| (&**l, *at)));
 }
 
 /// What a drape of the map shows besides the view (see `DrapeKey`), and the tiles come so far (0
@@ -2531,11 +2549,22 @@ fn label_class_name(app: &RustGisApp, layer: u32, class: u32) -> Option<String> 
     app.session.map().layer(layer)?.labels.in_order().nth(class as usize).map(|c| c.name.clone())
 }
 
-/// Paints a label (on the map, or a moved one's preview), keeping callouts below text and curved
-/// glyph halos below ink.
+/// Paints labels, each at its place: every callout's line first, so none is drawn over another
+/// label's text (#4528).
+fn draw_labels<'a>(p: &egui::Painter, labels: impl Iterator<Item = (&'a PlacedLabel, Pos2)> + Clone) {
+    labels.clone().for_each(|(l, at)| draw_callout(p, l, at));
+    labels.for_each(|(l, at)| draw_label_text(p, l, at));
+}
+
+/// Paints a label (a moved one's preview), keeping its callout below its text.
 fn draw_label(p: &egui::Painter, l: &PlacedLabel, at: Pos2) {
-    // A callout's line, from its feature to the edge of the text, under the text (its halo
-    // under the line, so it shows over the map).
+    draw_callout(p, l, at);
+    draw_label_text(p, l, at);
+}
+
+/// Paints a label's callout's line, from its feature to the edge of the text (its halo under the
+/// line, so it shows over the map).
+fn draw_callout(p: &egui::Painter, l: &PlacedLabel, at: Pos2) {
     if let Some([x0, y0, x1, y1]) = l.collide.callout {
         let ends = [at + vec2(x0, y0), at + vec2(x1, y1)];
         let width = rustgis_engine::render::CALLOUT_WIDTH;
@@ -2544,6 +2573,10 @@ fn draw_label(p: &egui::Painter, l: &PlacedLabel, at: Pos2) {
         }
         p.line_segment(ends, Stroke::new(width, crate::theme::c32(l.color)));
     }
+}
+
+/// Paints a label but for its callout's line, curved glyph halos below ink.
+fn draw_label_text(p: &egui::Painter, l: &PlacedLabel, at: Pos2) {
     // Curved along a line: each character turned into its place, every character's halo first,
     // so none covers the letter before it.
     if !l.glyphs.is_empty() {
@@ -2953,6 +2986,32 @@ fn drawn_rows_in_view(map: &rustgis_engine::map::Map, l: &rustgis_engine::map::L
     rows
 }
 
+/// A text graphic and its geographic anchor, even when the view no longer shows it.
+fn anchored_text(l: &rustgis_engine::map::Layer, row: usize) -> Option<(&str, Coord)> {
+    let ds = &l.dataset;
+    let text = rustgis_engine::map::graphics::label(ds, row)?;
+    // Its place in longitude/latitude, from the layer's own coordinates, as the map shows them.
+    let place = ds.features.geometry(row)?.label_point()?;
+    let to_lonlat = ds.shown_conversion().ok()?;
+    let place = if to_lonlat.is_identity() { place } else { to_lonlat.point(place)? };
+    place.is_finite().then_some((text, place))
+}
+
+/// The destination of a released text, reporting a hidden anchor or an unmappable destination.
+fn text_drop_destination(app: &mut RustGisApp, rect: Rect, anchor: Option<Coord>, origin: Pos2, end: Option<Pos2>) -> Option<Coord> {
+    let (anchor, end) = anchor.zip(end)?;
+    let Some(at) = lonlat_to_screen(app, rect, anchor) else {
+        app.session.notify(tl!("The place grabbed went off the map; the graphic stays where it was."), true);
+        return None;
+    };
+    // The text lands at its translated anchor, which can be across the globe's edge from the pointer.
+    let to = screen_to_lonlat(app, rect, at + (end - origin));
+    if to.is_none() {
+        app.session.notify(tl!("No place there to move the graphic to; it stays where it was."), true);
+    }
+    to
+}
+
 /// A text graphic as the map shows it: the screen point its block is centred on, and its text
 /// (the dynamic values filled in) laid out as [`draw_label`] lays it out, style and all.
 fn text_shown(
@@ -2964,11 +3023,8 @@ fn text_shown(
 ) -> Option<(Pos2, egui::text::LayoutJob)> {
     use rustgis_engine::map::graphics;
     let ds = &l.dataset;
-    let text = graphics::expand(graphics::label(ds, row)?, tokens);
-    // Its place in longitude/latitude, from the layer's own coordinates, as the map shows them.
-    let place = ds.features.geometry(row)?.label_point()?;
-    let to_lonlat = ds.shown_conversion().ok()?;
-    let place = if to_lonlat.is_identity() { place } else { to_lonlat.point(place)? };
+    let (label, place) = anchored_text(l, row)?;
+    let text = graphics::expand(label, tokens);
     let at = lonlat_to_screen(app, rect, place)?;
     let job = label_job(
         &text,
@@ -3827,16 +3883,17 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     if let Some((_, DragKind::Text { layer, row, origin })) = app.map.drag {
         let end = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
         let map = app.session.map();
-        let tokens = rustgis_engine::map::graphics::TokenValues::of(map, app.session.scale());
-        let shown = map.layer(layer).and_then(|l| text_shown(app, rect, &tokens, l, row));
         if resp.drag_stopped() {
             app.map.drag = None;
-            let to = shown.zip(end).and_then(|((at, ..), end)| screen_to_lonlat(app, rect, at + (end - origin)));
+            let anchor = map.layer(layer).and_then(|l| anchored_text(l, row)).map(|(_, place)| place);
+            let to = text_drop_destination(app, rect, anchor, origin, end);
             if let Some(c) = to {
                 let _ = app.run("graphics.edit", json!({"layer": layer, "row": row, "points": [[c.x, c.y]]}));
             }
             return;
         }
+        let tokens = rustgis_engine::map::graphics::TokenValues::of(map, app.session.scale());
+        let shown = map.layer(layer).and_then(|l| text_shown(app, rect, &tokens, l, row));
         if let (Some((at, job)), Some(end)) = (shown, end) {
             let t = Tokens::get(ui.ctx());
             let painter =
@@ -6505,6 +6562,24 @@ mod halo_tests {
                 assert!((ui_shift - expected).length() < 1e-3, "curved={curved}, angle={angle}: {ui_shift:?}");
             }
         }
+    }
+
+    /// On screen too, every callout's line is painted before any label's text (#4528).
+    #[test]
+    fn callout_lines_are_painted_under_every_label() {
+        let mut lined = label(None);
+        lined.collide.callout = Some([-20.0, 0.0, -5.0, 0.0]);
+        let labels = [lined.clone(), lined];
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, &[], None);
+        let at = [pos2(50.0, 50.0), pos2(100.0, 50.0)];
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| draw_labels(ui.painter(), labels.iter().zip(at)));
+        output.textures_delta.clear();
+        let is_line = |s: &egui::Shape| matches!(s, egui::Shape::LineSegment { .. });
+        let last_line = output.shapes.iter().rposition(|s| is_line(&s.shape)).expect("lines");
+        let first_text = output.shapes.iter().position(|s| matches!(s.shape, egui::Shape::Text(_))).expect("texts");
+        assert_eq!(output.shapes.iter().filter(|s| is_line(&s.shape)).count(), 4, "two lines, each over its halo");
+        assert!(last_line < first_text, "{last_line} then {first_text}");
     }
 
     #[test]
@@ -9193,6 +9268,90 @@ mod tests {
         assert_ne!(h.state().map.key.map(|k| k.size), before);
     }
 
+    /// A frame drawn on the UI thread takes in the streamed layers' finished reads as it draws, and
+    /// its key holds the layers as it drew them: the next frame doesn't draw the same picture again
+    /// (a second full redraw after every read, 12 s on a 448k-parcel layer).
+    #[test]
+    fn a_frame_that_takes_in_a_read_isnt_drawn_again() {
+        // Flat, drawn on the UI thread; tilted, drawn by a worker.
+        for pitch in [0.0, 30.0] {
+            drawn_once_for_a_read(pitch);
+        }
+    }
+
+    fn drawn_once_for_a_read(pitch: f64) {
+        // Removed however the test ends.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pts.geojson");
+        let features: Vec<String> = (0..50)
+            .map(|i| {
+                format!(
+                    r#"{{"type":"Feature","properties":{{"n":{i}}},"geometry":{{"type":"Point","coordinates":[{},{}]}}}}"#,
+                    i - 25,
+                    i % 10
+                )
+            })
+            .collect();
+        std::fs::write(&path, format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, features.join(","))).unwrap();
+        let mut app = RustGisApp::with_sample();
+        // Read off the UI thread, as on the desktop: a read lands between frames, and the next
+        // frame drawn takes it in.
+        app.reads_off_frame = true;
+        // No tiles: a map with tiles composes its frames off the UI thread.
+        app.run("map.basemap", serde_json::json!({"name": "blank"})).unwrap();
+        app.session.map_mut().camera.set_pitch(pitch);
+        let mut h =
+            egui_kittest::Harness::builder().with_size(vec2(1200.0, 700.0)).with_step_dt(1.0 / 60.0).with_max_steps(10_000).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+        // Added once the harness has drawn its first frames, so each frame of the layer's is seen.
+        h.state_mut().run("layer.addData", serde_json::json!({"path": path, "name": "pts", "stream": true})).unwrap();
+        let mut last: Option<Key> = None;
+        // Whether the step drew the map.
+        let mut step = |h: &mut egui_kittest::Harness<'_, RustGisApp>| {
+            let before = h.state().map.last_render;
+            h.step();
+            let drew = h.state().map.last_render != before;
+            if drew {
+                let k = h.state().map.key.unwrap();
+                // Drawn again with nothing changed but the layers' state the last frame took in.
+                if let Some(p) = last.filter(|p| !p.draft) {
+                    let same = Key { shown: p.shown, ..k };
+                    assert_ne!(same, p, "pitch {pitch}: the map was drawn again for the read the frame before took in");
+                }
+                last = Some(k);
+            }
+            drew
+        };
+        // Until the layer's read has landed and been drawn, and frames went by after that in
+        // which the same picture could be drawn again.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let read = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            h.state().session.map().layer_by_name("pts").is_some_and(|l| l.dataset.features.len() == 50)
+        };
+        let (mut drawn_after_read, mut after) = (false, 0);
+        while after < 20 {
+            assert!(std::time::Instant::now() < end, "pitch {pitch}: the read was never drawn");
+            std::thread::sleep(std::time::Duration::from_millis(2)); // test-wait: a read on its own thread
+            // A frame that draws the layer takes its finished read in as it draws.
+            drawn_after_read |= step(&mut h) && read(&h);
+            if drawn_after_read {
+                after += 1;
+            }
+        }
+        // A worker's frame still on its way is drawn and checked too, however long it takes.
+        while h.state().map.tilt_settle.busy() {
+            assert!(std::time::Instant::now() < end, "pitch {pitch}: the worker's frame never came back");
+            h.state_mut().map.tilt_settle.wait_for_result().expect("worker frame");
+            step(&mut h);
+        }
+    }
+
     /// Frames drawn mid-motion stay at full resolution unless the map draws slowly, and even
     /// then are never drawn below half resolution (a blurry map while panning and zooming).
     #[test]
@@ -9247,6 +9406,42 @@ mod tests {
         }
         assert_eq!(mv.fps(1.7), Some(10), "only the new burst counts");
         assert_eq!(mv.fps(2.3), None, "idle (no frame in 500 ms)");
+    }
+
+    #[test]
+    fn text_drop_warns_only_when_the_anchor_has_no_place() {
+        let mut app = RustGisApp::with_sample();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let at = rect.center();
+        let origin = at + vec2(20.0, 0.0);
+        app.session.map_mut().projection = Projection::Globe;
+        app.session.map_mut().camera.res = 40000.0;
+        let mark = app.session.notice_mark();
+        let anchor = screen_to_lonlat(&app, rect, at).unwrap();
+        assert!(text_drop_destination(&mut app, rect, Some(anchor), origin, None).is_none());
+        assert!(app.session.notices_since(mark).is_empty());
+        assert!(text_drop_destination(&mut app, rect, None, origin, Some(rect.min)).is_none());
+        assert!(app.session.notices_since(mark).is_empty());
+        // Grabbed right of centre, the pointer can leave the globe while the anchor is still on it.
+        let edge = (1..400).map(|x| at + vec2(x as f32, 0.0)).find(|&p| screen_to_lonlat(&app, rect, p).is_none()).unwrap();
+        let moved = text_drop_destination(&mut app, rect, Some(anchor), origin, Some(edge)).unwrap();
+        assert!(lonlat_to_screen(&app, rect, moved).unwrap().distance(edge - vec2(20.0, 0.0)) < 0.01);
+        assert!(app.session.notices_since(mark).is_empty());
+
+        for projection in [Projection::Globe, Projection::WebMercator] {
+            app.session.map_mut().projection = projection;
+            if app.session.map().projection != Projection::Globe {
+                app.session.map_mut().camera.set_pitch(85.0);
+            }
+            let anchor = screen_to_lonlat(&app, rect, at).unwrap();
+            let mark = app.session.notice_mark();
+            assert!(text_drop_destination(&mut app, rect, Some(anchor), origin, Some(rect.center_top())).is_none());
+            let notices = app.session.notices_since(mark);
+            assert_eq!(notices.len(), 1);
+            let notice = notices.first().unwrap();
+            assert!(notice.error);
+            assert_eq!(notice.text, "No place there to move the graphic to; it stays where it was.");
+        }
     }
 
     /// A text graphic's style is measured as it is drawn (#535): letter-spaced, it is hit across
