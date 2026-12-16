@@ -228,7 +228,11 @@ RustGIS included only part of the data because it is past a size limit.
 Opening a project or importing a map, layer, group or style also reports line strokes past the
 16 held in each stack, including class-specific stacks.
 
-**What to do:** Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it. For a label expression, shorten it to 10,000 characters or fewer, or a list of at most four entries, for example by splitting it across label classes.
+**What to do:** Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it.
+
+For a label expression dropped while opening a project, shorten it to 10,000 characters or fewer, or cut its list
+to at most four entries. One way is to split it across label classes whose clauses take different features; hide
+the Default class or give it a clause too, since it otherwise takes every feature.
 
 ### `dropped.glyph` { #dropped.glyph }
 
