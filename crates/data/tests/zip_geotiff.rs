@@ -357,7 +357,7 @@ fn non_geotiff_raster_members_with_geojson_are_reported_as_loss() {
     assert!(losses[0].text.contains("1 raster member not added (t.ctl): unzip it and add it by itself"), "{}", losses[0].text);
     assert!(layers[0].report.messages.iter().all(|n| !n.text.contains("t.bin")), "{:?}", layers[0].report.messages);
 
-    // GeoJSON + GrADS .ctl/.dat and .hdr sidecar -> only .ctl named; .dat isn't inflated or listed as skipped.
+    // GeoJSON + GrADS .ctl/.dat and .hdr sidecar -> .dat isn't inflated as a table, and is named with .ctl in the notice.
     let with_ctl_dat = zip(&[
         ("pts.geojson", SAMPLE_GEOJSON.to_vec()),
         ("t.ctl", b"DSET ^t.dat\n".to_vec()),
@@ -367,7 +367,7 @@ fn non_geotiff_raster_members_with_geojson_are_reported_as_loss() {
     let layers = read_zip_layers("mixed_dat.zip", &with_ctl_dat, &CsvOptions::default()).unwrap();
     assert_eq!(layers[0].report.messages.len(), 1, "{:?}", layers[0].report.messages);
     assert!(
-        layers[0].report.messages[0].text.contains("1 raster member not added (t.ctl): unzip it and add it by itself"),
+        layers[0].report.messages[0].text.contains("1 raster member not added (t.ctl (with t.dat)): unzip it and add it by itself"),
         "{}",
         layers[0].report.messages[0].text
     );
