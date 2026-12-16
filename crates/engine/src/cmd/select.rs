@@ -711,12 +711,14 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
     // active then, so none of theirs was found).
     let picked = if mode == PopupMode::SelectedInContents { s.selected_tile() } else { None };
     let web = matches!(mode, PopupMode::Topmost | PopupMode::Visible) || picked.is_some();
+    let mut tile_notices = Vec::new();
     if web {
         // Topmost reads only those drawn over the feature found, up to the first with any.
         let found = ranked.iter().map(|(at, _)| *at).min().unwrap_or(usize::MAX);
         let keep = |i: usize| !first_layer || place(rustgis_map::Drawn::Tile(i)) < found;
-        let tiles = tile_features(s, lon, lat, tol_px, MAX_IDENTIFIED, first_layer, picked, keep);
+        let (tiles, notices) = tile_features(s, lon, lat, tol_px, MAX_IDENTIFIED, first_layer, picked, keep);
         ranked.extend(tiles.into_iter().map(|(i, v)| (place(rustgis_map::Drawn::Tile(i)), v)));
+        tile_notices = notices;
     }
     ranked.sort_by_key(|(at, _)| *at);
     let top = ranked.first().map(|(at, _)| *at);
@@ -789,7 +791,25 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
     for notice in raster_notices {
         s.notify(notice, false);
     }
+    for notice in tile_notices {
+        s.notify_text(notice, false);
+    }
     out
+}
+
+/// The failure reason(s) from a tile pick's error without the per-source tile counts
+/// (`"1 tiles left out: "`), matching the reason text map export reports.
+fn tile_read_reason(error: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for raw in error.split("; ") {
+        let digits = raw.bytes().take_while(u8::is_ascii_digit).count();
+        let reason =
+            if digits > 0 { raw.get(digits..).and_then(|tail| tail.strip_prefix(" tiles left out: ")).unwrap_or(raw) } else { raw };
+        if !reason.is_empty() && !parts.contains(&reason) {
+            parts.push(reason);
+        }
+    }
+    if parts.is_empty() { error.to_string() } else { parts.join("; ") }
 }
 
 /// Whether identify lists a tile layer's features: archives, vector tiles and overlays added as
@@ -807,7 +827,8 @@ fn lists_features(t: &rustgis_map::tiles::TileLayer, picked: bool) -> bool {
 /// The features of the vector tile layers drawn under a point, topmost layer first, each with
 /// its tile layer's index (only those `keep` takes; only the first layer with any when
 /// `first_layer`): those [`lists_features`] takes, or with `picked` (the tile layer picked in the
-/// Layers pane) only that one. The tiles looked at are those drawn there.
+/// Layers pane) only that one. The tiles looked at are those drawn there. Also returns one plain
+/// notice per tile layer whose tile under the point couldn't be read.
 fn tile_features(
     s: &Session,
     lon: f64,
@@ -817,11 +838,12 @@ fn tile_features(
     first_layer: bool,
     picked: Option<usize>,
     keep: impl Fn(usize) -> bool,
-) -> Vec<(usize, Value)> {
+) -> (Vec<(usize, Value)>, Vec<NoticeText>) {
     use rustgis_render::rustgis_tiles::{draw, mvt};
     let map = s.map();
-    let Some((at, m_per_px)) = info::merc_at(s, lon, lat).filter(|_| limit > 0) else { return Vec::new() };
+    let Some((at, m_per_px)) = info::merc_at(s, lon, lat).filter(|_| limit > 0) else { return (Vec::new(), Vec::new()) };
     let mut out = Vec::new();
+    let mut notices = Vec::new();
     // Top first as drawn (#2488): topmost reads the one drawn on top of those with any.
     for (i, t) in map.tiles_in_draw_order().into_iter().filter_map(|i| Some((i, map.tiles.get(i)?))) {
         let data = picked.is_none_or(|p| p == i) && lists_features(t, picked.is_some());
@@ -831,7 +853,13 @@ fn tile_features(
         // Its tiles read under the open guard the layer kept, as when it is drawn (#4005).
         let picked =
             t.open_guard.with(|| draw::pick(&rustgis_render::tile_spec(t), at.x, at.y, m_per_px, tol_px as f32, limit - out.len()));
-        for p in &picked {
+        if let Some(error) = picked.error {
+            notices.push(NoticeText::format(
+                "{layer}: the tile under the point couldn't be read ({reason}), so its features aren't listed",
+                [("layer", t.name.clone().into()), ("reason", tile_read_reason(&error).into())],
+            ));
+        }
+        for p in &picked.features {
             let attrs: serde_json::Map<String, Value> = p
                 .props
                 .iter()
@@ -847,11 +875,11 @@ fn tile_features(
                 .collect();
             out.push((i, json!({"layer": format!("{} › {}", t.name, p.source_layer), "tileLayer": t.name, "sourceLayer": p.source_layer, "attributes": attrs})));
         }
-        if out.len() >= limit || (first_layer && !picked.is_empty()) {
+        if out.len() >= limit || (first_layer && !picked.features.is_empty()) {
             break;
         }
     }
-    out
+    (out, notices)
 }
 
 fn popup_mode(s: &mut Session, p: &Value) -> CmdResult {
@@ -1337,5 +1365,16 @@ mod tests {
         for kind in [TileKind::Raster, TileKind::Cog] {
             assert!(!lists_features(&tile(kind, "", false), true), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn tile_read_reason_strips_tile_counts_and_deduplicates() {
+        assert_eq!(tile_read_reason("1 tiles left out: malformed field key"), "malformed field key");
+        assert_eq!(tile_read_reason("1 tiles left out: malformed field key; 2 tiles left out: malformed field key"), "malformed field key");
+        assert_eq!(
+            tile_read_reason("1 tiles left out: malformed field key; 1 tiles left out: http status: 500"),
+            "malformed field key; http status: 500"
+        );
+        assert_eq!(tile_read_reason("couldn't open archive"), "couldn't open archive");
     }
 }

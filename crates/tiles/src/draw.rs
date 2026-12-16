@@ -586,32 +586,53 @@ pub struct Picked {
     pub props: Vec<(String, crate::mvt::Value)>,
 }
 
+/// What [`pick`] found under a point, together with any tile read error or pending fetch seen
+/// while looking there.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Picks {
+    pub features: Vec<Picked>,
+    /// Why a tile under the point (or the layer's archive or style) couldn't be read, as drawing
+    /// collects it.
+    pub error: Option<String>,
+    /// Whether a tile under the point (or the layer's archive or style) is still on its way.
+    pub pending: bool,
+}
+
 /// The vector tile features drawn under the Web Mercator point (`x`, `y`), topmost first: those
 /// of the fill, line, circle and symbol layers shown at this scale whose shapes come within
 /// `tol_px` pixels of it (lines and circles counting their width). `m_per_px` is the map's metres
 /// per (logical) pixel, from which the tile zoom is chosen as drawing chooses it, so the tiles
 /// looked at are those the map draws there (one not fetched yet is asked for, and its features
 /// come once it arrives). At most `limit` are returned, each once however many style layers
-/// draw it.
-pub fn pick(spec: &Spec, x: f64, y: f64, m_per_px: f64, tol_px: f32, limit: usize) -> Vec<Picked> {
-    let mut out: Vec<Picked> = Vec::new();
-    let Resolve::Ready(r) = resolve(spec) else { return out };
+/// draw it, together with any tile read error and whether any tile or style is still pending.
+pub fn pick(spec: &Spec, x: f64, y: f64, m_per_px: f64, tol_px: f32, limit: usize) -> Picks {
+    let mut out = Picks::default();
     if !(m_per_px.is_finite() && m_per_px > 0.0 && x.is_finite() && y.is_finite()) {
         return out;
     }
+    let r = match resolve(spec) {
+        Resolve::Ready(r) => r,
+        Resolve::Pending => {
+            out.pending = true;
+            return out;
+        }
+        Resolve::Failed(e) => {
+            out.error = Some(e);
+            return out;
+        }
+    };
     let tol_px = tol_px.clamp(0.0, 50.0);
     let tol = f64::from(tol_px) * m_per_px;
     let frame = Frame { left: x - tol, top: y + tol, m_per_px, ppp: 1.0 };
     let view = Extent::new(x - tol, y - tol, x + tol, y + tol);
     let zoom = template::style_zoom(m_per_px);
     let mut items: HashMap<String, Vec<Item>> = HashMap::new();
-    let mut pending = false;
     // A feature drawn by several style layers (a fill and its outline) is reported once: known by
     // its source, tile and place in the tile.
     let mut seen: std::collections::HashSet<(String, usize, String, usize)> = std::collections::HashSet::new();
     // The layer drawn last is on top.
     for layer in r.style.layers.iter().rev() {
-        if out.len() >= limit {
+        if out.features.len() >= limit {
             break;
         }
         // The layers `draw` draws, and labels only where they are placed at points.
@@ -630,7 +651,7 @@ pub fn pick(spec: &Spec, x: f64, y: f64, m_per_px: f64, tol_px: f32, limit: usiz
             if !matches!(src, Source::Vector { .. }) {
                 continue;
             }
-            items.insert(src_id.to_string(), tiles_for(src, &view, &frame, zoom, &mut pending, &mut None));
+            items.insert(src_id.to_string(), tiles_for(src, &view, &frame, zoom, &mut out.pending, &mut out.error));
         }
         let Some(list) = items.get(src_id) else { continue };
         // Every tile within reach (a feature near a tile's edge may be in its neighbour), the real
@@ -676,8 +697,8 @@ pub fn pick(spec: &Spec, x: f64, y: f64, m_per_px: f64, tol_px: f32, limit: usiz
                 if !hits(f, layer.kind, p, reach * px) || !seen.insert((src_id.to_string(), ti, l.name.clone(), fi)) {
                     continue;
                 }
-                out.push(Picked { source_layer: l.name.clone(), id: f.id, kind: f.kind, props: f.props.clone() });
-                if out.len() >= limit {
+                out.features.push(Picked { source_layer: l.name.clone(), id: f.id, kind: f.kind, props: f.props.clone() });
+                if out.features.len() >= limit {
                     return out;
                 }
             }
@@ -1837,8 +1858,9 @@ pub(crate) mod tests {
             // The archive and its tile arrive in the background.
             for _ in 0..500 {
                 let got = pick(&spec, x, y, m_per_px, 3.0, 10);
-                if !got.is_empty() {
-                    return got.iter().map(|p| format!("{}:{:?}", p.source_layer, p.props.first().map(|v| &v.1))).collect();
+                if !got.features.is_empty() {
+                    assert!(got.error.is_none() && !got.pending, "{got:?}");
+                    return got.features.iter().map(|p| format!("{}:{:?}", p.source_layer, p.props.first().map(|v| &v.1))).collect();
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: legacy polling for vector tile picks
             }
@@ -1852,9 +1874,11 @@ pub(crate) mod tests {
         // On the park's edge, from outside: within the tolerance. Farther: nothing (the tile is in).
         assert_eq!(names(at(1024.0 - 40.0, 2048.0)).len(), 1);
         let (x, y) = at(100.0, 3900.0);
-        assert!(pick(&spec, x, y, m_per_px, 3.0, 10).is_empty());
+        let empty = pick(&spec, x, y, m_per_px, 3.0, 10);
+        assert!(empty.features.is_empty() && empty.error.is_none() && !empty.pending, "{empty:?}");
         let (x, y) = at(1024.0 - 80.0, 2048.0);
-        assert!(pick(&spec, x, y, m_per_px, 3.0, 10).is_empty());
+        let empty = pick(&spec, x, y, m_per_px, 3.0, 10);
+        assert!(empty.features.is_empty() && empty.error.is_none() && !empty.pending, "{empty:?}");
         // What a style doesn't draw isn't picked: a label with no text, a line drawn with a pattern.
         let styled = Spec {
             style_layers: r#"[{"id": "l", "type": "symbol", "source": "x", "source-layer": "pois", "layout": {"text-field": "{missing}"}},
@@ -1867,7 +1891,7 @@ pub(crate) mod tests {
         let (x, y) = at(500.0, 2800.0);
         let mut got = Vec::new();
         for _ in 0..500 {
-            got = pick(&styled, x, y, m_per_px, 3.0, 10);
+            got = pick(&styled, x, y, m_per_px, 3.0, 10).features;
             if !got.is_empty() {
                 break;
             }
@@ -1877,7 +1901,7 @@ pub(crate) mod tests {
         for (u, v) in [(3510.0, 3495.0), (200.0, 505.0)] {
             let (x, y) = at(u, v);
             for _ in 0..50 {
-                assert!(pick(&styled, x, y, m_per_px, 3.0, 10).is_empty());
+                assert!(pick(&styled, x, y, m_per_px, 3.0, 10).features.is_empty());
                 std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: legacy delay while asserting hidden features stay unpickable
             }
         }
@@ -1896,7 +1920,7 @@ pub(crate) mod tests {
         let (x, y) = at(2048.0, 2048.0);
         let mut park = Vec::new();
         for _ in 0..500 {
-            park = pick(&without_roads, x, y, m_per_px, 3.0, 10);
+            park = pick(&without_roads, x, y, m_per_px, 3.0, 10).features;
             if !park.is_empty() {
                 break;
             }
@@ -1904,14 +1928,15 @@ pub(crate) mod tests {
         }
         assert_eq!(park.len(), 1, "the park is still there");
         let (x, y) = at(200.0, 505.0);
-        assert!(pick(&without_roads, x, y, m_per_px, 3.0, 10).is_empty(), "the road isn't");
+        assert!(pick(&without_roads, x, y, m_per_px, 3.0, 10).features.is_empty(), "the road isn't");
         // An own style's layers too.
         let (x, y) = at(500.0, 2800.0);
-        assert_eq!(pick(&Spec { hidden_layers: vec!["roads".into()], ..styled.clone() }, x, y, m_per_px, 3.0, 10).len(), 2);
-        assert!(pick(&Spec { hidden_layers: vec!["plots".into()], ..styled.clone() }, x, y, m_per_px, 3.0, 10).is_empty());
+        assert_eq!(pick(&Spec { hidden_layers: vec!["roads".into()], ..styled.clone() }, x, y, m_per_px, 3.0, 10).features.len(), 2);
+        assert!(pick(&Spec { hidden_layers: vec!["plots".into()], ..styled.clone() }, x, y, m_per_px, 3.0, 10).features.is_empty());
         // Hostile scales and points pick nothing.
         for (x, y, m) in [(f64::NAN, 0.0, m_per_px), (0.0, 0.0, 0.0), (0.0, 0.0, f64::INFINITY)] {
-            assert!(pick(&spec, x, y, m, 3.0, 10).is_empty());
+            let p = pick(&spec, x, y, m, 3.0, 10);
+            assert!(p.features.is_empty() && p.error.is_none() && !p.pending, "{p:?}");
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1954,13 +1979,78 @@ pub(crate) mod tests {
         let (x, y) = (m_per_px, half / 2.0);
         let mut got = Vec::new();
         for _ in 0..500 {
-            got = pick(&spec, x, y, m_per_px, 3.0, 10);
+            got = pick(&spec, x, y, m_per_px, 3.0, 10).features;
             if !got.is_empty() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: legacy polling for cross-tile feature picks
         }
         assert_eq!(got.iter().map(|p| p.source_layer.as_str()).collect::<Vec<_>>(), vec!["pois"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pick_reports_unreadable_tiles_and_pending_fetches() {
+        let _turn = crate::cache::turn();
+        let half = 20_037_508.342_789_244;
+        let m_per_px = 2.0 * half / 256.0;
+        let dir = std::env::temp_dir().join(format!("rustgis-pick-err-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("bad.pmtiles");
+        let meta = r#"{"vector_layers":[{"id":"pts"}]}"#;
+        // 64 bytes that are not a valid protobuf vector tile: decodes as "malformed field key".
+        std::fs::write(&bad, crate::pmtiles::tests::archive(&[(0, 0, 0, vec![0u8; 64])], 1, false, meta)).unwrap();
+        let make_spec = |kind, url: String, layers: Vec<String>| Spec {
+            kind,
+            url,
+            subdomains: Vec::new(),
+            min_zoom: 0,
+            max_zoom: 14,
+            tile_size: 512,
+            tms: false,
+            attribution: String::new(),
+            layers,
+            style_layers: String::new(),
+            hidden_layers: Vec::new(),
+            nearest: false,
+        };
+        let bad_spec = make_spec(crate::source::Kind::PmTiles, bad.display().to_string(), Vec::new());
+        let mut got = Picks::default();
+        for _ in 0..500 {
+            got = pick(&bad_spec, 0.0, 0.0, m_per_px, 10.0, 10);
+            if !got.pending {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: archive and tile load on background threads
+        }
+        assert!(got.features.is_empty() && !got.pending, "{got:?}");
+        assert!(got.error.as_deref().is_some_and(|e| e.contains("malformed field key")), "{got:?}");
+
+        // An archive that fails to resolve reports the error instead of an empty list.
+        let missing_spec = make_spec(crate::source::Kind::PmTiles, dir.join("missing.pmtiles").display().to_string(), Vec::new());
+        let mut missing = Picks::default();
+        for _ in 0..500 {
+            missing = pick(&missing_spec, 0.0, 0.0, m_per_px, 10.0, 10);
+            if !missing.pending {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: archive header failure settles on background thread
+        }
+        assert!(missing.features.is_empty() && !missing.pending && missing.error.is_some(), "{missing:?}");
+
+        // A pending vector tile reports pending without an error.
+        let held: Arc<std::sync::Mutex<Vec<Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let held_cb = Arc::clone(&held);
+        crate::cache::set_fetcher(move |_, done| {
+            held_cb.lock().unwrap().push(done);
+        });
+        let pending_spec =
+            make_spec(crate::source::Kind::Vector, "https://pick-pending.example/{z}/{x}/{y}.pbf".into(), vec!["pts".into()]);
+        let pending = pick(&pending_spec, 0.0, 0.0, m_per_px, 10.0, 10);
+        assert!(pending.features.is_empty() && pending.pending && pending.error.is_none(), "{pending:?}");
+        for done in held.lock().unwrap().drain(..) {
+            done(Err("http status: 404".into()));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
