@@ -1654,6 +1654,8 @@ fn grid_labels_wrap_longitudes_across_the_antimeridian() {
     assert_eq!(dms.label(180.000_000_1, true, 0.25), "180°00′");
     // Whole turns are subtracted, so a wrapped longitude labels like the same meridian in range.
     assert_eq!(dms.label(180.001_25, true, 0.001_25), dms.label(-179.998_75, true, 0.001_25));
+    // A huge longitude keeps its remainder: 1e20 is 280° past whole turns, so 80°W.
+    assert_eq!(g.label(1e20, true, 1.0), "80°W");
     // Latitude labels are unchanged (not wrapped).
     assert_eq!(g.label(45.0, false, 15.0), "45°N");
     assert_eq!(g.label(-45.0, false, 15.0), "45°S");
