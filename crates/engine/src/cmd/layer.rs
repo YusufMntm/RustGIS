@@ -2916,8 +2916,8 @@ pub(crate) const SCALED_NO_BANDS: &str = "scaled was ignored because the data ha
 /// Why `"scaled"` does nothing for a layer file (`.rgislyr`): its layers keep their own setting.
 pub(crate) const SCALED_LAYER_FILE: &str = "scaled was ignored because a layer file keeps the settings it was saved with";
 
-/// Why `"scaled": false` does nothing for a GeoPackage raster: a coverage's scale and offset are
-/// always applied when read.
+/// Why `"scaled": false` does nothing for a GeoPackage `2d-gridded-coverage`: its scale and offset
+/// are always applied when read.
 pub(crate) const SCALED_GPKG: &str = "scaled was ignored because a GeoPackage coverage's scale and offset are always applied";
 
 /// Why `"scaled"` does nothing for the file or upload `name` that has no raster bands to scale:
@@ -2935,15 +2935,16 @@ pub(crate) fn scaled_ignored(s: &mut Session, p: &Value, why: &'static str) {
     }
 }
 
-/// Says `"scaled"` was ignored after reading a GeoPackage: a coverage's scale and offset are
-/// always applied (so only `"scaled": false` is ignored), while a GeoPackage that gave only
-/// feature layers has no raster bands to scale.
-fn gpkg_scaled_ignored(s: &mut Session, p: &Value, added_raster: bool) {
-    if added_raster {
+/// Says `"scaled"` was ignored after reading a GeoPackage: a `2d-gridded-coverage`'s scale and
+/// offset are always applied (so `"scaled": false` is ignored), a `tiles` image pyramid has raster
+/// bands without scale or offset (so `"scaled"` has no effect and nothing is lost), and a
+/// GeoPackage that gave only feature layers has no raster bands to scale.
+fn gpkg_scaled_ignored(s: &mut Session, p: &Value, added_raster: bool, added_coverage: bool) {
+    if added_coverage {
         if !scaled(p) {
             scaled_ignored(s, p, SCALED_GPKG);
         }
-    } else {
+    } else if !added_raster {
         scaled_ignored(s, p, SCALED_NO_BANDS);
     }
 }
@@ -4982,6 +4983,8 @@ pub(crate) fn add_source_read(
     mut whole: Option<rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)>>,
     zoom: Option<bool>,
 ) -> CmdResult {
+    #[cfg(not(target_arch = "wasm32"))]
+    use rustgis_data::raster::gpkg::RasterDataType;
     use rustgis_data::source;
     let label = match &origin {
         Origin::Path(p) | Origin::Bytes(p, _) => p.to_string(),
@@ -5061,8 +5064,9 @@ pub(crate) fn add_source_read(
                 };
                 rl.subdataset = Some(rt.table_name.clone());
                 gpkg_raster_crs_ignored(s, p, &label);
-                gpkg_scaled_ignored(s, p, true);
-                return super::raster::add_file_raster(s, &title, rl, zoom, None);
+                let added = super::raster::add_file_raster(s, &title, rl, zoom, None)?;
+                gpkg_scaled_ignored(s, p, true, rt.data_type == RasterDataType::GriddedCoverage);
+                return Ok(added);
             }
             let mut all_names: Vec<&str> =
                 feature_tables.iter().map(String::as_str).chain(raster_tables.iter().map(|r| r.table_name.as_str())).collect();
@@ -5116,9 +5120,9 @@ pub(crate) fn add_source_read(
     let attribute_note = (!omitted.is_empty()).then(|| omitted.join("; "));
     // On desktop, also collect raster tables for whole-file GeoPackage adds (within MAX_TABLES).
     #[cfg(not(target_arch = "wasm32"))]
-    let mut gpkg_raster_paths: Vec<String> = Vec::new();
+    let mut gpkg_raster_paths: Vec<(String, RasterDataType)> = Vec::new();
     #[cfg(not(target_arch = "wasm32"))]
-    let mut gpkg_raster_uploads: Vec<(String, rustgis_data::Result<rustgis_data::raster::Raster>)> = Vec::new();
+    let mut gpkg_raster_uploads: Vec<(String, RasterDataType, rustgis_data::Result<rustgis_data::raster::Raster>)> = Vec::new();
     #[cfg(not(target_arch = "wasm32"))]
     let mut gpkg_bytes_has_features = true;
     #[cfg(not(target_arch = "wasm32"))]
@@ -5136,7 +5140,7 @@ pub(crate) fn add_source_read(
             }
             for rt in raster_tables.into_iter().take(room) {
                 let res = upload.read_raster(&rt.table_name);
-                gpkg_raster_uploads.push((rt.table_name, res));
+                gpkg_raster_uploads.push((rt.table_name, rt.data_type, res));
             }
         }
         if gpkg_bytes_has_features {
@@ -5162,7 +5166,7 @@ pub(crate) fn add_source_read(
             } else {
                 let room = MAX_TABLES - feat.len();
                 let mut r_iter = rasters.into_iter();
-                gpkg_raster_paths.extend(r_iter.by_ref().take(room).map(|rt| rt.table_name));
+                gpkg_raster_paths.extend(r_iter.by_ref().take(room).map(|rt| (rt.table_name, rt.data_type)));
                 skipped.extend(r_iter.map(|r| r.table_name));
             }
             feat.into_iter().map(Some).collect()
@@ -5309,49 +5313,55 @@ pub(crate) fn add_source_read(
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let added_raster = if has_rasters {
+    let (added_raster, added_coverage) = if has_rasters {
         let mut raster_failures: Vec<String> = Vec::new();
         let mut added_raster = false;
-        let mut add_one_raster =
-            |s: &mut Session, table_name: String, read: rustgis_data::Result<rustgis_data::raster::Raster>| -> Result<(), String> {
-                match read {
-                    Ok(r) => {
-                        let title = match ps(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
-                            Some(n) if ids.is_empty() => n.to_string(),
-                            _ => r.name.clone(),
-                        };
-                        let mut rl = match &origin {
-                            Origin::Path(path) => {
-                                let full =
-                                    std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| (*path).to_string());
-                                rustgis_map::RasterLayer::from_path(r, full)
-                            }
-                            Origin::Bytes(file_name, bytes) => {
-                                rustgis_map::RasterLayer::from_shared(r, (*file_name).to_string(), bytes.clone())
-                            }
-                            _ => return Ok(()),
-                        };
-                        rl.subdataset = Some(table_name);
-                        let added = super::raster::add_file_raster(s, &title, rl, Some(false), None)?;
-                        if let Some(id) = added["layer"].as_u64().and_then(|v| u32::try_from(v).ok()) {
-                            ids.push(id);
+        let mut added_coverage = false;
+        let mut add_one_raster = |s: &mut Session,
+                                  table_name: String,
+                                  data_type: RasterDataType,
+                                  read: rustgis_data::Result<rustgis_data::raster::Raster>|
+         -> Result<(), String> {
+            match read {
+                Ok(r) => {
+                    let title = match ps(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
+                        Some(n) if ids.is_empty() => n.to_string(),
+                        _ => r.name.clone(),
+                    };
+                    let mut rl = match &origin {
+                        Origin::Path(path) => {
+                            let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| (*path).to_string());
+                            rustgis_map::RasterLayer::from_path(r, full)
                         }
-                        added_raster = true;
+                        Origin::Bytes(file_name, bytes) => {
+                            rustgis_map::RasterLayer::from_shared(r, (*file_name).to_string(), bytes.clone())
+                        }
+                        _ => return Ok(()),
+                    };
+                    rl.subdataset = Some(table_name);
+                    let added = super::raster::add_file_raster(s, &title, rl, Some(false), None)?;
+                    if let Some(id) = added["layer"].as_u64().and_then(|v| u32::try_from(v).ok()) {
+                        ids.push(id);
                     }
-                    // Cancel stops the whole add, as it does between feature tables.
-                    Err(e @ rustgis_data::DataError::Cancelled) => return Err(err(e)),
-                    Err(e) => raster_failures.push(format!("'{table_name}' ({e})")),
+                    added_raster = true;
+                    if data_type == RasterDataType::GriddedCoverage {
+                        added_coverage = true;
+                    }
                 }
-                Ok(())
-            };
+                // Cancel stops the whole add, as it does between feature tables.
+                Err(e @ rustgis_data::DataError::Cancelled) => return Err(err(e)),
+                Err(e) => raster_failures.push(format!("'{table_name}' ({e})")),
+            }
+            Ok(())
+        };
         if let Origin::Path(path) = &origin {
-            for table_name in gpkg_raster_paths {
+            for (table_name, data_type) in gpkg_raster_paths {
                 let read = gpkg_raster_read(&mut gpkg_ahead, path, &table_name);
-                add_one_raster(s, table_name, read)?;
+                add_one_raster(s, table_name, data_type, read)?;
             }
         }
-        for (table_name, read) in gpkg_raster_uploads {
-            add_one_raster(s, table_name, read)?;
+        for (table_name, data_type, read) in gpkg_raster_uploads {
+            add_one_raster(s, table_name, data_type, read)?;
         }
         if !raster_failures.is_empty() {
             // One notice for them all, naming the first few.
@@ -5371,14 +5381,14 @@ pub(crate) fn add_source_read(
             s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedFeature, format!("{label}: {reason}")));
         }
         gpkg_raster_crs_ignored(s, p, &label);
-        added_raster
+        (added_raster, added_coverage)
     } else {
-        false
+        (false, false)
     };
     #[cfg(target_arch = "wasm32")]
-    let added_raster = false;
+    let (added_raster, added_coverage) = (false, false);
     if is_gpkg {
-        gpkg_scaled_ignored(s, p, added_raster);
+        gpkg_scaled_ignored(s, p, added_raster, added_coverage);
     }
     if zoom.unwrap_or(empty_before) {
         s.zoom_to_layers(&ids, rustgis_map::ExtentOf::All);
