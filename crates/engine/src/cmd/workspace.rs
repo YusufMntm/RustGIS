@@ -201,7 +201,7 @@ pub fn commands() -> Vec<C> {
             profile(s, p, &pts, "Create Profile")
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
-        .params(r#"{"layer": elevation raster name|id, "points": [[lon, lat], …], "samples"?: number}"#),
+        .params(r#"{"layer": elevation raster name|id, "points": [[lon, lat], …], "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice)}"#),
         C::new("profile.autoComplete", "Auto-complete Profile", "View › Profile Viewing", |s, p| {
             // Continue the line from its first point through its second to the raster's edge.
             let pts = points(p)?;
@@ -219,7 +219,7 @@ pub fn commands() -> Vec<C> {
             profile(s, p, &[a, Coord::new(a.x + dx * t, a.y + dy * t)], "Auto-complete Profile")
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
-        .params(r#"{"layer": elevation raster name|id, "samples"?: number (default 200), "points": [[lon, lat], [lon, lat]] (a start and a direction)}"#),
+        .params(r#"{"layer": elevation raster name|id, "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice), "points": [[lon, lat], [lon, lat]] (a start and a direction)}"#),
         C::new("profile.crossSection", "Cross Section", "View › Profile Viewing", |s, p| {
             // Across a line at a point: perpendicular, `width` metres long.
             let pts = points(p)?;
@@ -236,7 +236,7 @@ pub fn commands() -> Vec<C> {
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
         .params(
-            r#"{"layer": elevation raster name|id, "samples"?: number (default 200), "points": [[lon, lat], [lon, lat]] (the line crossed), "at"?: 0..1 along it, "width"?: metres}"#,
+            r#"{"layer": elevation raster name|id, "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice), "points": [[lon, lat], [lon, lat]] (the line crossed), "at"?: 0..1 along it, "width"?: metres}"#,
         ),
         C::new("profile.alongLine", "Profile Along a Line", "View › Profile Viewing", |s, p| {
             let (lines, _) = selected_lines(s, p, false)?;
@@ -244,8 +244,9 @@ pub fn commands() -> Vec<C> {
             profile(s, p, &first, "Profile Along a Line")
         }).inputs(profile_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
-        .params(r#"{"layer": elevation raster name|id, "samples"?: number (default 200), "lines": line layer, "row"?: number (the first selected when omitted)}"#),
+        .params(r#"{"layer": elevation raster name|id, "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice), "lines": line layer, "row"?: number (the first selected when omitted)}"#),
         C::new("profile.alongSelected", "Profile Along Selected Lines", "View › Profile Viewing", |s, p| {
+            let (samples, clamped_samples) = profile_samples(p)?;
             let (lines, unplaced) = selected_lines(s, p, true)?;
             // The lines past the first 50 get no profile, and that is said (#1896).
             if lines.len() > MAX_PROFILED_LINES {
@@ -254,7 +255,8 @@ pub fn commands() -> Vec<C> {
             let profiled: Vec<&[Coord]> = lines.iter().take(MAX_PROFILED_LINES).map(Vec::as_slice).collect();
             // The ground under all of them read once, and said once.
             let r = ground(s, p, &profiled, "Profile Along Selected Lines")?;
-            let out: Vec<Value> = profiled.iter().map(|l| profile_on(&r, p, l)).collect::<Result<_, _>>()?;
+            let out: Vec<Value> = profiled.iter().map(|l| profile_on(&r, samples, l)).collect::<Result<_, _>>()?;
+            say_profile_samples(s, "Profile Along Selected Lines", clamped_samples);
             if unplaced > 0 {
                 s.say(rustgis_data::loss::Note::loss(
                     rustgis_data::loss::LossCode::DroppedCalculationResult,
@@ -266,7 +268,7 @@ pub fn commands() -> Vec<C> {
             Ok(Value::Array(out))
         }).inputs(profile_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
-        .params(r#"{"layer": elevation raster name|id, "samples"?: number (default 200), "lines": line layer}"#),
+        .params(r#"{"layer": elevation raster name|id, "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice), "lines": line layer}"#),
         // Infographics and diagnostics.
         C::new("info.infographic", "Infographics", "Home › Inspect", infographic).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
@@ -614,18 +616,47 @@ fn ground(s: &mut Session, p: &Value, paths: &[&[Coord]], command: &str) -> Resu
     super::workflows::ground_along(s, &input, &super::workflows::Along::of(paths), command)
 }
 
+/// Sample count for `profile.*`: a whole number from 2 to `MAX_PROFILE_SAMPLES` (default 200);
+/// above the cap it returns the cap and the asked count so the caller says so once the profile succeeds.
+fn profile_samples(p: &Value) -> Result<(usize, Option<u64>), String> {
+    let max = rustgis_analysis::rasterops::MAX_PROFILE_SAMPLES;
+    match p.get("samples").filter(|v| !v.is_null()) {
+        None => Ok((200, None)),
+        Some(v) => {
+            let asked = super::whole_u64(v).filter(|&n| n >= 2).ok_or_else(|| format!("samples must be a whole number from 2 to {max}"))?;
+            if asked > max as u64 { Ok((max, Some(asked))) } else { Ok((asked as usize, None)) }
+        }
+    }
+}
+
+/// Emits one notice when `profile.*` capped `samples` to `MAX_PROFILE_SAMPLES`.
+fn say_profile_samples(s: &mut Session, command: &str, asked: Option<u64>) {
+    if let Some(asked) = asked {
+        let max = rustgis_analysis::rasterops::MAX_PROFILE_SAMPLES;
+        s.notify_text(
+            crate::notice_text::NoticeText::format(
+                "{command}: samples {asked} is above the most it takes (2 to {max}): using {max}",
+                [("command", command.to_string().into()), ("asked", asked.to_string().into()), ("max", max.to_string().into())],
+            ),
+            false,
+        );
+    }
+}
+
 /// An elevation profile along `path`, read for `command` ([`ground`]).
 fn profile(s: &mut Session, p: &Value, path: &[Coord], command: &str) -> CmdResult {
+    let (samples, clamped_samples) = profile_samples(p)?;
     let r = ground(s, p, &[path], command)?;
-    profile_on(&r, p, path)
+    let out = profile_on(&r, samples, path)?;
+    say_profile_samples(s, command, clamped_samples);
+    Ok(out)
 }
 
 /// An elevation profile of `r` along `path`, with its summary.
-fn profile_on(r: &rustgis_data::raster::Raster, p: &Value, path: &[Coord]) -> CmdResult {
+fn profile_on(r: &rustgis_data::raster::Raster, samples: usize, path: &[Coord]) -> CmdResult {
     if path.iter().any(|c| !c.is_finite()) {
         return Err("a coordinate is not a number".into());
     }
-    let samples = p.get("samples").and_then(Value::as_u64).unwrap_or(200) as usize;
     let prof = rustgis_analysis::rasterops::profile(r, 0, path, samples);
     let zs: Vec<f64> = prof.iter().filter_map(|x| x.2).collect();
     if zs.is_empty() {
