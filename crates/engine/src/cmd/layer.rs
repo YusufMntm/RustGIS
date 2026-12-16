@@ -2916,6 +2916,10 @@ pub(crate) const SCALED_NO_BANDS: &str = "scaled was ignored because the data ha
 /// Why `"scaled"` does nothing for a layer file (`.rgislyr`): its layers keep their own setting.
 pub(crate) const SCALED_LAYER_FILE: &str = "scaled was ignored because a layer file keeps the settings it was saved with";
 
+/// Why `"scaled": false` does nothing for a GeoPackage raster: a coverage's scale and offset are
+/// always applied when read.
+pub(crate) const SCALED_GPKG: &str = "scaled was ignored because a GeoPackage coverage's scale and offset are always applied";
+
 /// Why `"scaled"` does nothing for the file or upload `name` that has no raster bands to scale:
 /// a layer file's layers keep their own ([`SCALED_LAYER_FILE`]), anything else has none
 /// ([`SCALED_NO_BANDS`]).
@@ -2928,6 +2932,19 @@ pub(crate) fn scaled_ignored_because(name: &str) -> &'static str {
 pub(crate) fn scaled_ignored(s: &mut Session, p: &Value, why: &'static str) {
     if p.get("scaled").is_some_and(|v| !v.is_null()) {
         s.notify_text(crate::notice_text::NoticeText::term(why), false);
+    }
+}
+
+/// Says `"scaled"` was ignored after reading a GeoPackage: a coverage's scale and offset are
+/// always applied (so only `"scaled": false` is ignored), while a GeoPackage that gave only
+/// feature layers has no raster bands to scale.
+fn gpkg_scaled_ignored(s: &mut Session, p: &Value, added_raster: bool) {
+    if added_raster {
+        if !scaled(p) {
+            scaled_ignored(s, p, SCALED_GPKG);
+        }
+    } else {
+        scaled_ignored(s, p, SCALED_NO_BANDS);
     }
 }
 
@@ -3091,6 +3108,8 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     // JPEG with a world file beside it (`.jgw`) is a picture placed by it, a raster (#2075).
     let photo = !scan && rustgis_data::photo::is_photo_name(path) && !rustgis_data::raster::world::places(Path::new(path));
     // `"scaled"` is for a raster's bands; a Zarr store's are scaled as its attributes say, always.
+    // A GeoPackage's feature and raster tables aren't known by name, so `add_source_read` decides
+    // after the read.
     #[cfg(not(target_arch = "wasm32"))]
     let (gdal, zarr, gdb) = (
         rustgis_data::raster::gdal::is_gdal_raster_name(path),
@@ -3099,9 +3118,10 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     );
     #[cfg(target_arch = "wasm32")]
     let (gdal, zarr, gdb) = (false, false, false);
+    let gpkg = rustgis_data::raster::is_gpkg_name(path);
     if zarr {
         scaled_ignored(s, p, "scaled was ignored because a Zarr store's scale and offset are always applied");
-    } else if photo || !(rustgis_data::raster::is_raster_name(path) || gdal || gdb || zip_member_layer(p, path).is_some()) {
+    } else if photo || !(rustgis_data::raster::is_raster_name(path) || gdal || gdb || gpkg || zip_member_layer(p, path).is_some()) {
         scaled_ignored(s, p, scaled_ignored_because(path));
     }
     if photo {
@@ -5041,6 +5061,7 @@ pub(crate) fn add_source_read(
                 };
                 rl.subdataset = Some(rt.table_name.clone());
                 gpkg_raster_crs_ignored(s, p, &label);
+                gpkg_scaled_ignored(s, p, true);
                 return super::raster::add_file_raster(s, &title, rl, zoom, None);
             }
             let mut all_names: Vec<&str> =
@@ -5288,8 +5309,9 @@ pub(crate) fn add_source_read(
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if has_rasters {
+    let added_raster = if has_rasters {
         let mut raster_failures: Vec<String> = Vec::new();
+        let mut added_raster = false;
         let mut add_one_raster =
             |s: &mut Session, table_name: String, read: rustgis_data::Result<rustgis_data::raster::Raster>| -> Result<(), String> {
                 match read {
@@ -5314,6 +5336,7 @@ pub(crate) fn add_source_read(
                         if let Some(id) = added["layer"].as_u64().and_then(|v| u32::try_from(v).ok()) {
                             ids.push(id);
                         }
+                        added_raster = true;
                     }
                     // Cancel stops the whole add, as it does between feature tables.
                     Err(e @ rustgis_data::DataError::Cancelled) => return Err(err(e)),
@@ -5348,6 +5371,14 @@ pub(crate) fn add_source_read(
             s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedFeature, format!("{label}: {reason}")));
         }
         gpkg_raster_crs_ignored(s, p, &label);
+        added_raster
+    } else {
+        false
+    };
+    #[cfg(target_arch = "wasm32")]
+    let added_raster = false;
+    if is_gpkg {
+        gpkg_scaled_ignored(s, p, added_raster);
     }
     if zoom.unwrap_or(empty_before) {
         s.zoom_to_layers(&ids, rustgis_map::ExtentOf::All);
