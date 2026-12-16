@@ -274,27 +274,37 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
                 projected = false;
                 // Web Mercator, as said, whatever projection a new map starts in.
                 let _ = s.run_part("map.projection", &json!({"type": "mercator"}));
-                report.lost(
-                    "",
-                    NoteKind::Approximated,
-                    LossCode::ApproximatedMapProjection,
-                    format!("the project's coordinate system {shown} ({e}), drawn in Web Mercator"),
-                );
+                let detail = match project.crs_error.as_deref() {
+                    Some(err) => format!(
+                        "the project's coordinate system ({err}) didn't read, and the map canvas's system {shown} ({e}), drawn in Web Mercator"
+                    ),
+                    None => format!("the project's coordinate system {shown} ({e}), drawn in Web Mercator"),
+                };
+                report.lost("", NoteKind::Approximated, LossCode::ApproximatedMapProjection, detail);
                 // Still said: what has no system of its own (annotations, bookmarks) is placed
                 // from the project's.
                 report_crs_note(&mut report, "", "the project's coordinate system", project.crs_note.as_ref());
             }
             Ok(()) if degrees.is_some_and(|g| !g.wgs84 || !g.greenwich) => {
                 let meridian = if degrees.is_some_and(|g| !g.greenwich) { ", its longitudes taken as from Greenwich" } else { "" };
-                report.lost(
-                    "",
-                    NoteKind::Approximated,
-                    LossCode::ApproximatedMapProjection,
-                    format!("the project's coordinate system {shown}, drawn in Equirectangular on WGS 84{meridian}"),
-                );
+                let detail = match project.crs_error.as_deref() {
+                    Some(err) => format!(
+                        "the project's coordinate system ({err}) didn't read; the map canvas's system {shown} is drawn in Equirectangular on WGS 84{meridian}"
+                    ),
+                    None => format!("the project's coordinate system {shown}, drawn in Equirectangular on WGS 84{meridian}"),
+                };
+                report.lost("", NoteKind::Approximated, LossCode::ApproximatedMapProjection, detail);
                 report_crs_note(&mut report, "", "the project's coordinate system", project.crs_note.as_ref());
             }
             Ok(()) => {
+                if let Some(err) = project.crs_error.as_deref() {
+                    report.lost(
+                        "",
+                        NoteKind::Approximated,
+                        LossCode::ApproximatedMapProjection,
+                        format!("the project's coordinate system ({err}) didn't read; drawn in the map canvas's system {shown} instead"),
+                    );
+                }
                 report_crs_note(&mut report, "", "the project's coordinate system", project.crs_note.as_ref());
             }
         }
@@ -4643,5 +4653,43 @@ mod tests {
         assert!((utm_ext.min_x - 39.0).abs() < 0.05 && (utm_ext.min_y - 55.0).abs() < 0.05, "expected near (39E, 55N): {utm_ext:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When `<projectCrs>` holds an unreadable definition and `mapcanvas/destinationsrs` holds a
+    /// usable system (EPSG:3857), the project imports in the canvas's system and emits exactly one
+    /// `approximated.map-projection` notice naming the substitution; with no `<projectCrs>`, the
+    /// canvas's system is used silently.
+    #[test]
+    fn qgis_import_reports_unreadable_project_crs_substituted_by_canvas_crs() {
+        let qgs = r#"<qgis version="3.40.0">
+            <projectCrs><spatialrefsys><authid>USER:100009</authid><wkt>not valid wkt</wkt></spatialrefsys></projectCrs>
+            <mapcanvas><destinationsrs><spatialrefsys><authid>EPSG:3857</authid></spatialrefsys></destinationsrs></mapcanvas>
+            <projectlayers/>
+        </qgis>"#;
+        let mut s = Session::new(crate::Project::default());
+        let out = s.run("project.importQgis", &json!({"text": qgs})).unwrap();
+        assert_eq!(s.map().projection, rustgis_map::Projection::WebMercator, "{out}");
+        let notes = out["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 1, "expected one substitution notice: {out}");
+        assert_eq!(notes[0]["layer"], "", "{out}");
+        assert_eq!(notes[0]["loss"], LossCode::ApproximatedMapProjection.spec().id, "{out}");
+        let text = notes[0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("USER:100009") && text.contains("WKT:") && text.contains("EPSG:3857") && text.contains("map canvas"),
+            "notice should name failed projectCrs and canvas substitution: {text}"
+        );
+        let losses: Vec<_> = s.losses_given().iter().filter(|(c, _)| *c == LossCode::ApproximatedMapProjection).collect();
+        assert_eq!(losses.len(), 1, "{losses:?}");
+
+        // Clean control: without `<projectCrs>` (QGIS 2 style), `destinationsrs` is used silently.
+        let clean = r#"<qgis version="2.18.0">
+            <mapcanvas><destinationsrs><spatialrefsys><authid>EPSG:3857</authid></spatialrefsys></destinationsrs></mapcanvas>
+            <projectlayers/>
+        </qgis>"#;
+        let mut s_clean = Session::new(crate::Project::default());
+        let out_clean = s_clean.run("project.importQgis", &json!({"text": clean})).unwrap();
+        assert_eq!(s_clean.map().projection, rustgis_map::Projection::WebMercator, "{out_clean}");
+        assert!(out_clean["notes"].as_array().unwrap().is_empty(), "expected no notice without failed projectCrs: {out_clean}");
+        assert!(s_clean.losses_given().is_empty(), "{:?}", s_clean.losses_given());
     }
 }

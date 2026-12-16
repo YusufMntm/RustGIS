@@ -178,8 +178,11 @@ fn read_grid(g: Node, map_crs: Option<&str>, extent: [f64; 4], per_mm: Option<f6
     // (A custom system's code is 0: its PROJ string names its datum, WGS 84's itself rather than
     // shifted to it.)
     let wgs84 = |c: Crs| {
-        let def = code.as_deref().unwrap_or_default().to_ascii_lowercase();
-        c.epsg() == 4326 || (c.epsg() == 0 && !def.contains("+towgs84") && (def.contains("+datum=wgs84") || def.contains("+ellps=wgs84")))
+        c.epsg() == 4326
+            || c.custom_def().is_some_and(|d| {
+                let def = d.proj4.to_ascii_lowercase();
+                !def.contains("+towgs84") && (def.contains("+datum=wgs84") || def.contains("+ellps=wgs84"))
+            })
     };
     counts.datum += usize::from(crs.is_some_and(|c| c.is_geographic() && !wgs84(c)));
     // A measured grid names its system, so it draws in it whatever the map's is; a graticule is

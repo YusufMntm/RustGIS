@@ -1089,7 +1089,8 @@ pub struct Project {
     /// falls back to embedded WKT/PROJ).
     pub crs_authid: Option<String>,
     /// Why `projectCrs` could not be resolved (naming each definition kind tried and its parser
-    /// error), when non-empty definitions were present and none could be parsed.
+    /// error), when non-empty definitions were present and none could be parsed; also kept when
+    /// `mapcanvas/destinationsrs` was substituted so import notes can report the fallback.
     pub crs_error: Option<String>,
     /// Datum or transformation approximation note from parsing an embedded WKT or PROJ definition.
     pub crs_note: Option<rustgis_data::loss::Note>,
@@ -1183,7 +1184,14 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
     let from_canvas = canvas.and_then(|c| child(c, "destinationsrs")).and_then(resolve_srs);
     let project_srs = match (from_project, from_canvas) {
         (Some(p), _) if p.crs.is_some() => Some(p),
-        (_, Some(c)) if c.crs.is_some() => Some(c),
+        (Some(p), Some(mut c)) if c.crs.is_some() => {
+            c.error = match (p.authid.as_deref(), p.error) {
+                (Some(a), Some(e)) if !e.starts_with("authid ") => Some(format!("{a}: {e}")),
+                (_, e) => e,
+            };
+            Some(c)
+        }
+        (None, Some(c)) if c.crs.is_some() => Some(c),
         (Some(p), _) => Some(p),
         (None, Some(c)) => Some(c),
         (None, None) => child(root, "properties")
