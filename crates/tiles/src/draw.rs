@@ -880,6 +880,7 @@ fn tiles_in_with(
     let mut mesh_gaps = ((view.width() / span).ceil() + 1.0) * ((view.height() / span).ceil() + 1.0) > template::MAX_TILES as f64;
     let mut omitted = 0;
     let mut first_error = None;
+    let mut failures = Vec::new();
     let mut retry = false;
     let mut partial = 0;
     let mut first_partial = None;
@@ -940,6 +941,7 @@ fn tiles_in_with(
                     if let Some(src_id) = in_status {
                         outcome.record_tile(src_id, p.id, crate::status::TileState::Failed, Some(&e));
                     }
+                    add_failure(&mut failures, TileFailure { count: 1, reason: e.clone() });
                     first_error.get_or_insert(e);
                 }
                 continue;
@@ -979,6 +981,7 @@ fn tiles_in_with(
                     if let Some(src_id) = in_status {
                         outcome.record_tile(src_id, p.id, crate::status::TileState::Failed, Some(&e));
                     }
+                    add_failure(&mut failures, TileFailure { count: 1, reason: e.clone() });
                     first_error.get_or_insert(e);
                 } else if e == cache::DROPPED && visible {
                     if let Some(src_id) = in_status {
@@ -1006,10 +1009,8 @@ fn tiles_in_with(
     }
     // Stand-ins first, so the real tiles draw over their edges.
     stand_ins.extend(exact);
-    let mut failures = Vec::new();
     if let Some(reason) = first_error {
         add_error(error, format!("{omitted} tiles left out: {reason}"));
-        failures.push(TileFailure { count: omitted, reason });
     }
     if let Some(reason) = first_partial {
         add_error(error, format!("{partial} tiles are partial (first: {reason})"));
@@ -2266,6 +2267,27 @@ pub(crate) mod tests {
         let mut err = None;
         let sel = tiles_in(&src, &west_only, None, &frame, 1.0, &mut pending, &mut err, None);
         assert!(sel.failures.is_empty(), "edge-touching east tile must stay excluded from rendering: {:?}", sel.failures);
+
+        // Two failing tiles with different reasons in one source keep their own per-reason counts
+        // instead of attributing both tiles to the first failure reason.
+        cache::clear();
+        cache::set_fetcher(move |url, done| {
+            if url == "https://pick-mixed.example/1/0/0.pbf" {
+                done(Ok(vec![0u8; 64]));
+            } else if url == "https://pick-mixed.example/1/1/0.pbf" {
+                done(Err("http status: 500".into()));
+            } else {
+                done(Err("http status: 404".into()));
+            }
+        });
+        let mixed_spec = Spec { url: "https://pick-mixed.example/{z}/{x}/{y}.pbf".into(), ..spec };
+        let _ = pick(&mixed_spec, 0.0, y, m_per_px, 10.0, 10);
+        cache::wait(std::time::Duration::from_secs(5));
+        let mixed = pick(&mixed_spec, 0.0, y, m_per_px, 10.0, 10);
+        assert!(mixed.features.is_empty(), "{mixed:?}");
+        assert_eq!(mixed.errors.len(), 2, "{mixed:?}");
+        assert!(mixed.errors.contains(&TileFailure { count: 1, reason: "malformed field key".into() }), "{mixed:?}");
+        assert!(mixed.errors.contains(&TileFailure { count: 1, reason: "http status: 500".into() }), "{mixed:?}");
         cache::clear();
     }
 

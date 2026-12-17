@@ -848,6 +848,8 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
     for notice in raster_notices {
         s.notify(notice, false);
     }
+    // Identify is a read-only query; unreadable vector tiles use plain notices like WMS refusals
+    // and unknown-extent rasters above, and like map export's unreadable-tile notice (#4589).
     for notice in tile_notices {
         s.notify_text(notice, false);
     }
