@@ -13542,7 +13542,7 @@ fn identify_notes_unreadable_vector_tile_under_point() {
         "{:?}",
         s.notices_since(export_mark)
     );
-    let expected = "bad: some of its tiles near the point couldn't be read (malformed field key), so features there may be missing";
+    let expected = "bad: 1 tile near the point couldn't be read (malformed field key), so features there may be missing";
     let mark = s.notice_mark();
     let res = s.run("identify", &json!({"lon": 0.0, "lat": 0.0, "tolerancePx": 10, "mode": "visible"})).unwrap();
     assert!(res.is_null(), "{res}");
@@ -13617,7 +13617,7 @@ fn identify_notes_corrupt_neighbour_tile_while_listing_good_tile_features() {
     s.map_mut().camera.res = m_per_px;
     s.run("share.exportMap", &json!({"path": dir.join("adj.png").display().to_string()})).unwrap();
 
-    let expected = "adjacent: some of its tiles near the point couldn't be read (malformed field key), so features there may be missing";
+    let expected = "adjacent: 1 tile near the point couldn't be read (malformed field key), so features there may be missing";
     let mark = s.notice_mark();
     let res = s.run("identify", &json!({"lon": 0.0, "lat": lat, "tolerancePx": 10, "mode": "visible"})).unwrap();
     assert_eq!(res["tileLayer"], "adjacent", "{res}");
@@ -13627,6 +13627,15 @@ fn identify_notes_corrupt_neighbour_tile_while_listing_good_tile_features() {
     assert_eq!(notices[0].text, expected);
     assert!(notices[0].loss().is_none(), "{:?}", notices[0]);
     assert!(!notices[0].error, "{:?}", notices[0]);
+
+    // Zero tolerance on the tile boundary (lon 0 is the western edge of corrupt tile 1/1/0):
+    // still checks that tile and emits its read-error notice.
+    let mark = s.notice_mark();
+    let zero = s.run("identify", &json!({"lon": 0.0, "lat": lat, "tolerancePx": 0, "mode": "visible"})).unwrap();
+    assert!(zero.is_null(), "{zero}");
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].text, expected);
 
     // Well inside the good tile (corrupt neighbour outside tolerance box): no notice.
     let mark = s.notice_mark();
@@ -13689,7 +13698,7 @@ fn identify_notes_corrupt_lower_layer_after_upper_layer_fills_limit() {
     s.map_mut().camera.res = zoom0;
     s.run("share.exportMap", &json!({"path": dir.join("limit.png").display().to_string()})).unwrap();
 
-    let expected = "lower: some of its tiles near the point couldn't be read (malformed field key), so features there may be missing";
+    let expected = "lower: 1 tile near the point couldn't be read (malformed field key), so features there may be missing";
     let mark = s.notice_mark();
     let res = s.run("identify", &json!({"lon": 0.0, "lat": 0.0, "tolerancePx": 10, "mode": "visible"})).unwrap();
     let results = res["results"].as_array().expect("visible mode lists all 100 features");

@@ -898,11 +898,7 @@ fn tile_features(
             .open_guard
             .with(|| draw::pick(&rustgis_render::tile_spec(t), at.x, at.y, m_per_px, tol_px as f32, limit.saturating_sub(out.len())));
         if !picked.errors.is_empty() {
-            let reason = picked.errors.iter().map(|e| e.reason.as_str()).collect::<Vec<_>>().join("; ");
-            notices.push(NoticeText::format(
-                "{layer}: some of its tiles near the point couldn't be read ({reason}), so features there may be missing",
-                [("layer", t.name.clone().into()), ("reason", reason.into())],
-            ));
+            notices.push(tile_failure_notice(&t.name, &picked.errors));
         }
         for p in &picked.features {
             let attrs: serde_json::Map<String, Value> = p
@@ -925,6 +921,26 @@ fn tile_features(
         }
     }
     (out, notices)
+}
+
+/// Plain notice for a vector tile layer whose tiles couldn't be read during identify.
+fn tile_failure_notice(layer: &str, errors: &[rustgis_render::rustgis_tiles::draw::TileFailure]) -> NoticeText {
+    let reason = errors.iter().map(|e| e.reason.as_str()).collect::<Vec<_>>().join("; ");
+    let total: usize = errors.iter().map(|e| e.count).sum();
+    match total {
+        0 => NoticeText::format(
+            "{layer}: this layer's tiles couldn't be read ({reason}), so its features aren't listed",
+            [("layer", layer.to_string().into()), ("reason", reason.into())],
+        ),
+        1 => NoticeText::format(
+            "{layer}: 1 tile near the point couldn't be read ({reason}), so features there may be missing",
+            [("layer", layer.to_string().into()), ("reason", reason.into())],
+        ),
+        count => NoticeText::format(
+            "{layer}: {count} tiles near the point couldn't be read ({reason}), so features there may be missing",
+            [("layer", layer.to_string().into()), ("count", count.to_string().into()), ("reason", reason.into())],
+        ),
+    }
 }
 
 fn popup_mode(s: &mut Session, p: &Value) -> CmdResult {
@@ -1410,5 +1426,25 @@ mod tests {
         for kind in [TileKind::Raster, TileKind::Cog] {
             assert!(!lists_features(&tile(kind, "", false), true), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn tile_failure_notice_reports_counts_and_archive_level_failures() {
+        use rustgis_render::rustgis_tiles::draw::TileFailure;
+        let archive = tile_failure_notice("bad", &[TileFailure { count: 0, reason: "missing file".into() }]);
+        assert_eq!(archive.english(), "bad: this layer's tiles couldn't be read (missing file), so its features aren't listed");
+        assert!(matches!(archive, NoticeText::Format { .. }));
+
+        let single = tile_failure_notice("bad", &[TileFailure { count: 1, reason: "malformed field key".into() }]);
+        assert_eq!(single.english(), "bad: 1 tile near the point couldn't be read (malformed field key), so features there may be missing");
+
+        let multi = tile_failure_notice(
+            "bad",
+            &[TileFailure { count: 2, reason: "malformed field key".into() }, TileFailure { count: 1, reason: "http status: 500".into() }],
+        );
+        assert_eq!(
+            multi.english(),
+            "bad: 3 tiles near the point couldn't be read (malformed field key; http status: 500), so features there may be missing"
+        );
     }
 }

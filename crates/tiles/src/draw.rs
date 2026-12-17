@@ -91,7 +91,7 @@ pub struct TileFailure {
 /// Records `failure`, summing counts when the same reason was already recorded.
 fn add_failure(to: &mut Vec<TileFailure>, failure: TileFailure) {
     if let Some(existing) = to.iter_mut().find(|e| e.reason == failure.reason) {
-        existing.count += failure.count;
+        existing.count = existing.count.saturating_add(failure.count);
     } else {
         to.push(failure);
     }
@@ -611,6 +611,7 @@ pub struct Picked {
 /// there.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Picks {
+    /// Features hit under the point, topmost style layer first, up to the requested limit.
     pub features: Vec<Picked>,
     /// Why tiles near the point (or the layer's archive or style) couldn't be read, deduplicated
     /// by reason.
@@ -767,7 +768,7 @@ fn hits(f: &crate::mvt::Feature, kind: LayerKind, p: [f32; 2], reach: f32) -> bo
 fn tiles_for(src: &Source, view: &Extent, frame: &Frame, zoom: f32, errors: &mut Vec<TileFailure>) -> Vec<Item> {
     let mut pending = false;
     let mut error = None;
-    let selected = tiles_in(src, view, None, frame, zoom, &mut pending, &mut error, None);
+    let selected = tiles_in_with(src, view, None, frame, zoom, &mut pending, &mut error, None, true);
     for failure in selected.failures {
         add_failure(errors, failure);
     }
@@ -802,6 +803,21 @@ pub(crate) fn tiles_in(
     pending: &mut bool,
     error: &mut Option<String>,
     status: Option<(&str, &Extent)>,
+) -> TileSelection {
+    tiles_in_with(src, view, reach, frame, zoom, pending, error, status, false)
+}
+
+#[expect(clippy::too_many_arguments, reason = "tile selection carries fetch/cache extents, optional status viewport and point-edge mode")]
+fn tiles_in_with(
+    src: &Source,
+    view: &Extent,
+    reach: Option<&Extent>,
+    frame: &Frame,
+    zoom: f32,
+    pending: &mut bool,
+    error: &mut Option<String>,
+    status: Option<(&str, &Extent)>,
+    point_edges: bool,
 ) -> TileSelection {
     // Only a source of pictures says it has no tile in view (see `none_on_the_server`).
     let pictures = matches!(src, Source::Raster { .. });
@@ -896,8 +912,19 @@ pub(crate) fn tiles_in(
     mesh_gaps |= placed.is_empty();
     for p in placed {
         let area = p.extent();
-        // A tile merely touching the view's edge has no visible pixels.
-        let visible = area.min_x < view.max_x && area.max_x > view.min_x && area.min_y < view.max_y && area.max_y > view.min_y;
+        // A tile merely touching a non-degenerate view's edge has no visible pixels; a degenerate
+        // point extent (zero-tolerance pick) still includes the tile containing its coordinate.
+        let x_hit = if point_edges && view.min_x == view.max_x {
+            area.min_x <= view.min_x && view.min_x <= area.max_x
+        } else {
+            area.min_x < view.max_x && area.max_x > view.min_x
+        };
+        let y_hit = if point_edges && view.min_y == view.max_y {
+            area.min_y <= view.min_y && view.min_y <= area.max_y
+        } else {
+            area.min_y < view.max_y && area.max_y > view.min_y
+        };
+        let visible = x_hit && y_hit;
         let in_status = status
             .filter(|(_, sv)| visible && area.min_x < sv.max_x && area.max_x > sv.min_x && area.min_y < sv.max_y && area.max_y > sv.min_y)
             .map(|(src_id, _)| src_id);
@@ -986,7 +1013,6 @@ pub(crate) fn tiles_in(
     }
     if let Some(reason) = first_partial {
         add_error(error, format!("{partial} tiles are partial (first: {reason})"));
-        failures.push(TileFailure { count: partial, reason });
     }
     let absent = first_status.filter(|_| pictures && not_there == asked).map(none_on_the_server);
     TileSelection { items: stand_ins, mesh_gaps, retry, absent, outcome, failures }
@@ -2185,6 +2211,61 @@ pub(crate) mod tests {
                 TileFailure { count: 1, reason: "http status: 500".into() },
             ]
         );
+        cache::clear();
+    }
+
+    /// Zero-tolerance `pick` on a tile boundary still reads and reports the tile owning that
+    /// boundary coordinate, while rendering (`tiles_in`) keeps its strict edge exclusion.
+    #[test]
+    fn pick_zero_tolerance_on_tile_boundary_reports_unreadable_tile() {
+        let _turn = cache::turn();
+        cache::clear();
+        cache::set_fetcher(move |url, done| {
+            if url == "https://pick-edge.example/1/1/0.pbf" {
+                done(Ok(vec![0u8; 64]));
+            } else {
+                done(Err("http status: 404".into()));
+            }
+        });
+        let half = crate::template::HALF_WORLD;
+        let m_per_px = half / 512.0 * 0.9;
+        let spec = Spec {
+            kind: crate::source::Kind::Vector,
+            url: "https://pick-edge.example/{z}/{x}/{y}.pbf".into(),
+            subdomains: Vec::new(),
+            min_zoom: 1,
+            max_zoom: 1,
+            tile_size: 512,
+            tms: false,
+            attribution: String::new(),
+            layers: vec!["pts".into()],
+            style_layers: String::new(),
+            hidden_layers: Vec::new(),
+            nearest: false,
+        };
+        let y = half / 2.0;
+        let _ = pick(&spec, 0.0, y, m_per_px, 0.0, 10);
+        cache::wait(std::time::Duration::from_secs(5));
+        let got = pick(&spec, 0.0, y, m_per_px, 0.0, 10);
+        assert!(got.features.is_empty(), "{got:?}");
+        assert_eq!(got.errors, vec![TileFailure { count: 1, reason: "malformed field key".into() }]);
+
+        // Rendering (`tiles_in`) still excludes a tile that only touches the view edge.
+        let src = Source::Vector {
+            tiles: vec!["https://pick-edge.example/{z}/{x}/{y}.pbf".into()],
+            options: crate::style::SourceOptions::default(),
+            from: None,
+            url: None,
+            min_zoom: 1,
+            max_zoom: 1,
+            attribution: String::new(),
+        };
+        let frame = Frame { left: -half, top: half, m_per_px, ppp: 1.0 };
+        let west_only = Extent::new(-half, 0.0, 0.0, half);
+        let mut pending = false;
+        let mut err = None;
+        let sel = tiles_in(&src, &west_only, None, &frame, 1.0, &mut pending, &mut err, None);
+        assert!(sel.failures.is_empty(), "edge-touching east tile must stay excluded from rendering: {:?}", sel.failures);
         cache::clear();
     }
 
