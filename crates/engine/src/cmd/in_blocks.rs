@@ -51,8 +51,16 @@ pub(crate) fn function_halo(function: &str) -> Option<u32> {
 
 pub(crate) use super::workflows::chain_has_multi_input;
 
-/// The step-function halo for `steps` without checking multi-input layer references.
-fn chain_halo_steps(steps: &[Value]) -> Option<u32> {
+/// The cells around a block a chain of raster functions (`steps`) over `primary` reads with it:
+/// what each step reads, added, as each works on the one before. `None` when a step doesn't work
+/// in blocks; when any step reads another raster ([`chain_has_multi_input`]); when it remaps or
+/// thresholds after a step over neighbours, as its ranges would then be tested on a block's margin
+/// too, whose cells are made from fewer neighbours than in the whole raster; or when a slope in
+/// percent, whose cells past Float32's range are counted where they're kept, isn't its last step.
+pub(crate) fn chain_halo(steps: &[Value], primary: &str, legacy_raster_name: Option<&str>) -> Option<u32> {
+    if chain_has_multi_input(steps, primary, legacy_raster_name) {
+        return None;
+    }
     let function = |st: &Value| st.get("function").and_then(Value::as_str).unwrap_or_default().to_string();
     let after = steps.iter().skip_while(|st| function_halo(&function(st)) == Some(0));
     if after.into_iter().any(|st| matches!(function(st).as_str(), "remap" | "threshold")) {
@@ -65,29 +73,30 @@ fn chain_halo_steps(steps: &[Value]) -> Option<u32> {
     steps.iter().try_fold(0u32, |h, st| Some(h + function_halo(&function(st))?))
 }
 
-/// The cells around a block a chain of raster functions (`steps`) over `primary` reads with it:
-/// what each step reads, added, as each works on the one before. `None` when a step doesn't work
-/// in blocks; when any step reads another raster ([`chain_has_multi_input`]); when it remaps or
-/// thresholds after a step over neighbours, as its ranges would then be tested on a block's margin
-/// too, whose cells are made from fewer neighbours than in the whole raster; or when a slope in
-/// percent, whose cells past Float32's range are counted where they're kept, isn't its last step.
-pub(crate) fn chain_halo(steps: &[Value], primary: &str, legacy_raster_name: Option<&str>) -> Option<u32> {
-    if chain_has_multi_input(steps, primary, legacy_raster_name) {
-        return None;
-    }
-    chain_halo_steps(steps)
-}
-
-/// Whether command `id` with `params` works in blocks over a large file, and makes one band:
-/// Indices, Classification Tools, and Raster Functions and the Function Editor whose functions do
-/// ([`function_halo`], [`chain_halo`]).
-fn in_blocks(id: &str, params: &Value) -> bool {
+/// Whether command `id` with `params` over `input` works in blocks over a large file, and makes
+/// one band: Indices, Classification Tools, and Raster Functions and the Function Editor whose
+/// functions do ([`function_halo`], [`chain_halo`]), excluding multi-raster `bandMath` and
+/// multi-input chains.
+fn in_blocks(id: &str, params: &Value, input: &Input) -> bool {
     match id {
         "raster.index" | "raster.classifySupervised" => true,
-        "raster.function" => params.get("function").and_then(Value::as_str).and_then(function_halo).is_some(),
-        "raster.functionChain" => {
-            params.get("steps").and_then(Value::as_array).is_some_and(|s| !s.is_empty() && chain_halo_steps(s).is_some())
+        "raster.function" => {
+            if params.get("function").and_then(Value::as_str).and_then(function_halo).is_none() {
+                return false;
+            }
+            // Band math that reads another layer reads its own whole, never in blocks; a quote of
+            // its own layer is compared by the name the layer resolves to, as the run does.
+            !(params.get("function").and_then(Value::as_str) == Some("bandMath")
+                && params
+                    .get("expression")
+                    .and_then(Value::as_str)
+                    .and_then(|expr| rustgis_analysis::rasterops::band_math_refs(expr).ok())
+                    .is_some_and(|refs| refs.iter().any(|r| !r.layer.eq_ignore_ascii_case(input.layer_name()))))
         }
+        "raster.functionChain" => params
+            .get("steps")
+            .and_then(Value::as_array)
+            .is_some_and(|s| !s.is_empty() && chain_halo(s, input.layer_name(), Some(&input.held().name)).is_some()),
         _ => false,
     }
 }
@@ -197,27 +206,12 @@ fn written(full: (u32, u32)) -> bool {
 /// as before, and the check has asked for more than the run needed.
 pub(crate) fn writes_file(context: &impl super::InputSource, id: &str, params: &Value) -> bool {
     let resample = id == "raster.process" && params.get("operation").and_then(Value::as_str) == Some("resample");
-    if !in_blocks(id, params) && !resample {
+    if !resample && !matches!(id, "raster.index" | "raster.classifySupervised" | "raster.function" | "raster.functionChain") {
         return false;
     }
     let Some(name) = params.get("layer").and_then(Value::as_str) else { return false };
     let Ok(input) = Input::of(context, name) else { return false };
-    // Band math that reads another layer reads its own whole, never in blocks; a quote of its own
-    // layer is compared by the name the layer resolves to, as the run does.
-    if id == "raster.function"
-        && params.get("function").and_then(Value::as_str) == Some("bandMath")
-        && let Some(expr) = params.get("expression").and_then(Value::as_str)
-        && rustgis_analysis::rasterops::band_math_refs(expr)
-            .is_ok_and(|refs| refs.iter().any(|r| !r.layer.eq_ignore_ascii_case(input.layer_name())))
-    {
-        return false;
-    }
-    if id == "raster.functionChain"
-        && params
-            .get("steps")
-            .and_then(Value::as_array)
-            .is_some_and(|steps| chain_has_multi_input(steps, input.layer_name(), Some(&input.held().name)))
-    {
+    if !resample && !in_blocks(id, params, &input) {
         return false;
     }
     let Some((full, bands)) = too_large(&input).map(|full| (full, input.held().band_count())) else {
@@ -808,7 +802,35 @@ impl Source<'_> {
 mod tests {
     use serde_json::json;
 
-    use super::{chain_halo, chain_has_multi_input};
+    use super::{chain_halo, chain_has_multi_input, in_blocks};
+    use crate::Project;
+    use crate::Session;
+    use crate::cmd::workflows::Input;
+
+    #[test]
+    fn in_blocks_excludes_multi_input_chains_and_multi_raster_band_math() {
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("orig", 2, 2, vec![vec![1.0; 4]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let mut s = Session::new(Project::default());
+        s.map_mut().add_raster("checks".to_string(), rustgis_map::raster::RasterLayer::from_path(r, "checks.tif".to_string()));
+        let input = Input::of(&s, "checks").unwrap();
+
+        let single_chain =
+            json!({"layer": "checks", "steps": [{"function": "slope"}, {"function": "bandMath", "expression": "b1 + 'checks'"}]});
+        assert!(in_blocks("raster.functionChain", &single_chain, &input));
+
+        let multi_chain =
+            json!({"layer": "checks", "steps": [{"function": "slope"}, {"function": "bandMath", "expression": "b1 + 'other'"}]});
+        assert!(!in_blocks("raster.functionChain", &multi_chain, &input));
+
+        let single_fn = json!({"layer": "checks", "function": "bandMath", "expression": "b1 + 'checks'"});
+        assert!(in_blocks("raster.function", &single_fn, &input));
+
+        let multi_fn = json!({"layer": "checks", "function": "bandMath", "expression": "b1 + 'other'"});
+        assert!(!in_blocks("raster.function", &multi_fn, &input));
+    }
 
     #[test]
     fn chain_multi_input_eligibility_matches_legacy_and_prev_id_rules() {

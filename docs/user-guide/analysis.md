@@ -2107,7 +2107,8 @@ A `bandMath` step inside a chain resolves quoted names (`'name'`, `'name'.b2`) t
 and [`approximated.resampled`](loss-codes.md#approximated.resampled) notice) and memory rules as
 standalone Band Math. In a chain that uses neither `id` nor `input`, quoting `layer` (or its
 underlying raster name after a layer rename) in a later step refers to the previous step's output;
-once any step sets `id` or `input`, quoting `layer` reads the original map layer instead. Step
+once any step sets `id` or `input`, quoting `layer` reads the original map layer instead (unless a
+step declares that same `id`, since step `id`s take precedence over map layers of the same name). Step
 outputs are dropped as soon as no later step references them. Whole-read chains that use `id`,
 `input`, or `bandMath` references to other layers or earlier steps check peak memory across
 whole-read layers, kept outputs, resampled bands and the current output against `rasterSamples`

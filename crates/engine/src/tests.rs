@@ -48350,7 +48350,7 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
     assert_eq!(err, "step 1 (bandMath): two layers are named 'dup': rename one");
     assert_eq!(err_inputs, err);
 
-    let fn_spec = s.registry.get("raster.function").unwrap();
+    let fn_inputs = s.registry.get("raster.function").unwrap().inputs.unwrap();
     let dup_fn = json!({
         "layer": "dem",
         "function": "bandMath",
@@ -48358,7 +48358,7 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
         "name": "dup_fn"
     });
     let ctx = crate::cmd::InputSource::input_context(&s);
-    let err_inputs = fn_spec.inputs.unwrap()(&ctx, &dup_fn).err().unwrap();
+    let err_inputs = fn_inputs(&ctx, &dup_fn).err().unwrap();
     let err = s.run("raster.function", &dup_fn).unwrap_err();
     assert_eq!(err, "two layers are named 'dup': rename one");
     assert_eq!(err_inputs, err);
@@ -48387,6 +48387,75 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
     let err = s.run("raster.functionChain", &dup_legacy_step2).unwrap_err();
     assert_eq!(err, "step 2 (bandMath): two layers are named 'dup': rename one");
     assert_eq!(err_inputs, err);
+
+    // Quoting the primary layer's own name works in `raster.function` and in a legacy chain even
+    // when another raster shares that name (restoring main's behaviour).
+    let dup_own_fn = json!({
+        "layer": "dup",
+        "function": "bandMath",
+        "expression": "b1 + 'dup'",
+        "name": "dup_own_fn"
+    });
+    let ctx = crate::cmd::InputSource::input_context(&s);
+    let bound = fn_inputs(&ctx, &dup_own_fn).unwrap();
+    assert_eq!(bound.layers, vec![(map_id, dup2_id)]);
+    let res = s.run("raster.function", &dup_own_fn).unwrap();
+    assert_eq!(pixels(&s, &res), vec![40.0; 8]);
+
+    let dup_own_legacy_step1 = json!({
+        "layer": "dup",
+        "steps": [{"function": "bandMath", "expression": "b1 + 'dup'"}],
+        "name": "dup_own_legacy_step1"
+    });
+    let ctx = crate::cmd::InputSource::input_context(&s);
+    let bound = spec.inputs.unwrap()(&ctx, &dup_own_legacy_step1).unwrap();
+    assert_eq!(bound.layers, vec![(map_id, dup2_id)]);
+    let res = s.run("raster.functionChain", &dup_own_legacy_step1).unwrap();
+    assert_eq!(pixels(&s, &res), vec![40.0; 8]);
+
+    let dup_own_legacy_step2 = json!({
+        "layer": "dup",
+        "steps": [
+            {"function": "bandMath", "expression": "b1 * 2"},
+            {"function": "bandMath", "expression": "b1 + 'dup'"}
+        ],
+        "name": "dup_own_legacy_step2"
+    });
+    let ctx = crate::cmd::InputSource::input_context(&s);
+    let bound = spec.inputs.unwrap()(&ctx, &dup_own_legacy_step2).unwrap();
+    assert_eq!(bound.layers, vec![(map_id, dup2_id)]);
+    let res = s.run("raster.functionChain", &dup_own_legacy_step2).unwrap();
+    assert_eq!(pixels(&s, &res), vec![80.0; 8]);
+
+    // Vector layer above a raster layer with the same name `cover`: quoted `'cover'` resolves to
+    // the raster layer in both dependency collection (`function_inputs` / `chain_inputs`) and
+    // execution, rather than binding or rejecting the vector layer.
+    let cover_raster_id = s.map().layer_by_name("cover").unwrap().id;
+    let cover_vec_id = s.map_mut().add_dataset(rustgis_data::Dataset::new("cover", rustgis_data::GeometryType::Polygon, Vec::new()));
+    assert_eq!(s.map().layer_by_name("cover").map(|l| l.id), Some(cover_vec_id));
+    let vec_shadow_fn = json!({
+        "layer": "dem",
+        "function": "bandMath",
+        "expression": "b1 + 'cover'",
+        "name": "vec_shadow_fn"
+    });
+    let ctx = crate::cmd::InputSource::input_context(&s);
+    let bound = fn_inputs(&ctx, &vec_shadow_fn).unwrap();
+    assert_eq!(bound.layers, vec![(map_id, s.map().layer_by_name("dem").unwrap().id), (map_id, cover_raster_id)]);
+    let res = s.run("raster.function", &vec_shadow_fn).unwrap();
+    assert_eq!(pixels(&s, &res), vec![2.0, 2.0, 51.0, 102.0, 1.0, 1.0, 52.0, 103.0]);
+
+    let vec_shadow_chain = json!({
+        "layer": "dem",
+        "steps": [{"function": "bandMath", "expression": "b1 + 'cover'"}],
+        "name": "vec_shadow_chain"
+    });
+    let ctx = crate::cmd::InputSource::input_context(&s);
+    let bound = spec.inputs.unwrap()(&ctx, &vec_shadow_chain).unwrap();
+    assert_eq!(bound.layers, vec![(map_id, s.map().layer_by_name("dem").unwrap().id), (map_id, cover_raster_id)]);
+    let res = s.run("raster.functionChain", &vec_shadow_chain).unwrap();
+    assert_eq!(pixels(&s, &res), vec![2.0, 2.0, 51.0, 102.0, 1.0, 1.0, 52.0, 103.0]);
+    s.run("layer.remove", &json!({"layer": cover_vec_id})).unwrap();
 
     // Two distinct grids sharing display name `dup_grid` selected by numeric `input`, both
     // resampling `cover_coarse` with `nearest`: deduplication keys by target grid identity, keeps
@@ -48478,10 +48547,11 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
         .unwrap_err();
     assert!(err.contains("8") && err.contains("7") && err.contains("project or clip"), "{err}");
 
-    // Mode resampling (and `average` on a palette source, which runs `mode`) charges ~3× the
-    // source samples one target cell covers, while non-palette `average` stays unchanged.
-    // Resampling 4×2 (100m) onto 2×1 (200m): each target cell covers 2×2 = 4 source pixels ->
-    // mode scratch = 12, projected = 2, peak = 14; non-palette average peak = 2 * (1 + 1) = 4.
+    // Mode resampling (and `average` on a palette source, which runs `mode`) charges per worker
+    // `(2 * bands + 1 + 10) = 13` samples per covered source pixel (`values`, `weights`, `shown`,
+    // and `mode_of`'s frequency table), while non-palette `average` stays unchanged.
+    // Resampling 4×2 (100m) onto 2×1 (200m), 1 worker: each target cell covers 2×2 = 4 source
+    // pixels -> mode scratch = 52, projected = 2, peak = 54; non-palette average peak = 2 * (1 + 1) = 4.
     let palette = Raster::new(
         "pal_fine",
         4,
@@ -48494,7 +48564,21 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
         "UInt8",
     )
     .unwrap();
+    let distinct = Raster::new(
+        "distinct_fine",
+        4,
+        2,
+        vec![vec![11.0, 12.0, 21.0, 22.0, 13.0, 14.0, 23.0, 24.0]],
+        gt,
+        utm,
+        None,
+        ColorHint::Gray,
+        "Float32",
+    )
+    .unwrap();
     s.map_mut().add_raster("pal_fine".to_string(), rustgis_map::raster::RasterLayer::from_path(palette, "pal_fine.tif".to_string()));
+    s.map_mut()
+        .add_raster("distinct_fine".to_string(), rustgis_map::raster::RasterLayer::from_path(distinct, "distinct_fine.tif".to_string()));
     crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(10)));
     s.run(
         "raster.functionChain",
@@ -48515,7 +48599,7 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
             }),
         )
         .unwrap_err();
-    assert!(err.contains("14") && err.contains("10") && err.contains("project or clip"), "{err}");
+    assert!(err.contains("54") && err.contains("10") && err.contains("project or clip"), "{err}");
     let err = s
         .run(
             "raster.functionChain",
@@ -48526,7 +48610,35 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
             }),
         )
         .unwrap_err();
-    assert!(err.contains("14") && err.contains("10") && err.contains("project or clip"), "{err}");
+    assert!(err.contains("54") && err.contains("10") && err.contains("project or clip"), "{err}");
+
+    // Distinct-value mode fixture (every covered pixel in each target cell is distinct, exercising
+    // the frequency table's worst-case distinct entry count): refused at 53, succeeds at 54 with
+    // GDAL's first-to-reach-max tie rule (`[2 + 11, 1 + 21] = [13, 22]`).
+    crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(53)));
+    let err = s
+        .run(
+            "raster.functionChain",
+            &json!({
+                "layer": "cover_coarse",
+                "steps": [{"function": "bandMath", "expression": "b1 + 'distinct_fine'", "resampling": "mode"}],
+                "name": "distinct_mode_refused"
+            }),
+        )
+        .unwrap_err();
+    assert!(err.contains("54") && err.contains("53") && err.contains("project or clip"), "{err}");
+    crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(54)));
+    let res = s
+        .run(
+            "raster.functionChain",
+            &json!({
+                "layer": "cover_coarse",
+                "steps": [{"function": "bandMath", "expression": "b1 + 'distinct_fine'", "resampling": "mode"}],
+                "name": "distinct_mode_ok"
+            }),
+        )
+        .unwrap();
+    assert_eq!(pixels(&s, &res), vec![13.0, 22.0]);
 }
 
 #[test]
@@ -48855,7 +48967,46 @@ fn function_chain_refuses_quoted_layer_replaced_after_binding() {
     assert!(err.contains("dem") && err.contains("replaced since the chain was set up"), "{err}");
     assert!(s.map().layer_by_name("replaced_primary_out").is_none());
 
-    // Without replacement, the same approved script runs normally.
+    // Standalone `raster.function` under an approved plan: renaming `cover` and reusing its name
+    // for a new raster must be refused both when `layer` is `"dem"` (generic plan check) and when
+    // `layer` is numeric `cover_id` (where `cover_id` stays in `node.targets`, so bound-target
+    // checking in `function_work` must catch the replaced `'cover'` quote).
+    let replaced_fn_by_name = "layer.rename {\"layer\":\"cover\",\"name\":\"cover_old\"}\n\
+         raster.function {\"layer\":\"dem\",\"function\":\"bandMath\",\"expression\":\"b1 + 100\",\"name\":\"cover\"}\n\
+         raster.function {\"layer\":\"dem\",\"function\":\"bandMath\",\"expression\":\"b1 + 'cover'\",\"name\":\"replaced_fn_name_out\"}";
+    let call = Call::command("script.run", json!({"script": replaced_fn_by_name}));
+    let Outcome::NeedsApproval(pending) = s.review(&scope, &call) else {
+        panic!("script.run must ask for approval");
+    };
+    let err = s.run_permitted(scope.clone(), pending.allow(), &call).unwrap_err();
+    assert!(err.contains("changed since approval") || err.contains("replaced since the chain was set up"), "{err}");
+    assert!(s.map().layer_by_name("replaced_fn_name_out").is_none());
+
+    let replaced_fn_by_id = format!(
+        "layer.rename {{\"layer\":\"cover\",\"name\":\"cover_old\"}}\n\
+         raster.function {{\"layer\":\"dem\",\"function\":\"bandMath\",\"expression\":\"b1 + 100\",\"name\":\"cover\"}}\n\
+         raster.function {{\"layer\":{cover_id},\"function\":\"bandMath\",\"expression\":\"b1 + 'cover'\",\"name\":\"replaced_fn_id_out\"}}"
+    );
+    let call = Call::command("script.run", json!({"script": replaced_fn_by_id}));
+    let Outcome::NeedsApproval(pending) = s.review(&scope, &call) else {
+        panic!("script.run must ask for approval");
+    };
+    let err = s.run_permitted(scope.clone(), pending.allow(), &call).unwrap_err();
+    assert!(err.contains("cover") && err.contains("replaced since the chain was set up"), "{err}");
+    assert!(s.map().layer_by_name("replaced_fn_id_out").is_none());
+
+    // Without replacement, the same approved scripts run normally.
+    let ok_fn_script = format!(
+        "raster.function {{\"layer\":{cover_id},\"function\":\"bandMath\",\"expression\":\"b1 + 'cover'\",\"name\":\"bound_fn_ok\"}}"
+    );
+    let ok_fn_call = Call::command("script.run", json!({"script": ok_fn_script}));
+    let Outcome::NeedsApproval(pending) = s.review(&scope, &ok_fn_call) else {
+        panic!("script.run must ask for approval");
+    };
+    s.run_permitted(scope.clone(), pending.allow(), &ok_fn_call).unwrap();
+    let ok_fn_layer = s.map().layer_by_name("bound_fn_ok").unwrap().raster.as_ref().unwrap().data.as_ref().unwrap();
+    assert_eq!(ok_fn_layer.bands[0].data, vec![4.0; 4]);
+
     let ok_script = format!(
         "raster.functionChain {{\"layer\":\"dem\",\"steps\":[{{\"function\":\"bandMath\",\"input\":{cover_id},\"expression\":\"b1 + 'cover'\"}}],\"name\":\"bound_ok\"}}"
     );

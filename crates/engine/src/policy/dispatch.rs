@@ -1452,12 +1452,12 @@ impl Session {
         }
         Ok(())
     }
-    /// Layer bindings recorded for the currently executing `raster.functionChain` node when running
-    /// under an approved plan (`policy.cursor`): `Some((bound_ids, made_names))` for the active map,
-    /// or `None` for direct / unbound calls.
+    /// Layer bindings recorded for the currently executing `raster.functionChain` or
+    /// `raster.function` node when running under an approved plan (`policy.cursor`):
+    /// `Some((bound_ids, made_names))` for the active map, or `None` for direct / unbound calls.
     pub(crate) fn bound_chain_targets(&self) -> Option<(Vec<(u32, u64)>, Vec<String>)> {
         self.policy.cursor.as_ref()?;
-        let node = self.policy.nodes.last().filter(|n| n.id() == "raster.functionChain")?;
+        let node = self.policy.nodes.last().filter(|n| matches!(n.id(), "raster.functionChain" | "raster.function"))?;
         let map = self.map().instance_id();
         let mut ids = Vec::new();
         let mut made = Vec::new();

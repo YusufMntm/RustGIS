@@ -2375,13 +2375,17 @@ enum ExtraStorage {
     Resampled { layer: String, bands: Vec<(usize, Vec<f32>)>, nodata: Option<f64> },
 }
 
-/// Refuses a quoted `bandMath` layer name that matches two or more raster layers by name.
-fn check_unique_quoted_raster_name(map: &rustgis_map::Map, name: &str) -> Result<(), String> {
+/// Resolves a quoted `bandMath` raster name across raster layers only, refusing when two or more
+/// raster layers share `name`.
+fn unique_quoted_raster<'a>(map: &'a rustgis_map::Map, name: &str) -> Result<Option<&'a rustgis_map::Layer>, String> {
     let mut matches = map.layers.iter().filter(|l| l.raster.is_some() && l.name.eq_ignore_ascii_case(name));
-    if let (Some(first), Some(_)) = (matches.next(), matches.next()) {
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
         return Err(format!("two layers are named '{}': rename one", first.name));
     }
-    Ok(())
+    Ok(Some(first))
 }
 
 /// Refuses a layer resolved by name in `raster.functionChain` if running under an approved plan
@@ -2474,9 +2478,11 @@ fn band_math_plan(
             push_primary_band(r.layer, 0);
             continue;
         }
-        check_unique_quoted_raster_name(s.map(), &r.layer)?;
-        if let BandMathPrimary::Layer { src, .. } = primary
-            && s.map().layer_by_name(&r.layer).is_some_and(|l| l.id == src.layer)
+        // Standalone `raster.function` and legacy chain step 1: a quote naming the primary layer
+        // itself resolves to the primary before the shared-name check (matching main's behaviour).
+        if let BandMathPrimary::Layer { src, legacy_held } = primary
+            && (!in_chain || legacy_held.is_some())
+            && r.layer.eq_ignore_ascii_case(&src.layer_name)
         {
             check_bound_chain_target(s, bound_targets, &r.layer, src.layer)?;
             if r.band >= src.held().band_count() {
@@ -2485,16 +2491,28 @@ fn band_math_plan(
             push_primary_band(r.layer, r.band);
             continue;
         }
-        let pos = match extras.iter().position(|e| e.input.layer_name.eq_ignore_ascii_case(&r.layer)) {
+        let quoted = unique_quoted_raster(s.map(), &r.layer)?;
+        if let BandMathPrimary::Layer { src, .. } = primary
+            && quoted.is_some_and(|l| l.id == src.layer)
+        {
+            check_bound_chain_target(s, bound_targets, &r.layer, src.layer)?;
+            if r.band >= src.held().band_count() {
+                return Err(format!("layer '{}' has no band {}", src.layer_name, r.band + 1));
+            }
+            push_primary_band(r.layer, r.band);
+            continue;
+        }
+        let Some(layer) = quoted else {
+            return Err(if in_chain {
+                format!("'{}' is neither an earlier step's id nor a raster layer", r.layer)
+            } else {
+                format!("no raster layer '{}'", r.layer)
+            });
+        };
+        let pos = match extras.iter().position(|e| e.input.layer == layer.id) {
             Some(pos) => pos,
             None => {
-                let input = match raster_of(s, &r.layer) {
-                    Ok(input) => input,
-                    Err(_) if in_chain && s.map().layer_by_name(&r.layer).is_none_or(|l| l.raster.is_none()) => {
-                        return Err(format!("'{}' is neither an earlier step's id nor a raster layer", r.layer));
-                    }
-                    Err(e) => return Err(e),
-                };
+                let input = Input::of_layer(layer)?;
                 check_bound_chain_target(s, bound_targets, &r.layer, input.layer)?;
                 extras.push(BandMathLayer { input, bands: Vec::new() });
                 extras.len() - 1
@@ -2599,14 +2617,15 @@ fn distinct_loaded_file_samples<'a>(reads: impl IntoIterator<Item = (&'a Input, 
 
 /// Loads extra layers and earlier step outputs for `bandMath`, reading same-grid inputs directly
 /// and resampling inputs on another grid or coordinate system onto `src`'s grid with
-/// `warp::project_values`. Checks total peak memory (including `budget_used` samples already held
-/// by live step outputs) against `rustgis_data::raster::max_samples()` before allocating resampled
-/// bands.
+/// `warp::project_values_on`. Checks total peak memory (including `budget_used` samples already
+/// held by live step outputs and cached files) against `max` before allocating resampled bands,
+/// capping `mode` resampling workers when needed so the admitted budget holds.
 fn load_band_math_extras(
     src: &Raster,
     plan: &BandMathPlan,
     step_outputs: &[Option<std::sync::Arc<Raster>>],
     budget_used: usize,
+    max: usize,
     remaps: &mut Remaps,
 ) -> Result<Vec<ExtraStorage>, String> {
     if plan.extras.is_empty() && plan.step_extras.is_empty() {
@@ -2646,11 +2665,11 @@ fn load_band_math_extras(
             same,
         ));
     }
+    let mut mode_workers: Vec<Option<usize>> = vec![None; loaded.len()];
     let any_resampled = loaded.iter().any(|(_, _, _, _, same)| !*same);
     if any_resampled {
         let (w, h) = (src.width as usize, src.height as usize);
         let out_pixels = w.checked_mul(h).ok_or_else(|| format!("not enough memory for a {w} × {h} raster"))?;
-        let max = rustgis_data::raster::max_samples();
         let src_grid = GridMeta::of(src);
         let mut kept_bands = 0usize;
         let mut step_peak = Some(0usize);
@@ -2660,17 +2679,27 @@ fn load_band_math_extras(
                 _ => None,
             };
         };
-        for (_, _, source, bands, same) in &loaded {
+        for (idx, (_, _, source, bands, same)) in loaded.iter().enumerate() {
             if !*same {
-                // `warp::project_values` holds the layer's own bands, no alpha added, plus
-                // per-cell scratch when `mode` (or `average` on a palette source) runs.
+                // `warp::project_values_on` holds the layer's own bands, no alpha added, plus
+                // per-worker cell scratch (lists and frequency table) when `mode` (or `average` on
+                // a palette source) runs.
                 let proj_bands = source.band_count();
                 let uses_mode = plan.resampling.is_some_and(|m| matches!(m.used_on(source), rustgis_analysis::warp::Method::Mode));
-                let scratch = if uses_mode { mode_scratch_samples(GridMeta::of(source), src_grid) } else { Some(0) };
-                let proj = kept_bands
-                    .checked_add(proj_bands)
-                    .and_then(|b| out_pixels.checked_mul(b))
-                    .and_then(|n| scratch.and_then(|s| n.checked_add(s)));
+                let base_proj = kept_bands.checked_add(proj_bands).and_then(|b| out_pixels.checked_mul(b));
+                let (scratch, workers) = if uses_mode {
+                    let avail = base_proj.and_then(|p| p.checked_add(budget_used)).map_or(0, |used| max.saturating_sub(used));
+                    match mode_scratch_samples(GridMeta::of(source), src_grid, avail) {
+                        Some((s, w)) => (Some(s), w),
+                        None => (None, None),
+                    }
+                } else {
+                    (Some(0), None)
+                };
+                if let Some(slot) = mode_workers.get_mut(idx) {
+                    *slot = workers;
+                }
+                let proj = base_proj.and_then(|n| scratch.and_then(|s| n.checked_add(s)));
                 bump(&mut step_peak, proj);
                 kept_bands = kept_bands.saturating_add(bands.len());
             }
@@ -2689,7 +2718,7 @@ fn load_band_math_extras(
     let flip_x = src.transform.pixel_width < 0.0;
     let flip_y = src.transform.pixel_height > 0.0;
     let mut storage = Vec::with_capacity(loaded.len());
-    for (source_id, layer_name, source, bands, same) in loaded {
+    for ((source_id, layer_name, source, bands, same), workers) in loaded.into_iter().zip(mode_workers) {
         if same {
             match source {
                 ExtraSource::Layer(read) => storage.push(ExtraStorage::SameGrid { layer: layer_name, read, bands }),
@@ -2705,7 +2734,7 @@ fn load_band_math_extras(
         let method = plan.resampling.unwrap_or(default_method);
         let used = method.used_on(&source);
         // NaN wherever the layer has no value (outside it, or in that band alone), whatever its type.
-        let mut projected = rustgis_analysis::warp::project_values(&source, &grid, method, layer_name.clone())?;
+        let mut projected = rustgis_analysis::warp::project_values_on(workers, &source, &grid, method, layer_name.clone())?;
         let mut kept = Vec::with_capacity(bands.len());
         for b in bands {
             let data = take_projected_band(&mut projected, b, flip_x, flip_y)?;
@@ -2755,9 +2784,12 @@ fn collect_extra_bands<'a>(src: &'a Raster, plan: Option<&'a BandMathPlan>, stor
 
 /// What a raster function reads of the session, and the work that applies it.
 fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
-    let src = raster_of(s, super::imagery::raster_name(s.map(), p)?)?;
+    let bound_targets = s.bound_chain_targets();
+    let primary_name = super::imagery::raster_name(s.map(), p)?;
+    let src = raster_of(s, primary_name)?;
+    check_bound_chain_target(s, bound_targets.as_ref(), primary_name, src.layer)?;
     let target = resample_target(s, p)?;
-    let bm_plan = band_math_plan(s, p, BandMathPrimary::Layer { src: &src, legacy_held: None }, &[], 0, false, None)?;
+    let bm_plan = band_math_plan(s, p, BandMathPrimary::Layer { src: &src, legacy_held: None }, &[], 0, false, bound_targets.as_ref())?;
     // Band math that reads other layers reads its layer whole, never a block at a time: a file
     // too large for that is refused rather than read from an overview, on a coarser grid.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2805,7 +2837,7 @@ fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
         let target = read_target(target.as_ref())?;
         let mut remaps = Remaps::default();
         let storage = match &bm_plan {
-            Some(plan) => load_band_math_extras(&src, plan, &[], 0, &mut remaps)?,
+            Some(plan) => load_band_math_extras(&src, plan, &[], 0, rustgis_data::raster::max_samples(), &mut remaps)?,
             None => Vec::new(),
         };
         let extras = collect_extra_bands(&src, bm_plan.as_ref(), &storage);
@@ -2989,52 +3021,67 @@ impl GridMeta {
             .ok_or_else(|| format!("not enough memory for a {} × {} raster", self.width, self.height))
     }
 
-    /// Cell size in metres on the ground, matching [`Raster::cell_size_ground_m`].
-    fn cell_size_ground_m(self) -> (f64, f64) {
-        let (x, y) = (self.transform.pixel_width.abs(), self.transform.pixel_height.abs());
-        if self.crs.is_geographic() {
-            let cy = self.transform.origin_y + 0.5 * f64::from(self.height) * self.transform.pixel_height;
-            let lat = cy.to_radians().cos().abs().max(0.01);
-            (x * 111_320.0 * lat, y * 110_574.0)
-        } else {
-            let unit = self.crs.metres_per_unit();
-            (x * unit, y * unit)
+    /// Equivalent north-up [`rustgis_analysis::warp::Grid`] matching `Grid::of`.
+    fn to_warp_grid(self) -> rustgis_analysis::warp::Grid {
+        let t = self.transform;
+        let (w, h) = (f64::from(self.width), f64::from(self.height));
+        rustgis_analysis::warp::Grid {
+            crs: self.crs,
+            min_x: t.origin_x.min(t.origin_x + w * t.pixel_width),
+            max_y: t.origin_y.max(t.origin_y + h * t.pixel_height),
+            cell_x: t.pixel_width.abs(),
+            cell_y: t.pixel_height.abs(),
+            width: self.width as usize,
+            height: self.height as usize,
         }
     }
 }
 
-/// Estimates the per-cell scratch samples (`values`, `weights`, and `shown` lists of `f32`) that
-/// `mode` resampling (including `average` on a palette source) keeps while projecting `src` onto
-/// `dst`: roughly 3× the source samples one target cell can cover, bounded by 3× `src`'s samples.
-fn mode_scratch_samples(src: GridMeta, dst: GridMeta) -> Option<usize> {
-    let src_pixels = (src.width as usize).checked_mul(src.height as usize)?;
-    let (sx, sy, dx, dy) = if src.crs == dst.crs {
-        (
-            src.transform.pixel_width.abs(),
-            src.transform.pixel_height.abs(),
-            dst.transform.pixel_width.abs(),
-            dst.transform.pixel_height.abs(),
-        )
-    } else {
-        let (sx, sy) = src.cell_size_ground_m();
-        let (dx, dy) = dst.cell_size_ground_m();
-        (sx, sy, dx, dy)
-    };
-    let span = |d: f64, s: f64, limit: u32| -> usize {
-        if limit == 0 {
-            return 0;
-        }
-        if s > 0.0 && d > 0.0 && (d / s).is_finite() {
-            let n = (d / s).ceil();
-            if n >= f64::from(limit) { limit as usize } else { (n as usize).clamp(1, limit as usize) }
-        } else {
-            limit as usize
-        }
-    };
-    let cols = span(dx, sx, src.width);
-    let rows = span(dy, sy, src.height);
-    let covered_pixels = cols.saturating_mul(rows).min(src_pixels);
-    covered_pixels.checked_mul(src.bands)?.checked_mul(3)
+/// Per-distinct-value sample equivalent (in 4-byte `f32` samples) for `warp::mode_of`'s
+/// `HashMap<u32, usize>` frequency table: `(u32, usize)` is 16 bytes plus 1 control byte per
+/// bucket, and hashbrown's power-of-two table allocates up to ~2.29× buckets at 7/8 load
+/// (~39 bytes/entry <= 10 `f32` samples).
+const MODE_TABLE_SAMPLES_PER_VALUE: usize = 10;
+
+/// Estimates the scratch samples (`values` and `weights` across all bands, plus one band's `shown`
+/// list and `mode_of`'s frequency table of up to the covered cell's values) that `mode` resampling
+/// (including `average` on a palette source) keeps across worker threads while projecting `src`
+/// onto `dst`. Caps worker threads down to 1 so the run stays within `available_for_scratch`
+/// whenever 1 worker fits; returns `None` when no conservative footprint bound is available or the
+/// sample count overflows.
+fn mode_scratch_samples(src: GridMeta, dst: GridMeta, available_for_scratch: usize) -> Option<(usize, Option<usize>)> {
+    let default_workers = rustgis_analysis::warp::aggregated_threads(
+        src.width as usize,
+        src.height as usize,
+        dst.width as usize,
+        dst.height as usize,
+        src.bands,
+    )
+    .max(1);
+    mode_scratch_samples_for_workers(src, dst, default_workers, available_for_scratch)
+}
+
+/// [`mode_scratch_samples`] with an explicit default worker count (for testing multi-worker
+/// scaling independently of host core count).
+fn mode_scratch_samples_for_workers(
+    src: GridMeta,
+    dst: GridMeta,
+    default_workers: usize,
+    available_for_scratch: usize,
+) -> Option<(usize, Option<usize>)> {
+    if src.bands == 0 {
+        return Some((0, None));
+    }
+    let dst_grid = dst.to_warp_grid();
+    let covered_pixels = rustgis_analysis::warp::mode_max_covered_pixels(src.width, src.height, src.transform, src.crs, &dst_grid)?;
+    if covered_pixels == 0 {
+        return Some((0, None));
+    }
+    let per_pixel = src.bands.checked_mul(2)?.checked_add(1)?.checked_add(MODE_TABLE_SAMPLES_PER_VALUE)?;
+    let per_worker = covered_pixels.checked_mul(per_pixel)?;
+    let workers = (available_for_scratch / per_worker).clamp(1, default_workers.max(1));
+    let total = per_worker.checked_mul(workers)?;
+    Some((total, Some(workers)))
 }
 
 /// One step's grid and liveness metadata for [`chain_peak_samples`].
@@ -3062,14 +3109,15 @@ fn chain_sample_limit() -> usize {
 }
 
 /// Computes the peak sample count held simultaneously by a function chain (live kept step outputs,
-/// resampled extra bands, `mode` resampling scratch and the current step's output), refusing past
-/// `max` samples with advice to project or clip first.
-fn chain_peak_samples(steps: &[ChainMemStep], max: usize) -> Result<usize, String> {
+/// resampled extra bands, `mode` resampling scratch and the current step's output), returning
+/// `Ok(peak)` when within `max`, `Err(Some(peak))` when over `max`, or `Err(None)` on overflow or
+/// when a conservative `mode` scratch bound cannot be computed.
+fn chain_peak_eval(steps: &[ChainMemStep], max: usize) -> Result<usize, Option<usize>> {
     let mut live_kept = 0usize;
     let mut step_pixels = Vec::with_capacity(steps.len());
     let mut peak = 0usize;
     for (i, st) in steps.iter().enumerate() {
-        let out_pixels = st.out_grid.pixels()?;
+        let out_pixels = st.out_grid.pixels().map_err(|_| None)?;
         let mut kept_resampled = 0usize;
         let mut step_peak = Some(0usize);
         let bump = |peak: &mut Option<usize>, samples: Option<usize>| {
@@ -3080,14 +3128,17 @@ fn chain_peak_samples(steps: &[ChainMemStep], max: usize) -> Result<usize, Strin
         };
         for &(extra_grid, needed_bands, uses_mode) in &st.extras {
             if !extra_grid.same_grid(st.in_grid) {
-                // `warp::project_values` holds the source's bands transiently while projecting,
-                // plus per-cell scratch when `mode` resampling (or `average` on a palette source)
-                // runs.
-                let scratch = if uses_mode { mode_scratch_samples(extra_grid, st.in_grid) } else { Some(0) };
-                let proj = kept_resampled
-                    .checked_add(extra_grid.bands)
-                    .and_then(|b| out_pixels.checked_mul(b))
-                    .and_then(|n| scratch.and_then(|s| n.checked_add(s)));
+                // `warp::project_values_on` holds the source's bands transiently while projecting,
+                // plus per-worker cell scratch (lists and frequency table) when `mode` resampling
+                // (or `average` on a palette source) runs.
+                let base_proj = kept_resampled.checked_add(extra_grid.bands).and_then(|b| out_pixels.checked_mul(b));
+                let scratch = if uses_mode {
+                    let avail = base_proj.and_then(|p| p.checked_add(live_kept)).map_or(0, |used| max.saturating_sub(used));
+                    mode_scratch_samples(extra_grid, st.in_grid, avail).map(|(s, _)| s)
+                } else {
+                    Some(0)
+                };
+                let proj = base_proj.and_then(|n| scratch.and_then(|s| n.checked_add(s)));
                 bump(&mut step_peak, proj);
                 kept_resampled = kept_resampled.saturating_add(needed_bands);
             }
@@ -3095,9 +3146,7 @@ fn chain_peak_samples(steps: &[ChainMemStep], max: usize) -> Result<usize, Strin
         // Final step evaluation holds any kept resampled bands plus this step's output band.
         bump(&mut step_peak, kept_resampled.checked_add(1).and_then(|b| out_pixels.checked_mul(b)));
         let Some(total) = step_peak.and_then(|n| live_kept.checked_add(n)) else {
-            return Err(format!(
-                "functionChain needs more than this computer's {max} samples across kept step outputs, resampled bands and the current output: project or clip the inputs to a smaller grid first"
-            ));
+            return Err(None);
         };
         peak = peak.max(total);
         step_pixels.push(out_pixels);
@@ -3115,11 +3164,24 @@ fn chain_peak_samples(steps: &[ChainMemStep], max: usize) -> Result<usize, Strin
         }
     }
     if peak > max {
-        return Err(format!(
-            "functionChain needs {peak} samples across kept step outputs, resampled bands and the current output, more than this computer's {max} samples: project or clip the inputs to a smaller grid first"
-        ));
+        return Err(Some(peak));
     }
     Ok(peak)
+}
+
+/// Computes the peak sample count held simultaneously by a function chain (live kept step outputs,
+/// resampled extra bands, `mode` resampling scratch and the current step's output), refusing past
+/// `max` samples with advice to project or clip first.
+#[cfg(test)]
+fn chain_peak_samples(steps: &[ChainMemStep], max: usize) -> Result<usize, String> {
+    chain_peak_eval(steps, max).map_err(|needed| match needed {
+        Some(peak) => format!(
+            "functionChain needs {peak} samples across kept step outputs, resampled bands and the current output, more than this computer's {max} samples: project or clip the inputs to a smaller grid first"
+        ),
+        None => format!(
+            "functionChain needs more than this computer's {max} samples across kept step outputs, resampled bands and the current output: project or clip the inputs to a smaller grid first"
+        ),
+    })
 }
 
 /// Which raster feeds one step of `raster.functionChain`: a map layer (index into `chain_layers`)
@@ -3462,16 +3524,25 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
         // Chains using named outputs, explicit inputs or multi-input bandMath check peak memory
         // across cached whole-file buffers, kept outputs, resampled extras and the current step
         // output before step 1; legacy chains keep their per-step admission rules.
-        if uses_chain_features {
+        let whole = if uses_chain_features {
             #[cfg(not(target_arch = "wasm32"))]
-            let whole = distinct_loaded_file_samples(
-                chain_layers
-                    .iter()
-                    .zip(&loaded_layers)
-                    .chain(planned.iter().zip(&loaded_targets).filter_map(|(st, read)| st.target.as_ref().zip(read.as_ref()))),
-            );
+            {
+                distinct_loaded_file_samples(
+                    chain_layers
+                        .iter()
+                        .zip(&loaded_layers)
+                        .chain(planned.iter().zip(&loaded_targets).filter_map(|(st, read)| st.target.as_ref().zip(read.as_ref()))),
+                )
+            }
             #[cfg(target_arch = "wasm32")]
-            let whole = 0usize;
+            {
+                0usize
+            }
+        } else {
+            0usize
+        };
+        let step_budget_limit = if uses_chain_features { chain_sample_limit() } else { rustgis_data::raster::max_samples() };
+        if uses_chain_features {
             let mut step_out_grids: Vec<GridMeta> = Vec::with_capacity(planned.len());
             let mut mem_steps: Vec<ChainMemStep> = Vec::with_capacity(planned.len());
             for (i, st) in planned.iter().enumerate() {
@@ -3503,10 +3574,10 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
                 step_out_grids.push(out_grid);
                 mem_steps.push(ChainMemStep { in_grid, out_grid, last_use: st.last_use, extras });
             }
-            let limit = chain_sample_limit();
-            if let Err(e) = chain_peak_samples(&mem_steps, limit.saturating_sub(whole)) {
+            let limit = step_budget_limit;
+            if let Err(needed) = chain_peak_eval(&mem_steps, limit.saturating_sub(whole)) {
                 if whole > 0 {
-                    let total = chain_peak_samples(&mem_steps, usize::MAX).ok().and_then(|peak| peak.checked_add(whole));
+                    let total = needed.and_then(|peak| peak.checked_add(whole));
                     return Err(match total {
                         Some(total) => format!(
                             "functionChain needs {total} samples across whole-read layers, kept step outputs, resampled bands and the current output, more than this computer's {limit} samples: project or clip the inputs to a smaller grid first"
@@ -3516,7 +3587,14 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
                         ),
                     });
                 }
-                return Err(e);
+                return Err(match needed {
+                    Some(peak) => format!(
+                        "functionChain needs {peak} samples across kept step outputs, resampled bands and the current output, more than this computer's {limit} samples: project or clip the inputs to a smaller grid first"
+                    ),
+                    None => format!(
+                        "functionChain needs more than this computer's {limit} samples across kept step outputs, resampled bands and the current output: project or clip the inputs to a smaller grid first"
+                    ),
+                });
             }
         }
 
@@ -3535,8 +3613,10 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
             };
             let live_samples: usize = step_outputs.iter().flatten().map(|r| (r.width as usize).saturating_mul(r.height as usize)).sum();
             let storage = match &st.bm_plan {
-                Some(plan) => load_band_math_extras(input, plan, &step_outputs, live_samples, &mut remaps)
-                    .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.func)))?,
+                Some(plan) => {
+                    load_band_math_extras(input, plan, &step_outputs, live_samples.saturating_add(whole), step_budget_limit, &mut remaps)
+                        .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.func)))?
+                }
                 None => Vec::new(),
             };
             let extras = collect_extra_bands(input, st.bm_plan.as_ref(), &storage);
@@ -4648,27 +4728,45 @@ fn resample_target_name(p: &Value) -> Result<Option<&str>, String> {
         Ok(None)
     }
 }
-/// Binds the actual primary raster, conditional resampling template, and any layers quoted in a
-/// `bandMath` expression.
+/// Binds the actual primary raster, conditional resampling template, and any raster layers quoted
+/// in a `bandMath` expression (using raster-only lookup, matching `band_math_plan`).
 fn function_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
-    let s = input;
-    let primary = super::imagery::raster_name(s.map(), p)?;
-    let mut names: Vec<String> = vec![primary.to_string()];
+    let map = input.map();
+    let map_id = map.instance_id();
+    let primary = super::imagery::raster_name(map, p)?;
+    let mut out = super::Inputs::named(map, [primary])?;
+    let push_layer = |out: &mut super::Inputs, id: u32| {
+        let key = (map_id, id);
+        if !out.layers.contains(&key) {
+            out.layers.push(key);
+        }
+    };
+    let push_future = |out: &mut super::Inputs, name: &str| {
+        if !out.future_layers.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            out.future_layers.push(name.to_string());
+        }
+    };
     if let Some(target) = resample_target_name(p)? {
-        names.push(target.to_string());
+        match map.layer_by_name(target) {
+            Some(l) => push_layer(&mut out, l.id),
+            None => push_future(&mut out, target),
+        }
     }
     if ps(p, "function") == Some("bandMath")
         && let Some(expr) = ps(p, "expression")
         && let Ok(refs) = rasterops::band_math_refs(expr)
     {
         for r in refs {
-            check_unique_quoted_raster_name(s.map(), &r.layer)?;
-            if !names.iter().any(|n| n.eq_ignore_ascii_case(&r.layer)) {
-                names.push(r.layer);
+            if r.layer.eq_ignore_ascii_case(primary) {
+                continue;
+            }
+            match unique_quoted_raster(map, &r.layer)? {
+                Some(l) => push_layer(&mut out, l.id),
+                None => push_future(&mut out, &r.layer),
             }
         }
     }
-    super::Inputs::named(s.map(), names.iter().map(String::as_str))
+    Ok(out)
 }
 /// Collects the primary raster and every layer each step reads by `input`, resample `target` or
 /// `bandMath` quoted reference (excluding earlier step `id`s) in step order, preserving resolved
@@ -4758,14 +4856,18 @@ fn chain_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inp
                     continue;
                 }
                 if legacy_chain
-                    && ((i > 0 && r.layer.eq_ignore_ascii_case(primary))
-                        || primary_held_name
-                            .is_some_and(|n| r.layer.eq_ignore_ascii_case(n) && (i > 0 || !n.eq_ignore_ascii_case(primary))))
+                    && (r.layer.eq_ignore_ascii_case(primary) || primary_held_name.is_some_and(|n| r.layer.eq_ignore_ascii_case(n)))
                 {
                     continue;
                 }
-                check_unique_quoted_raster_name(map, &r.layer).map_err(|e| ErrorCode::with_context(&e, format!("step {} ({f})", i + 1)))?;
-                push_named(&mut out, &r.layer);
+                match unique_quoted_raster(map, &r.layer).map_err(|e| ErrorCode::with_context(&e, format!("step {} ({f})", i + 1)))? {
+                    Some(l) => push_layer(&mut out, l.id),
+                    None => {
+                        if !out.future_layers.iter().any(|n| n.eq_ignore_ascii_case(&r.layer)) {
+                            out.future_layers.push(r.layer);
+                        }
+                    }
+                }
             }
         }
     }
@@ -4790,7 +4892,7 @@ fn suitability_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<supe
 
 #[cfg(test)]
 mod tests {
-    use super::{ChainMemStep, Crs, GridMeta, chain_peak_samples, metres_apart};
+    use super::{ChainMemStep, Crs, GridMeta, chain_peak_samples, metres_apart, mode_scratch_samples_for_workers};
     use rustgis_data::raster::GeoTransform;
 
     #[test]
@@ -4838,8 +4940,9 @@ mod tests {
         let err = chain_peak_samples(&independent, 9_999).unwrap_err();
         assert!(err.contains("10000") && err.contains("9999") && err.contains("project or clip"), "{err}");
 
-        // Mode resampling charges ~3× the source samples one target cell can cover, bounded by 3×
-        // the source size; non-mode (e.g. non-palette average) stays unchanged.
+        // Mode resampling charges per worker: (2 * bands + 1 + 10) = 13 samples per covered source
+        // pixel for a 1-band source (`values`, `weights`, `shown`, and `mode_of`'s frequency table),
+        // bounded by the source size; non-mode (e.g. non-palette average) stays unchanged.
         let coarse = GridMeta {
             width: 10,
             height: 10,
@@ -4857,14 +4960,95 @@ mod tests {
         // Non-mode resampling of 100×100 (1m) onto 10×10 (10m): peak = 100 * (1 kept + 1 out) = 200.
         let avg_step = vec![ChainMemStep { in_grid: coarse, out_grid: coarse, last_use: None, extras: vec![(g1, 1, false)] }];
         assert_eq!(chain_peak_samples(&avg_step, 200).unwrap(), 200);
-        // Mode resampling onto 10×10 (10m): one target cell covers 10×10 = 100 source pixels ->
-        // 300 scratch + 100 projected = 400 samples.
+        // Mode resampling onto 10×10 (10m), 1 worker (work < MIN_ROW_WORK): one target cell covers
+        // 10×10 = 100 source pixels -> 1300 scratch + 100 projected = 1400 samples.
         let mode_step = vec![ChainMemStep { in_grid: coarse, out_grid: coarse, last_use: None, extras: vec![(g1, 1, true)] }];
-        assert_eq!(chain_peak_samples(&mode_step, 400).unwrap(), 400);
-        assert!(chain_peak_samples(&mode_step, 399).is_err());
-        // Single 500m target cell covers more than the 100×100 (1m) source: bounded by 3× 10_000 = 30_000 + 1 = 30_001.
+        assert_eq!(chain_peak_samples(&mode_step, 1_400).unwrap(), 1_400);
+        assert!(chain_peak_samples(&mode_step, 1_399).is_err());
+        // Single 500m target cell covers more than the 100×100 (1m) source: bounded by 13× 10_000 =
+        // 130_000 scratch + 1 projected = 130_001.
         let bounded_step = vec![ChainMemStep { in_grid: huge_cell, out_grid: huge_cell, last_use: None, extras: vec![(g1, 1, true)] }];
-        assert_eq!(chain_peak_samples(&bounded_step, 30_001).unwrap(), 30_001);
-        assert!(chain_peak_samples(&bounded_step, 30_000).is_err());
+        assert_eq!(chain_peak_samples(&bounded_step, 130_001).unwrap(), 130_001);
+        assert!(chain_peak_samples(&bounded_step, 130_000).is_err());
+
+        // 6a. Disjoint same-CRS non-wrapping grids charge no mode scratch: a 7,000×7,000 1m raster
+        // and a one-cell grid wholly east of it only needs the projected sample + output (2 samples).
+        let big_src = GridMeta {
+            width: 7_000,
+            height: 7_000,
+            transform: GeoTransform { origin_x: 0.0, origin_y: 7_000.0, pixel_width: 1.0, pixel_height: -1.0 },
+            crs: Crs::Epsg(32628),
+            bands: 1,
+        };
+        let east_cell = GridMeta {
+            width: 1,
+            height: 1,
+            transform: GeoTransform { origin_x: 8_000.0, origin_y: 7_000.0, pixel_width: 7_000.0, pixel_height: -7_000.0 },
+            crs: Crs::Epsg(32628),
+            bands: 1,
+        };
+        let disjoint_step =
+            vec![ChainMemStep { in_grid: east_cell, out_grid: east_cell, last_use: None, extras: vec![(big_src, 1, true)] }];
+        assert_eq!(chain_peak_samples(&disjoint_step, 2).unwrap(), 2);
+
+        // 6b. Cross-CRS near the North Pole: a global 0.5° geographic raster projected onto a 50 km
+        // EPSG:3413 cell near the pole spans hundreds of longitude columns in source pixels (the old
+        // equatorial ground-size ratio would have underestimated it as 1 pixel).
+        let global_geo = GridMeta {
+            width: 720,
+            height: 360,
+            transform: GeoTransform { origin_x: -180.0, origin_y: 90.0, pixel_width: 0.5, pixel_height: -0.5 },
+            crs: Crs::LonLat,
+            bands: 1,
+        };
+        let polar_cell = GridMeta {
+            width: 1,
+            height: 1,
+            transform: GeoTransform { origin_x: 10_000.0, origin_y: 60_000.0, pixel_width: 50_000.0, pixel_height: -50_000.0 },
+            crs: Crs::Epsg(3413),
+            bands: 1,
+        };
+        let (polar_scratch, _) = mode_scratch_samples_for_workers(global_geo, polar_cell, 1, usize::MAX).unwrap();
+        // Corners span > 70° of longitude (> 140 source columns) -> far above 13 samples (1 pixel).
+        assert!(polar_scratch >= 140 * 13, "expected polar corner footprint, got {polar_scratch}");
+        let polar_step =
+            vec![ChainMemStep { in_grid: polar_cell, out_grid: polar_cell, last_use: None, extras: vec![(global_geo, 1, true)] }];
+        assert!(chain_peak_samples(&polar_step, 500).is_err());
+
+        // Cross-CRS with no conservative bound available (unsupported EPSG code) refuses rather than
+        // underestimating.
+        let bad_crs = GridMeta { crs: Crs::Epsg(9999), ..coarse };
+        assert!(mode_scratch_samples_for_workers(global_geo, bad_crs, 1, usize::MAX).is_none());
+        let bad_step = vec![ChainMemStep { in_grid: bad_crs, out_grid: bad_crs, last_use: None, extras: vec![(global_geo, 1, true)] }];
+        assert!(chain_peak_samples(&bad_step, usize::MAX).is_err());
+
+        // 6c. Multi-worker scaling: charges scratch × workers when the budget allows, caps workers
+        // down to 1 when only 1 worker fits, and still refuses below 1 worker's scratch.
+        // 100×100 (1m) -> 10×10 (10m) has per_worker = 1300 samples.
+        assert_eq!(mode_scratch_samples_for_workers(g1, coarse, 4, 10_000), Some((5_200, Some(4))));
+        assert_eq!(mode_scratch_samples_for_workers(g1, coarse, 4, 3_000), Some((2_600, Some(2))));
+        assert_eq!(mode_scratch_samples_for_workers(g1, coarse, 4, 1_300), Some((1_300, Some(1))));
+        assert_eq!(mode_scratch_samples_for_workers(g1, coarse, 4, 1_299), Some((1_300, Some(1))));
+
+        // End-to-end `chain_peak_samples` on a grid large enough to run multiple workers
+        // (`500×500` -> `10×10`, work = 500,200 >= MIN_ROW_WORK, per_worker = 2,500 * 13 = 32,500):
+        // 1 worker fits at 32,600 (32,500 + 100), and 32,599 refuses.
+        let big_src_mw = GridMeta {
+            width: 500,
+            height: 500,
+            transform: GeoTransform { origin_x: 0.0, origin_y: 500.0, pixel_width: 1.0, pixel_height: -1.0 },
+            crs: Crs::Epsg(32628),
+            bands: 1,
+        };
+        let dst_mw = GridMeta {
+            width: 10,
+            height: 10,
+            transform: GeoTransform { origin_x: 0.0, origin_y: 500.0, pixel_width: 50.0, pixel_height: -50.0 },
+            crs: Crs::Epsg(32628),
+            bands: 1,
+        };
+        let mw_step = vec![ChainMemStep { in_grid: dst_mw, out_grid: dst_mw, last_use: None, extras: vec![(big_src_mw, 1, true)] }];
+        assert_eq!(chain_peak_samples(&mw_step, 32_600).unwrap(), 32_600);
+        assert!(chain_peak_samples(&mw_step, 32_599).is_err());
     }
 }
