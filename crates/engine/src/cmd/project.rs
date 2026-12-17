@@ -35,6 +35,9 @@ pub fn commands() -> Vec<C> {
             .view()
             .params(r#"{"tool": "explore"|"select"|"selectPolygon"|"selectLasso"|"selectRadius"|"zoomIn"|"measure"|"measureArea"|"createPoint"|"createLine"|"createPolygon"|"editVertices"|"rotatedBox"|"circle"|"cutPolygon"|"reshape"|"graphicPoint"|"graphicText"|"graphicLine"|"graphicCurve"|"graphicFreehand"|"graphicPolygon"|"graphicLasso"|"graphicRectangle"|"graphicCircle"|"graphicEllipse"|"graphicPicture"}"#),
         C::new("info.project", "Project Info", "Project", info).inputs(super::tiles::listing_inputs).roles(&[]).effects(crate::policy::Effects::NONE).view().params(r#"{"nameFilter"?: string, "includeFields"?: bool}"#),
+        C::new("project.needsAttention", "Needs Attention", "Project", needs_attention).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
+            r#"{} → [{kind, map, subject, count, status, cause, action, guide, details: {errorCode, path, error}, actions: [{cmd, params}]}] (what needs attention in the project: missing or unreadable layer sources). kind is the row's stable identity ("source-unreadable"), not an error code: with map and subject it keys the row (a duplicated map keeps its layer ids), and it stays the same when the cause changes. cause is one plain sentence. action says what to do: the error code's advice when the cause has a code, otherwise the kind's; guide is the URL of the user guide entry for that advice. details.errorCode is the cause's error code (see rustgis-cli explain), null when the error has none; details.path is the source path; details.error is the reader's message, null when the error code already says it. Layer subjects are {kind: "layer", id}. Activate the named map before running an action; actions is empty when an earlier map has the same name, until one of them is renamed. Supply a replacement path to run layer.repairSource."#,
+        ),
         C::new("info.commands", "List Commands", "Help", list).roles(&[]).effects(crate::policy::Effects::NONE).view(),
         // The session log (#797): read, written out, emptied, turned on or off. It sits outside
         // the project, so none of these changes the project or takes an undo step.
@@ -47,6 +50,11 @@ pub fn commands() -> Vec<C> {
         C::new("project.clearLog", "Clear Session Log", "Project", clear_log).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved)).view(),
         C::new("project.logCommands", "Log Commands", "Project", log_commands).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved)).view().params(r#"{"on"?: bool (default: turn it the other way)}"#),
     ]
+}
+
+/// `project.needsAttention` is cheap on the UI thread: it inspects layer metadata and does no I/O.
+fn needs_attention(s: &mut Session, _: &Value) -> CmdResult {
+    Ok(Value::Array(crate::attention::sources(&s.project).map(|source| source.row()).collect()))
 }
 
 /// `project.log`: the log's entries that match, newest last.
@@ -134,12 +142,13 @@ fn export_log(s: &mut Session, p: &Value) -> CmdResult {
     let answer = |path: &str| json!({"path": path, "entries": n, "format": format});
     if s.downloads_files() {
         return super::exports::download_command(s, "project.exportLog", p, |s, out| {
-            let bytes = out.file(|w| s.log.write(w, format == "csv").map_err(|e| format!("{}: {e}", out.path)))?;
+            let bytes = out.file(|w| s.log.write(w, format == "csv").map_err(|e| super::exports::io_error(&e, out.path)))?;
             let path = out.path;
             Ok(super::exports::Made { done: Some(said(path)), ..super::exports::Made::new(bytes, answer(path)) })
         });
     }
-    rustgis_data::io::write_atomic_with(&path, |w| s.log.write(w, format == "csv")).map_err(|e| format!("{}: {e}", path.display()))?;
+    rustgis_data::io::write_atomic_with(&path, |w| s.log.write(w, format == "csv"))
+        .map_err(|e: std::io::Error| super::exports::io_error(&e, path.display()))?;
     let path = path.display().to_string();
     s.notify_written(said(&path));
     Ok(answer(&path))
@@ -435,7 +444,9 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let in_steps = {
+    let (in_steps, mut unread_rasters) = {
+        // Counted with the rasters the project's read couldn't read, for one notice (said below).
+        let mut unread = std::mem::take(&mut p.unread_rasters);
         // A task's, a notebook's, a script's or a plugin's next step, or an agent's next call (the
         // Assistant's, an MCP client's), may read its rasters, and no frame lands them before it:
         // read here, waited for, as before #4383. Only the user's own open shows first.
@@ -447,10 +458,13 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
                     && let Err(e) = rl.reload()
                 {
                     log::warn!("{}: {e}", layer.name);
+                    if !rl.reads_off_window() {
+                        unread.add(1, &layer.name);
+                    }
                 }
             }
         }
-        in_steps
+        (in_steps, unread)
     };
     #[cfg(not(target_arch = "wasm32"))]
     let (deferred_point_clouds, deferred_databases, deferred_rasters) = {
@@ -536,9 +550,16 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
                 }
                 if let Err(e) = rl.begin_reload() {
                     log::warn!("{}: {e}", layer.name);
+                    if !rl.reads_off_window() {
+                        unread_rasters.add(1, &layer.name);
+                    }
                 }
             }
         });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(notice) = unread_rasters.raster_read_warning() {
+        s.say_read(notice);
     }
     s.active_layer = s.map().layers.first().map(|l| l.id);
     s.table_layer = None;
@@ -577,6 +598,7 @@ fn say_opened_raster_losses(s: &mut Session) {
 
 fn repair_and_report_opened_views(s: &mut Session, report_views: bool) {
     say_conversion_fallbacks(s);
+    clamp_opened_terrain_exaggeration(s, 0..s.project.maps.len());
     drop_invalid_terrain_blocks(s);
     if report_views {
         say_terrain_blocks(s);
@@ -592,6 +614,41 @@ fn say_project_read_notices(s: &mut Session) {
         s.say_read(notice);
     }
     s.say_unread_styles();
+}
+
+/// A terrain saved with an exaggeration outside what it takes (a hand edit, a script) in the
+/// project's maps `range` is drawn at the nearest limit, and the map holds what is drawn, so the
+/// exports agree with the picture (#4561): as a project opens ([`reset`]) and as maps are imported
+/// (`map.import`). Said as `map.terrain` says it, but as a loss (`changed.repaired`: the file's value is replaced, which `--strict`, Python and MCP see), and once, counted, for several maps. The field
+/// bring-back reads a package's layers only, not its map's terrain.
+pub(crate) fn clamp_opened_terrain_exaggeration(s: &mut Session, range: std::ops::Range<usize>) {
+    use rustgis_data::loss::LossCode;
+    use rustgis_map::view::{MAX_EXAGGERATION, drawn_exaggeration};
+    let mut clamped: Vec<(String, f64, f64)> = Vec::new();
+    for m in s.project.maps.get_mut(range).unwrap_or_default() {
+        let Some(t) = m.view.terrain.as_mut() else { continue };
+        let drawn = drawn_exaggeration(t.exaggeration);
+        if t.exaggeration.is_finite() && t.exaggeration != drawn {
+            clamped.push((m.name.clone(), t.exaggeration, drawn));
+        }
+        // A value that is no number is set to 1, as the terrain draws it, without a word: the
+        // project text can't hold one (serde_json refuses 1e400), so no file reaches this.
+        t.exaggeration = drawn;
+    }
+    match clamped.as_slice() {
+        [] => {}
+        [(_, asked, drawn)] => s.notify_loss(LossCode::ChangedRepaired, super::view::exaggeration_clamped(*asked, *drawn)),
+        _ => {
+            let maps = NoticeText::list_capped(clamped.iter().map(|(map, asked, _)| format!("{map} ({asked})").into()).collect());
+            s.notify_loss(
+                LossCode::ChangedRepaired,
+                NoticeText::format(
+                    "Terrain: {count} maps have an exaggeration outside 0 to {max}, so each is drawn at the nearest limit: {maps}",
+                    [("count", clamped.len().to_string().into()), ("max", MAX_EXAGGERATION.to_string().into()), ("maps", maps)],
+                ),
+            );
+        }
+    }
 }
 
 fn drop_invalid_terrain_blocks(s: &mut Session) {
@@ -1238,7 +1295,7 @@ pub fn recovery_base_in(text: &str, package: bool, dir: Option<&std::path::Path>
 fn write_work(s: &Session, p: &Value, rename: bool) -> Result<super::exports::Work, String> {
     let path = if rename { PathBuf::from(ps(p, "path").ok_or("path is required")?) } else { save_path(s, p)? };
     let path = project_path(path)?;
-    let destination = std::path::absolute(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let destination = std::path::absolute(&path).map_err(|error| super::exports::io_error(&error, path.display()))?;
     let construction_notes = s.construction_output_notes()?;
     let mut project = s.project.clone();
     // The file holds the name Save As gives the project; the project takes it once written.
@@ -1447,9 +1504,13 @@ fn coordinate_system(s: &mut Session, p: &Value) -> CmdResult {
         Some(Value::Null) => None,
         Some(Value::String(t)) if t.trim().is_empty() => None,
         Some(Value::String(t)) => {
-            Some(rustgis_data::raster::Crs::parse(super::within("crs", "a coordinate system", t, 64 * 1024)?.as_str())?)
+            Some(rustgis_data::raster::Crs::parse_coded(super::within("crs", "a coordinate system", t, 64 * 1024)?.as_str())?)
         }
-        Some(_) => return Err("crs is a coordinate system's code, WKT or PROJ string, or null".into()),
+        Some(_) => {
+            return Err(
+                rustgis_data::error::ErrorCode::InvalidParameter.message("crs is a coordinate system's code, WKT or PROJ string, or null")
+            );
+        }
     };
     let from_first = match from_first {
         None => s.project.crs_from_first_layer,

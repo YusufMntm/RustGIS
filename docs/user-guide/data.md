@@ -52,6 +52,11 @@ A DXF drawing opens **Import DXF** when it is picked, dropped or double-clicked:
 coordinate system the drawing's coordinates are in (the map's, to start with; blank keeps them as
 they are) and whether its blocks (图块) are drawn. Drawings dropped together ask one after the
 other, so each keeps its own answers.
+
+If two files in a ZIP match the same Shapefile component, RustGIS stops the whole import.
+Give each Shapefile a distinct name, rename its sidecars to match and zip the files again.
+You can also put each set in a separate folder.
+
 A KML, KMZ, GPX, OpenStreetMap, DXF, LandXML or GeoRSS file, a zip of Shapefiles or a File
 Geodatabase that RustGIS reads itself, with layers of several geometry types, adds its polygons
 first and its points last, so its points are drawn on top, and a KML's ground overlays go under
@@ -125,9 +130,11 @@ that file is added by itself, from the folder the package was unpacked to; one b
 file itself (`Chile.qml` beside `Chile.ppkx`) is applied to every layer the package adds, read as
 Add Data reads one beside any file. Data the package holds outside those folders, or in folders nested
 too deep or that can't be read, is counted and said too (`dropped.package-data`), as are its text files (`.txt`, `.dat`) and
-an `.xml` that isn't a dataset's metadata: a text file may be a table or notes, which can't be told
-apart surely, so it isn't guessed. Add one by itself with `"layer"` and its path in the package
-(`p30/stations.txt`). The browser has no folder to unpack to,
+an `.xml` that is neither a dataset's metadata nor a CityGML model: a text file may be a table or
+notes, which can't be told apart surely, so it isn't guessed. Add one by itself with `"layer"` and
+its path in the package (`p30/stations.txt`). A CityGML model named `.xml` is told by its root
+(read from the start of the file, not its name), and is listed and added like any other dataset, picked
+by its path (`p30/city.xml`). The browser has no folder to unpack to,
 and can't open a `.gdb` folder either: open the package in the desktop app, or convert its data
 to a format the browser reads (such as a GeoPackage) and add that.
 
