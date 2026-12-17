@@ -610,7 +610,10 @@ pub fn mode_max_covered_pixels(src_w: u32, src_h: u32, src_t: GeoTransform, src_
             if !ratio.is_finite() {
                 return None;
             }
-            let n = ratio.ceil();
+            // A cell of width `ratio` source pixels can include `floor(ratio) + 1` pixel centres
+            // when its edges fall on half-integers, and `ceil(ratio) + 1` when `d / s` rounds down
+            // on decimal grids (for example `0.3 / 0.1 = 2.9999999999999996`).
+            let n = ratio.ceil() + 1.0;
             Some(if n >= limit as f64 { limit } else { (n as usize).clamp(1, limit) })
         };
         let cols = span(dst.cell_x, src_t.pixel_width.abs(), w)?.min(ov_cols);
@@ -2307,5 +2310,18 @@ mod tests {
         let at_eight = |x: f64, y: f64| if x == 180.0 { Some((8.25, (90.0 - y) / 90.0)) } else { folded(x, y) };
         // Columns 0 to 3: (1 + 100 + 100 + 100) / 4.
         assert_eq!(one_cell(&r, 180.0, 360.0, false, &at_eight), Some(75.25));
+    }
+
+    #[test]
+    fn mode_max_covered_pixels_does_not_undercount_decimal_grids_or_half_integer_edges() {
+        let src_t = GeoTransform { origin_x: 0.0, origin_y: 0.0, pixel_width: 0.1, pixel_height: -0.1 };
+        let utm = Crs::Epsg(32628);
+        // Decimal grid where right edge rounds past a pixel centre (21.5): spans 3 columns × 2 rows = 6 pixels.
+        let dst_two = Grid { crs: utm, min_x: 1.950_000_000_000_000_2, max_y: 0.0, cell_x: 0.2, cell_y: 0.2, width: 1, height: 1 };
+        assert!(mode_max_covered_pixels(100, 100, src_t, utm, &dst_two).unwrap() >= 6);
+        // `0.3 / 0.1 == 2.9999999999999996` in f64: a cell aligned to half-integers spans 4 × 4 = 16 centres
+        // (`1.05 / 0.1 == 10.5`, `(1.05 + 0.3) / 0.1 == 13.5`).
+        let dst_three = Grid { crs: utm, min_x: 1.05, max_y: -1.05, cell_x: 0.3, cell_y: 0.3, width: 1, height: 1 };
+        assert!(mode_max_covered_pixels(100, 100, src_t, utm, &dst_three).unwrap() >= 16);
     }
 }

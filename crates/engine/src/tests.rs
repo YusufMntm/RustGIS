@@ -49593,7 +49593,7 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
             }),
         )
         .unwrap_err();
-    assert!(err.contains("54") && err.contains("10") && err.contains("project or clip"), "{err}");
+    assert!(err.contains("128") && err.contains("10") && err.contains("project or clip"), "{err}");
     let err = s
         .run(
             "raster.functionChain",
@@ -49604,12 +49604,12 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
             }),
         )
         .unwrap_err();
-    assert!(err.contains("54") && err.contains("10") && err.contains("project or clip"), "{err}");
+    assert!(err.contains("128") && err.contains("10") && err.contains("project or clip"), "{err}");
 
     // Distinct-value mode fixture (every covered pixel in each target cell is distinct, exercising
-    // the frequency table's worst-case distinct entry count): refused at 53, succeeds at 54 with
+    // the frequency table's worst-case distinct entry count): refused at 127, succeeds at 128 with
     // GDAL's first-to-reach-max tie rule (`[2 + 11, 1 + 21] = [13, 22]`).
-    crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(53)));
+    crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(127)));
     let err = s
         .run(
             "raster.functionChain",
@@ -49620,8 +49620,8 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
             }),
         )
         .unwrap_err();
-    assert!(err.contains("54") && err.contains("53") && err.contains("project or clip"), "{err}");
-    crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(54)));
+    assert!(err.contains("128") && err.contains("127") && err.contains("project or clip"), "{err}");
+    crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(128)));
     let res = s
         .run(
             "raster.functionChain",
@@ -49990,6 +49990,16 @@ fn function_chain_refuses_quoted_layer_replaced_after_binding() {
     assert!(s.map().layer_by_name("replaced_fn_id_out").is_none());
 
     // Without replacement, the same approved scripts run normally.
+    let ok_fn_name_script =
+        "raster.function {\"layer\":\"dem\",\"function\":\"bandMath\",\"expression\":\"b1 + 'cover'\",\"name\":\"bound_fn_name_ok\"}";
+    let ok_fn_name_call = Call::command("script.run", json!({"script": ok_fn_name_script}));
+    let Outcome::NeedsApproval(pending) = s.review(&scope, &ok_fn_name_call) else {
+        panic!("script.run must ask for approval");
+    };
+    s.run_permitted(scope.clone(), pending.allow(), &ok_fn_name_call).unwrap();
+    let ok_fn_name_layer = s.map().layer_by_name("bound_fn_name_ok").unwrap().raster.as_ref().unwrap().data.as_ref().unwrap();
+    assert_eq!(ok_fn_name_layer.bands[0].data, vec![12.0; 4]);
+
     let ok_fn_script = format!(
         "raster.function {{\"layer\":{cover_id},\"function\":\"bandMath\",\"expression\":\"b1 + 'cover'\",\"name\":\"bound_fn_ok\"}}"
     );

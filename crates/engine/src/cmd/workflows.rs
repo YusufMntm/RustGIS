@@ -2673,6 +2673,9 @@ fn load_band_math_extras(
     let mut mode_workers: Vec<Option<usize>> = vec![None; loaded.len()];
     let any_resampled = loaded.iter().any(|(_, _, _, _, same)| !*same);
     if any_resampled {
+        // The limit falls as reads are held: take the live limit after extras are read,
+        // keeping the caller's bound as a ceiling (for chain overrides and tests).
+        let max = max.min(rustgis_data::raster::max_samples());
         let (w, h) = (src.width as usize, src.height as usize);
         let out_pixels = w.checked_mul(h).ok_or_else(|| format!("not enough memory for a {w} × {h} raster"))?;
         let src_grid = GridMeta::of(src);
@@ -2711,11 +2714,19 @@ fn load_band_math_extras(
         }
         // Final evaluation holds all kept resampled bands plus the output band.
         bump(&mut step_peak, kept_bands.checked_add(1).and_then(|b| out_pixels.checked_mul(b)));
-        if step_peak.and_then(|n| n.checked_add(budget_used)).is_none_or(|n| n > max) {
-            return Err(format!(
-                "bandMath needs {} × {} cells across {kept_bands} resampled band(s) plus the output, more than this computer's {max} samples: project or clip the inputs to a smaller grid first",
-                src.width, src.height
-            ));
+        match step_peak.and_then(|n| n.checked_add(budget_used)) {
+            Some(total) if total <= max => {}
+            Some(_) => {
+                return Err(format!(
+                    "bandMath needs {} × {} cells across {kept_bands} resampled band(s) plus the output, more than this computer's {max} samples: project or clip the inputs to a smaller grid first",
+                    src.width, src.height
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "bandMath needs more than this computer's {max} samples (resampling scratch could not be bounded): project or clip the inputs to a smaller grid first"
+                ));
+            }
         }
         src.require_coordinates_coded()?;
     }
@@ -3043,10 +3054,10 @@ impl GridMeta {
 }
 
 /// Per-distinct-value sample equivalent (in 4-byte `f32` samples) for `warp::mode_of`'s
-/// `HashMap<u32, usize>` frequency table: `(u32, usize)` is 16 bytes plus 1 control byte per
-/// bucket, and hashbrown's power-of-two table allocates up to ~2.29× buckets at 7/8 load
-/// (~39 bytes/entry <= 10 `f32` samples).
-const MODE_TABLE_SAMPLES_PER_VALUE: usize = 10;
+/// `HashMap<u32, usize>` frequency table during growth: `(u32, usize)` is 16 bytes plus 1 control
+/// byte per bucket, and while doubling at 7/8 load both the old and new tables exist (~3.43×
+/// buckets/entry, ~58.3 bytes/entry <= 15 `f32` samples).
+const MODE_TABLE_SAMPLES_PER_VALUE: usize = 15;
 
 /// Estimates the scratch samples (`values` and `weights` across all bands, plus one band's `shown`
 /// list and `mode_of`'s frequency table of up to the covered cell's values) that `mode` resampling
@@ -3082,7 +3093,9 @@ fn mode_scratch_samples_for_workers(
     if covered_pixels == 0 {
         return Some((0, None));
     }
-    let per_pixel = src.bands.checked_mul(2)?.checked_add(1)?.checked_add(MODE_TABLE_SAMPLES_PER_VALUE)?;
+    // Charge 2× capacity per growable `Vec<f32>` (`values` and `weights` per band, plus `shown`)
+    // alongside the frequency table's growth peak.
+    let per_pixel = src.bands.checked_mul(4)?.checked_add(2)?.checked_add(MODE_TABLE_SAMPLES_PER_VALUE)?;
     let per_worker = covered_pixels.checked_mul(per_pixel)?;
     let workers = (available_for_scratch / per_worker).clamp(1, default_workers.max(1));
     let total = per_worker.checked_mul(workers)?;
@@ -3619,7 +3632,8 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
             let live_samples: usize = step_outputs.iter().flatten().map(|r| (r.width as usize).saturating_mul(r.height as usize)).sum();
             let storage = match &st.bm_plan {
                 Some(plan) => {
-                    load_band_math_extras(input, plan, &step_outputs, live_samples.saturating_add(whole), step_budget_limit, &mut remaps)
+                    let step_limit = if uses_chain_features { step_budget_limit } else { rustgis_data::raster::max_samples() };
+                    load_band_math_extras(input, plan, &step_outputs, live_samples.saturating_add(whole), step_limit, &mut remaps)
                         .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.func)))?
                 }
                 None => Vec::new(),
@@ -5011,9 +5025,10 @@ mod tests {
         let err = chain_peak_samples(&independent, 9_999).unwrap_err();
         assert!(err.contains("10000") && err.contains("9999") && err.contains("project or clip"), "{err}");
 
-        // Mode resampling charges per worker: (2 * bands + 1 + 10) = 13 samples per covered source
-        // pixel for a 1-band source (`values`, `weights`, `shown`, and `mode_of`'s frequency table),
-        // bounded by the source size; non-mode (e.g. non-palette average) stays unchanged.
+        // Mode resampling charges per worker: (4 * bands + 2 + 15) = 21 samples per covered source
+        // pixel for a 1-band source (`values`, `weights`, `shown` with doubling capacity, and
+        // `mode_of`'s frequency table during growth), bounded by the source size; non-mode (e.g.
+        // non-palette average) stays unchanged.
         let coarse = GridMeta {
             width: 10,
             height: 10,
@@ -5031,16 +5046,16 @@ mod tests {
         // Non-mode resampling of 100×100 (1m) onto 10×10 (10m): peak = 100 * (1 kept + 1 out) = 200.
         let avg_step = vec![ChainMemStep { in_grid: coarse, out_grid: coarse, last_use: None, extras: vec![(g1, 1, false)] }];
         assert_eq!(chain_peak_samples(&avg_step, 200).unwrap(), 200);
-        // Mode resampling onto 10×10 (10m), 1 worker (work < MIN_ROW_WORK): one target cell covers
-        // 10×10 = 100 source pixels -> 1300 scratch + 100 projected = 1400 samples.
+        // Mode resampling onto 10×10 (10m), 1 worker (work < MIN_ROW_WORK): one target cell can
+        // cover up to 11×11 = 121 source pixel centres -> 2541 scratch + 100 projected = 2641.
         let mode_step = vec![ChainMemStep { in_grid: coarse, out_grid: coarse, last_use: None, extras: vec![(g1, 1, true)] }];
-        assert_eq!(chain_peak_samples(&mode_step, 1_400).unwrap(), 1_400);
-        assert!(chain_peak_samples(&mode_step, 1_399).is_err());
-        // Single 500m target cell covers more than the 100×100 (1m) source: bounded by 13× 10_000 =
-        // 130_000 scratch + 1 projected = 130_001.
+        assert_eq!(chain_peak_samples(&mode_step, 2_641).unwrap(), 2_641);
+        assert!(chain_peak_samples(&mode_step, 2_640).is_err());
+        // Single 500m target cell covers more than the 100×100 (1m) source: bounded by 21× 10_000 =
+        // 210_000 scratch + 1 projected = 210_001.
         let bounded_step = vec![ChainMemStep { in_grid: huge_cell, out_grid: huge_cell, last_use: None, extras: vec![(g1, 1, true)] }];
-        assert_eq!(chain_peak_samples(&bounded_step, 130_001).unwrap(), 130_001);
-        assert!(chain_peak_samples(&bounded_step, 130_000).is_err());
+        assert_eq!(chain_peak_samples(&bounded_step, 210_001).unwrap(), 210_001);
+        assert!(chain_peak_samples(&bounded_step, 210_000).is_err());
 
         // 6a. Disjoint same-CRS non-wrapping grids charge no mode scratch: a 7,000×7,000 1m raster
         // and a one-cell grid wholly east of it only needs the projected sample + output (2 samples).
@@ -5080,8 +5095,8 @@ mod tests {
             bands: 1,
         };
         let (polar_scratch, _) = mode_scratch_samples_for_workers(global_geo, polar_cell, 1, usize::MAX).unwrap();
-        // Corners span > 70° of longitude (> 140 source columns) -> far above 13 samples (1 pixel).
-        assert!(polar_scratch >= 140 * 13, "expected polar corner footprint, got {polar_scratch}");
+        // Corners span > 70° of longitude (> 140 source columns) -> far above 21 samples (1 pixel).
+        assert!(polar_scratch >= 140 * 21, "expected polar corner footprint, got {polar_scratch}");
         let polar_step =
             vec![ChainMemStep { in_grid: polar_cell, out_grid: polar_cell, last_use: None, extras: vec![(global_geo, 1, true)] }];
         assert!(chain_peak_samples(&polar_step, 500).is_err());
@@ -5095,15 +5110,15 @@ mod tests {
 
         // 6c. Multi-worker scaling: charges scratch × workers when the budget allows, caps workers
         // down to 1 when only 1 worker fits, and still refuses below 1 worker's scratch.
-        // 100×100 (1m) -> 10×10 (10m) has per_worker = 1300 samples.
-        assert_eq!(mode_scratch_samples_for_workers(g1, coarse, 4, 10_000), Some((5_200, Some(4))));
-        assert_eq!(mode_scratch_samples_for_workers(g1, coarse, 4, 3_000), Some((2_600, Some(2))));
-        assert_eq!(mode_scratch_samples_for_workers(g1, coarse, 4, 1_300), Some((1_300, Some(1))));
-        assert_eq!(mode_scratch_samples_for_workers(g1, coarse, 4, 1_299), Some((1_300, Some(1))));
+        // 100×100 (1m) -> 10×10 (10m) has per_worker = 121 * 21 = 2541 samples.
+        assert_eq!(mode_scratch_samples_for_workers(g1, coarse, 4, 20_000), Some((10_164, Some(4))));
+        assert_eq!(mode_scratch_samples_for_workers(g1, coarse, 4, 6_000), Some((5_082, Some(2))));
+        assert_eq!(mode_scratch_samples_for_workers(g1, coarse, 4, 2_541), Some((2_541, Some(1))));
+        assert_eq!(mode_scratch_samples_for_workers(g1, coarse, 4, 2_540), Some((2_541, Some(1))));
 
         // End-to-end `chain_peak_samples` on a grid large enough to run multiple workers
-        // (`500×500` -> `10×10`, work = 500,200 >= MIN_ROW_WORK, per_worker = 2,500 * 13 = 32,500):
-        // 1 worker fits at 32,600 (32,500 + 100), and 32,599 refuses.
+        // (`500×500` -> `10×10`, work = 500,200 >= MIN_ROW_WORK, per_worker = 51*51 * 21 = 54,621):
+        // 1 worker fits at 54,721 (54,621 + 100), and 54,720 refuses.
         let big_src_mw = GridMeta {
             width: 500,
             height: 500,
@@ -5119,7 +5134,7 @@ mod tests {
             bands: 1,
         };
         let mw_step = vec![ChainMemStep { in_grid: dst_mw, out_grid: dst_mw, last_use: None, extras: vec![(big_src_mw, 1, true)] }];
-        assert_eq!(chain_peak_samples(&mw_step, 32_600).unwrap(), 32_600);
-        assert!(chain_peak_samples(&mw_step, 32_599).is_err());
+        assert_eq!(chain_peak_samples(&mw_step, 54_721).unwrap(), 54_721);
+        assert!(chain_peak_samples(&mw_step, 54_720).is_err());
     }
 }
