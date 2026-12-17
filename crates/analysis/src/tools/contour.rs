@@ -23,15 +23,15 @@
 //! with four values (a border with the squares on its left) that lie inside the band, which meet the
 //! segments at the very edge crossings they end at. Shells: everything at or above each level `lo`
 //! (a band with no upper level), built from the segments at `lo` and the pieces of the border at or
-//! above `lo`. The
-//! pieces are followed into closed rings (where several leave one vertex, a cell exactly at a level,
-//! the one that turns most to the left, by the pieces' real directions, goes on, so two interiors
-//! that meet there stay two rings), which are cut where they pass a point twice, so every ring is
-//! simple (a hole touching its outer ring at a point is a hole and a ring, never one ring through
-//! the point twice), told apart as outer rings and holes by their direction and nested by what
-//! contains what. When a polygon mask is given, it is reprojected to the raster's coordinate system
-//! and the contoured lines, bands or shells are clipped to it; any part of the mask past the squares
-//! that have four values is reported with [`LossCode::DroppedMaskCoverage`].
+//! above `lo`. The pieces are followed into closed rings (where several leave one vertex, a cell
+//! exactly at a level, the one that turns most to the left, by the pieces' real directions, goes
+//! on, so two interiors that meet there stay two rings), which are cut where they pass a point
+//! twice, so every ring is simple (a hole touching its outer ring at a point is a hole and a ring,
+//! never one ring through the point twice), told apart as outer rings and holes by their direction
+//! and nested by what contains what. When a polygon mask is given, it is reprojected to the
+//! raster's coordinate system and the contoured lines, bands or shells are clipped to it; any part
+//! of the mask past the squares that have four values is reported with
+//! [`LossCode::DroppedMaskCoverage`].
 use super::*;
 use rustgis_data::loss::{LossCode, LossMessage};
 use rustgis_data::raster::Raster;
@@ -614,17 +614,11 @@ fn line_points(s: &Surface<'_>, keys: &[u64], level: f64) -> Option<Vec<Coord>> 
     (distinct >= if closed { 3 } else { 2 }).then_some(pts)
 }
 
-/// Refuses a Lines run whose allocated segment slots (at their own size, as [`write_lines`] charges
-/// them), and the index that joins those of its biggest level into lines ([`LINE_ASSEMBLY_BYTES`]
-/// for each), would hold more than the bytes of `cap` records: before the index is built, with the
-/// same way out as the march gives. It is [`write_lines`]'s check of that level before any line is
-/// written, so a run it refuses would be refused there too. A run of many levels that each fit is
-/// fine.
-#[cfg(test)]
-fn lines_within(segs: &[Vec<(u64, u64)>], cap: usize, name: &str) -> Result<(), String> {
-    lines_within_budget(segs, cap, LINE_RECORD_BYTES, 0, name)
-}
-
+/// Refuses a Lines run whose allocated segment slots (at their own size, as
+/// [`write_lines_with_mask`] charges them), any prepared mask storage (`extra_bytes`), and the
+/// index that joins the biggest level's segments into lines ([`LINE_ASSEMBLY_BYTES`] for each),
+/// would hold more than the bytes of `cap` records: before the index is built, with the same way
+/// out as the march gives. A run of many levels that each fit is fine.
 fn lines_within_budget(segs: &[Vec<(u64, u64)>], cap: usize, record_bytes: u64, extra_bytes: u64, name: &str) -> Result<(), String> {
     let held = segs.iter().map(|v| (v.capacity() as u64).saturating_mul(size_of::<(u64, u64)>() as u64)).fold(0u64, u64::saturating_add);
     let biggest = segs.iter().map(Vec::len).max().unwrap_or(0);
@@ -739,23 +733,10 @@ fn polylines(
     Ok((lines, left_out))
 }
 
-/// Joins each level's segments into polylines and pushes them into `out`, charging the retained
-/// line features (their records and coordinates) together with the remaining segments and the
-/// active level's assembly index against `cap` (in [`LINE_RECORD_BYTES`] records). Returns how
-/// many lines were written and how many were left out.
-#[cfg(test)]
-fn write_lines(
-    s: &Surface<'_>,
-    levels: &[f64],
-    segs_by_level: Vec<Vec<(u64, u64)>>,
-    mirrored: bool,
-    cap: usize,
-    name: &str,
-    out: &mut Dataset,
-) -> Result<(usize, usize), String> {
-    write_lines_with_mask(s, levels, segs_by_level, mirrored, None, cap, LINE_RECORD_BYTES, name, out)
-}
-
+/// Joins each level's segments into polylines, optionally clips them to `mask`, and pushes them
+/// into `out`, charging the retained line features (their records and coordinates) together with
+/// the remaining segments, any mask storage and the active level's assembly index against `cap`
+/// (in `record_bytes` records). Returns how many lines were written and how many were left out.
 #[expect(clippy::too_many_arguments, reason = "keeps the line-writing loop and budget accounting together")]
 fn write_lines_with_mask(
     s: &Surface<'_>,
@@ -794,10 +775,11 @@ fn write_lines_with_mask(
                 line.reverse();
             }
         }
-        let lines = match mask {
+        let (lines, clip_dropped) = match mask {
             Some(m) => clip_lines_to_mask(&lines, m),
-            None => lines,
+            None => (lines, 0),
         };
+        left_out += clip_dropped;
         for line in lines {
             written_bytes = written_bytes.saturating_add(line_feature_bytes(line.capacity()));
             if remaining_segs_bytes.saturating_add(written_bytes).saturating_add(mask_bytes) > budget {
@@ -1596,24 +1578,11 @@ fn project_ring_to_crs(ring: &[Coord], to_grid: &ToGrid) -> Option<geo::LineStri
     Some(geo::LineString::new(pts))
 }
 
-/// Converts multipolygon rings in the raster's CRS directly into `geo::MultiPolygon<f64>` without
-/// passing through the analysis Web Mercator plane.
-fn polys_to_geo(polys: &[Vec<Vec<Coord>>]) -> geo::MultiPolygon<f64> {
-    let to_ring = |r: &Vec<Coord>| geo::LineString::new(r.iter().map(|c| geo::Coord { x: c.x, y: c.y }).collect());
-    geo::MultiPolygon::new(
-        polys
-            .iter()
-            .filter_map(|rings| {
-                let (first, rest) = rings.split_first()?;
-                Some(geo::Polygon::new(to_ring(first), rest.iter().map(to_ring).collect()))
-            })
-            .collect(),
-    )
-}
-
 /// Converts a `geo::MultiPolygon<f64>` in the raster's CRS back to closed, OGC-oriented
-/// multipolygon rings (outer anticlockwise, holes clockwise).
-fn geo_to_polys(mp: &geo::MultiPolygon<f64>) -> Vec<Vec<Vec<Coord>>> {
+/// multipolygon rings (outer anticlockwise, holes clockwise), returning the polygons and how many
+/// rings (exteriors or holes) were dropped for having a non-finite coordinate or fewer than four
+/// closed points.
+fn geo_to_polys(mp: &geo::MultiPolygon<f64>) -> (Vec<Vec<Vec<Coord>>>, usize) {
     use geo::orient::{Direction, Orient};
     let oriented = mp.orient(Direction::Default);
     let to_ring = |ls: &geo::LineString<f64>| -> Option<Vec<Coord>> {
@@ -1634,84 +1603,119 @@ fn geo_to_polys(mp: &geo::MultiPolygon<f64>) -> Vec<Vec<Vec<Coord>>> {
         }
         (pts.len() >= 4).then_some(pts)
     };
-    oriented
-        .0
-        .iter()
-        .filter_map(|p| {
-            let ext = to_ring(p.exterior())?;
-            let mut rings = Vec::with_capacity(1 + p.interiors().len());
-            rings.push(ext);
-            for hole in p.interiors() {
-                if let Some(h) = to_ring(hole) {
-                    rings.push(h);
-                }
+    let mut out = Vec::with_capacity(oriented.0.len());
+    let mut dropped = 0usize;
+    for p in &oriented.0 {
+        let Some(ext) = to_ring(p.exterior()) else {
+            dropped += 1;
+            continue;
+        };
+        let mut rings = Vec::with_capacity(1 + p.interiors().len());
+        rings.push(ext);
+        for hole in p.interiors() {
+            match to_ring(hole) {
+                Some(h) => rings.push(h),
+                None => dropped += 1,
             }
-            Some(rings)
-        })
-        .collect()
+        }
+        out.push(rings);
+    }
+    (out, dropped)
 }
 
 /// Converts clipped `geo::MultiLineString<f64>` parts in the raster's CRS back to polylines,
-/// deduplicating consecutive points and dropping degenerate lines.
-fn geo_to_lines(mls: &geo::MultiLineString<f64>) -> Vec<Vec<Coord>> {
-    mls.0
-        .iter()
-        .filter_map(|ls| {
-            let mut pts: Vec<Coord> = Vec::with_capacity(ls.0.len());
-            for c in &ls.0 {
-                if !c.x.is_finite() || !c.y.is_finite() {
-                    return None;
-                }
-                let pt = Coord::new(c.x, c.y);
-                if pts.last() != Some(&pt) {
-                    pts.push(pt);
-                }
+/// deduplicating consecutive points and counting any part dropped for a non-finite coordinate or
+/// collapsing below two distinct points (three for a closed loop).
+fn geo_to_lines(mls: &geo::MultiLineString<f64>) -> (Vec<Vec<Coord>>, usize) {
+    let mut out = Vec::with_capacity(mls.0.len());
+    let mut dropped = 0usize;
+    for ls in &mls.0 {
+        let mut pts: Vec<Coord> = Vec::with_capacity(ls.0.len());
+        let mut finite = true;
+        for c in &ls.0 {
+            if !c.x.is_finite() || !c.y.is_finite() {
+                finite = false;
+                break;
             }
-            let closed = pts.len() > 1 && pts.first() == pts.last();
-            let distinct = if closed { pts.len().saturating_sub(1) } else { pts.len() };
-            (distinct >= if closed { 3 } else { 2 }).then_some(pts)
-        })
-        .collect()
-}
-
-fn polys_extent(polys: &[Vec<Vec<Coord>>]) -> Extent {
-    let mut ext = Extent::EMPTY;
-    for rings in polys {
-        if let Some(outer) = rings.first() {
-            for &c in outer {
-                ext.expand(c);
+            let pt = Coord::new(c.x, c.y);
+            if pts.last() != Some(&pt) {
+                pts.push(pt);
             }
         }
+        if !finite {
+            dropped += 1;
+            continue;
+        }
+        let closed = pts.len() > 1 && pts.first() == pts.last();
+        let distinct = if closed { pts.len().saturating_sub(1) } else { pts.len() };
+        if distinct >= if closed { 3 } else { 2 } {
+            out.push(pts);
+        } else {
+            dropped += 1;
+        }
+    }
+    (out, dropped)
+}
+
+fn ring_extent(ring: &[Coord]) -> Extent {
+    let mut ext = Extent::EMPTY;
+    for &c in ring {
+        ext.expand(c);
     }
     ext
 }
 
-fn clip_polys_to_mask(polys: &[Vec<Vec<Coord>>], mask: &PreparedMask<'_>) -> Vec<Vec<Vec<Coord>>> {
-    if polys.is_empty() || !polys_extent(polys).intersects(&mask.extent) {
-        return Vec::new();
+/// Filters `polys` to parts (and holes within kept parts) whose extents intersect `target`,
+/// converting only those into a `geo::MultiPolygon<f64>`. Any disjoint part or hole cannot affect
+/// an intersection with a mask inside `target`.
+fn polys_meeting_extent_to_geo(polys: &[Vec<Vec<Coord>>], target: &Extent) -> geo::MultiPolygon<f64> {
+    let to_ring = |r: &[Coord]| geo::LineString::new(r.iter().map(|c| geo::Coord { x: c.x, y: c.y }).collect());
+    geo::MultiPolygon::new(
+        polys
+            .iter()
+            .filter_map(|rings| {
+                let (first, rest) = rings.split_first()?;
+                if !ring_extent(first).intersects(target) {
+                    return None;
+                }
+                let holes = rest.iter().filter(|h| ring_extent(h).intersects(target)).map(|h| to_ring(h)).collect();
+                Some(geo::Polygon::new(to_ring(first), holes))
+            })
+            .collect(),
+    )
+}
+
+/// Clips polygon parts to `mask`, pre-filtering disjoint parts and holes against `mask.extent`.
+///
+/// The single `intersection_fine` call per level runs without a Cancel check inside it; callers
+/// check Cancel before each level.
+fn clip_polys_to_mask(polys: &[Vec<Vec<Coord>>], mask: &PreparedMask<'_>) -> (Vec<Vec<Vec<Coord>>>, usize) {
+    if polys.is_empty() {
+        return (Vec::new(), 0);
     }
-    let geo_polys = polys_to_geo(polys);
+    let geo_polys = polys_meeting_extent_to_geo(polys, &mask.extent);
+    if geo_polys.0.is_empty() {
+        return (Vec::new(), 0);
+    }
     let clipped = rustgis_data::overlay::intersection_fine(&geo_polys, &mask.poly);
     geo_to_polys(&clipped)
 }
 
-fn clip_lines_to_mask(lines: &[Vec<Coord>], mask: &PreparedMask<'_>) -> Vec<Vec<Coord>> {
+/// Clips polylines to `mask`, pre-filtering lines whose extent misses `mask.extent`.
+///
+/// The single `Overlay::clip` call per level runs without a Cancel check inside it; callers check
+/// Cancel before each level.
+fn clip_lines_to_mask(lines: &[Vec<Coord>], mask: &PreparedMask<'_>) -> (Vec<Vec<Coord>>, usize) {
     use rustgis_data::overlay::Overlay;
     let mls = geo::MultiLineString::new(
         lines
             .iter()
-            .filter(|pts| {
-                let mut ext = Extent::EMPTY;
-                for &c in *pts {
-                    ext.expand(c);
-                }
-                ext.intersects(&mask.extent)
-            })
+            .filter(|pts| ring_extent(pts).intersects(&mask.extent))
             .map(|pts| geo::LineString::new(pts.iter().map(|c| geo::Coord { x: c.x, y: c.y }).collect()))
             .collect(),
     );
     if mls.0.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     let cut = mask.poly.clip(&mls, false);
     geo_to_lines(&cut)
@@ -1764,10 +1768,282 @@ fn crs_area_unit(crs: Crs) -> &'static str {
     }
 }
 
+/// Validates and extracts the optional `mask` layer name parameter so presence checks stay in sync.
+fn mask_name(p: &Json) -> Result<Option<&str>, String> {
+    match p.get("mask") {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::String(text)) => {
+            let trimmed = text.trim();
+            Ok((!trimmed.is_empty()).then_some(trimmed))
+        }
+        Some(_) => Err("mask must be the name of a polygon layer".into()),
+    }
+}
+
+/// Conservative working + output bytes charged per edge crossing in a mask union.
+/// Four crossings can create a 5-vertex hole (104 bytes kept in `geo::MultiPolygon` plus overlay
+/// planar-graph working storage), matching [`POLYGON_RECORD_BYTES`].
+const MASK_CROSSING_BYTES: u64 = POLYGON_RECORD_BYTES;
+
+/// One ring edge extracted for pre-union mask complexity bounding.
+#[derive(Clone, Copy)]
+struct MaskEdge {
+    a: Coord,
+    b: Coord,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    ring: usize,
+    idx: usize,
+    ring_len: usize,
+}
+
+impl MaskEdge {
+    fn lo(&self, by_y: bool) -> f64 {
+        if by_y { self.y0 } else { self.x0 }
+    }
+    fn hi(&self, by_y: bool) -> f64 {
+        if by_y { self.y1 } else { self.x1 }
+    }
+    fn perp_lo(&self, by_y: bool) -> f64 {
+        if by_y { self.x0 } else { self.y0 }
+    }
+    fn perp_hi(&self, by_y: bool) -> f64 {
+        if by_y { self.x1 } else { self.y1 }
+    }
+    fn adjacent_in_ring(&self, other: &Self) -> bool {
+        if self.ring != other.ring {
+            return false;
+        }
+        let (lo, hi) = (self.idx.min(other.idx), self.idx.max(other.idx));
+        hi == lo + 1 || (lo == 0 && hi + 1 == self.ring_len)
+    }
+}
+
+fn orient2d(a: Coord, b: Coord, c: Coord) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn on_segment_bbox(a: Coord, b: Coord, p: Coord) -> bool {
+    p.x >= a.x.min(b.x) && p.x <= a.x.max(b.x) && p.y >= a.y.min(b.y) && p.y <= a.y.max(b.y)
+}
+
+/// Whether two segments intersect at a point other than merely sharing an endpoint or being
+/// identical/opposite (coincident edges cancel in a union rather than creating new vertices).
+fn segments_cross(a1: Coord, b1: Coord, a2: Coord, b2: Coord) -> bool {
+    if (a1 == a2 && b1 == b2) || (a1 == b2 && b1 == a2) {
+        return false;
+    }
+    let o1 = orient2d(a1, b1, a2);
+    let o2 = orient2d(a1, b1, b2);
+    let o3 = orient2d(a2, b2, a1);
+    let o4 = orient2d(a2, b2, b1);
+    if !(o1.is_finite() && o2.is_finite() && o3.is_finite() && o4.is_finite()) {
+        return true;
+    }
+    if ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0)) && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0)) {
+        return true;
+    }
+    let shared_end = a1 == a2 || a1 == b2 || b1 == a2 || b1 == b2;
+    if shared_end {
+        if o1 == 0.0 && o2 == 0.0 {
+            let (other1, other2, shared) = if a1 == a2 {
+                (b1, b2, a1)
+            } else if a1 == b2 {
+                (b1, a2, a1)
+            } else if b1 == a2 {
+                (a1, b2, b1)
+            } else {
+                (a1, a2, b1)
+            };
+            let dot = (other1.x - shared.x) * (other2.x - shared.x) + (other1.y - shared.y) * (other2.y - shared.y);
+            return dot > 0.0;
+        }
+        return false;
+    }
+    (o1 == 0.0 && on_segment_bbox(a1, b1, a2))
+        || (o2 == 0.0 && on_segment_bbox(a1, b1, b2))
+        || (o3 == 0.0 && on_segment_bbox(a2, b2, a1))
+        || (o4 == 0.0 && on_segment_bbox(a2, b2, b1))
+}
+
+/// Bounds the crossing complexity of `polys` before calling `union_all_fine`, refusing masks whose
+/// edge crossings would blow up union output past `budget` (such as dense crossing strips) while
+/// accepting ordinary low-crossing masks (including disjoint grids and adjacent or nested bands).
+///
+/// Cancel is checked between edges and during sweep comparisons; the sort calls (standard library)
+/// have no Cancel check inside them.
+fn check_mask_union_complexity(polys: &[geo::Polygon<f64>], held_bytes: u64, budget: u64, name: &str, cap: usize) -> Result<(), String> {
+    let room = budget.saturating_sub(held_bytes);
+    let max_crossings = room / MASK_CROSSING_BYTES;
+    let total_edges: usize = polys
+        .iter()
+        .flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()))
+        .map(|r| r.0.len().saturating_sub(1))
+        .fold(0usize, usize::saturating_add);
+    let max_possible = (total_edges as u64).saturating_mul((total_edges as u64).saturating_sub(1)) / 2;
+    if max_possible <= max_crossings {
+        return Ok(());
+    }
+    let sweep_mem = (total_edges as u64).saturating_mul((size_of::<MaskEdge>() + size_of::<usize>() + size_of::<f64>()) as u64);
+    if held_bytes.saturating_add(sweep_mem) > budget {
+        return Err(too_much(name, cap, "mask union edges"));
+    }
+    let mut edges = Vec::with_capacity(total_edges);
+    let mut pace = crate::control::Pace::default();
+    let mut ring_id = 0usize;
+    for poly in polys {
+        for ring in std::iter::once(poly.exterior()).chain(poly.interiors()) {
+            let n = ring.0.len().saturating_sub(1);
+            for (idx, w) in ring.0.windows(2).enumerate() {
+                if pace.stop(16) {
+                    return Err(crate::control::Cancelled.into());
+                }
+                let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
+                let (a, b) = (Coord::new(a.x, a.y), Coord::new(b.x, b.y));
+                if a == b {
+                    continue;
+                }
+                edges.push(MaskEdge {
+                    a,
+                    b,
+                    x0: a.x.min(b.x),
+                    x1: a.x.max(b.x),
+                    y0: a.y.min(b.y),
+                    y1: a.y.max(b.y),
+                    ring: ring_id,
+                    idx,
+                    ring_len: n,
+                });
+            }
+            ring_id += 1;
+        }
+    }
+    let count_1d = |by_y: bool, pace: &mut crate::control::Pace| -> Result<(Vec<usize>, u64), String> {
+        let mut order: Vec<usize> = (0..edges.len()).collect();
+        let lo = |i: &usize| edges.get(*i).map_or(0.0, |e| e.lo(by_y));
+        crate::control::check()?;
+        order.sort_unstable_by(|a, b| lo(a).total_cmp(&lo(b)));
+        crate::control::check()?;
+        let los: Vec<f64> = order.iter().map(lo).collect();
+        let mut pairs = 0u64;
+        for (k, i) in order.iter().enumerate() {
+            if pace.stop(16) {
+                return Err(crate::control::Cancelled.into());
+            }
+            let hi = edges.get(*i).map_or(0.0, |e| e.hi(by_y));
+            let rest = los.get(k + 1..).unwrap_or(&[]);
+            pairs = pairs.saturating_add(rest.partition_point(|l| *l <= hi) as u64);
+        }
+        Ok((order, pairs))
+    };
+    let (x_order, x_pairs) = count_1d(false, &mut pace)?;
+    if x_pairs <= max_crossings {
+        return Ok(());
+    }
+    let (y_order, y_pairs) = count_1d(true, &mut pace)?;
+    if y_pairs <= max_crossings {
+        return Ok(());
+    }
+    // Sweep along the axis with fewer 1D overlaps, bucketing active edges on the perpendicular
+    // axis so disjoint grids and nested rings check only local neighbours while crossing grids
+    // abort as soon as actual crossings pass `max_crossings`.
+    let (order, by_y) = if y_pairs < x_pairs { (y_order, true) } else { (x_order, false) };
+    const BUCKETS: usize = 256;
+    const TALL_SPAN: usize = 16;
+    let (mut perp_min, mut perp_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for e in &edges {
+        perp_min = perp_min.min(e.perp_lo(by_y));
+        perp_max = perp_max.max(e.perp_hi(by_y));
+    }
+    let perp_span = perp_max - perp_min;
+    let bucket_of = |v: f64| -> usize {
+        if !perp_span.is_finite() || perp_span <= 0.0 {
+            return 0;
+        }
+        let frac = ((v - perp_min) / perp_span).clamp(0.0, 1.0);
+        ((frac * (BUCKETS as f64)).floor() as usize).min(BUCKETS - 1)
+    };
+    let mut buckets: Vec<Vec<(usize, usize)>> = vec![Vec::new(); BUCKETS];
+    let mut bucket_pruned: Vec<f64> = vec![f64::NEG_INFINITY; BUCKETS];
+    let mut tall: Vec<usize> = Vec::new();
+    let mut tall_pruned = f64::NEG_INFINITY;
+    let mut crossings = 0u64;
+    for &ei in &order {
+        let Some(&e) = edges.get(ei) else { continue };
+        let e_lo = e.lo(by_y);
+        let e_perp_lo = e.perp_lo(by_y);
+        let e_perp_hi = e.perp_hi(by_y);
+        let b0 = bucket_of(e_perp_lo);
+        let b1 = bucket_of(e_perp_hi);
+        for b in b0..=b1 {
+            if let Some(last) = bucket_pruned.get_mut(b)
+                && e_lo > *last
+            {
+                if let Some(slot) = buckets.get_mut(b) {
+                    slot.retain(|&(ai, _)| edges.get(ai).is_some_and(|a| a.hi(by_y) >= e_lo));
+                }
+                *last = e_lo;
+            }
+            if let Some(slot) = buckets.get(b) {
+                for &(ai, a_b0) in slot {
+                    if pace.stop(1) {
+                        return Err(crate::control::Cancelled.into());
+                    }
+                    // Visit each (active, incoming) pair once, in the first bucket they share.
+                    if b != a_b0.max(b0) {
+                        continue;
+                    }
+                    let Some(&a) = edges.get(ai) else { continue };
+                    if a.perp_lo(by_y) > e_perp_hi || e_perp_lo > a.perp_hi(by_y) || a.adjacent_in_ring(&e) {
+                        continue;
+                    }
+                    if segments_cross(a.a, a.b, e.a, e.b) {
+                        crossings += 1;
+                        if crossings > max_crossings {
+                            return Err(too_much(name, cap, "mask union intersections"));
+                        }
+                    }
+                }
+            }
+        }
+        if e_lo > tall_pruned {
+            tall.retain(|&ai| edges.get(ai).is_some_and(|a| a.hi(by_y) >= e_lo));
+            tall_pruned = e_lo;
+        }
+        for &ai in &tall {
+            if pace.stop(1) {
+                return Err(crate::control::Cancelled.into());
+            }
+            let Some(&a) = edges.get(ai) else { continue };
+            if a.perp_lo(by_y) > e_perp_hi || e_perp_lo > a.perp_hi(by_y) || a.adjacent_in_ring(&e) {
+                continue;
+            }
+            if segments_cross(a.a, a.b, e.a, e.b) {
+                crossings += 1;
+                if crossings > max_crossings {
+                    return Err(too_much(name, cap, "mask union intersections"));
+                }
+            }
+        }
+        if b1 - b0 >= TALL_SPAN {
+            tall.push(ei);
+        } else {
+            for b in b0..=b1 {
+                if let Some(slot) = buckets.get_mut(b) {
+                    slot.push((ei, b0));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates, reprojects and unions the optional `mask` polygon layer into the raster's CRS.
 ///
 /// The single `union_all_fine` call runs without a Cancel check inside it; Cancel is checked
-/// between mask features and before the union.
+/// between mask features, during complexity bounding and before the union.
 fn prepare_mask<'a>(
     inp: &'a dyn Inputs,
     p: &Json,
@@ -1776,10 +2052,7 @@ fn prepare_mask<'a>(
     name: &str,
     cap: usize,
 ) -> Result<Option<(PreparedMask<'a>, MaskReport)>, String> {
-    if p.get("mask").is_some_and(|v| !v.is_string() && !v.is_null()) {
-        return Err("mask must be the name of a polygon layer".into());
-    }
-    if s(p, "mask").trim().is_empty() {
+    if mask_name(p)?.is_none() {
         return Ok(None);
     }
     let mask_ds = input(inp, p, "mask")?;
@@ -1858,6 +2131,7 @@ fn prepare_mask<'a>(
         }
         return Err(format!("Mask layer '{}' has no valid polygon to clip contours to", mask_ds.name));
     }
+    check_mask_union_complexity(&projected_polys, est_mask_bytes, budget, name, cap)?;
     crate::control::check()?;
     let poly = rustgis_data::overlay::union_all_fine(&projected_polys);
     drop(projected_polys);
@@ -1878,6 +2152,134 @@ fn prepare_mask<'a>(
     let margin = extent.width().max(extent.height()) / f64::from(1_u32 << 27) + 1e-9;
     let extent = extent.padded(0.0, margin);
     Ok(Some((PreparedMask { name: &mask_ds.name, poly, extent, area, bytes }, report)))
+}
+
+/// Checks how much of `m` lies inside the raster's squares that have four valid values, enforcing
+/// `budget` over any border tracing and returning a [`LossCode::DroppedMaskCoverage`] notice when
+/// the uncovered portion exceeds rounding tolerance.
+///
+/// When the raster has no unusable (no-data) squares, the valued area is the exact axis-aligned
+/// rectangle between the first and last cell centres, so a mask inside that rectangle needs no
+/// border trace or overlay at all. Otherwise, border tracing and filtered valued polygons are
+/// charged against `budget` before allocating; the single `intersection_fine` call runs without a
+/// Cancel check inside it (Cancel is checked immediately before it).
+#[expect(clippy::too_many_arguments, reason = "keeps mask coverage check and budget enforcement together")]
+fn check_mask_coverage(
+    surface: &Surface<'_>,
+    first: Coord,
+    last: Coord,
+    marched: &Marched,
+    m: &PreparedMask<'_>,
+    kind: Kind,
+    band: usize,
+    name: &str,
+    cap: usize,
+    budget: u64,
+) -> Result<Option<LossMessage>, String> {
+    let r = surface.r;
+    let covered_area = if marched.unusable == 0 {
+        let (x0, x1) = (first.x.min(last.x), first.x.max(last.x));
+        let (y0, y1) = (first.y.min(last.y), first.y.max(last.y));
+        let rect_ext = Extent { min_x: x0, min_y: y0, max_x: x1, max_y: y1 };
+        if !m.extent.intersects(&rect_ext) {
+            return Err(format!(
+                "Mask '{}' does not cover any of the squares of '{name}' that have four values: move the mask over the raster or choose another mask",
+                m.name
+            ));
+        }
+        if m.extent.min_x >= x0 && m.extent.max_x <= x1 && m.extent.min_y >= y0 && m.extent.max_y <= y1 {
+            m.area
+        } else {
+            let rect_geo = geo::MultiPolygon::new(vec![geo::Polygon::new(
+                geo::LineString::new(vec![
+                    geo::Coord { x: x0, y: y0 },
+                    geo::Coord { x: x1, y: y0 },
+                    geo::Coord { x: x1, y: y1 },
+                    geo::Coord { x: x0, y: y1 },
+                    geo::Coord { x: x0, y: y0 },
+                ]),
+                Vec::new(),
+            )]);
+            crate::control::check()?;
+            let covered_geo = rustgis_data::overlay::intersection_fine(&rect_geo, &m.poly);
+            let area = geo::Area::unsigned_area(&covered_geo);
+            if covered_geo.0.is_empty() || !area.is_finite() || area <= 0.0 {
+                return Err(format!(
+                    "Mask '{}' does not cover any of the squares of '{name}' that have four values: move the mask over the raster or choose another mask",
+                    m.name
+                ));
+            }
+            area
+        }
+    } else {
+        let held_bytes = (marched.held_slots() as u64).saturating_mul(size_of::<Border>() as u64).saturating_add(m.bytes);
+        let piece_work = (marched.borders.len() as u64).saturating_mul(POLYGON_RECORD_BYTES);
+        if held_bytes.saturating_add(piece_work) > budget {
+            return Err(too_much(name, cap, "segments, border sides and mask coverage"));
+        }
+        let mut all_borders = Vec::with_capacity(marched.borders.len());
+        let mut pace = crate::control::Pace::default();
+        for side in &marched.borders {
+            if pace.stop(16) {
+                return Err(crate::control::Cancelled.into());
+            }
+            all_borders.push(Piece { from: cell_key(side.from), to: cell_key(side.to) });
+        }
+        cancel_pairs(&mut all_borders)?;
+        let valued = band_polygons(surface, &all_borders, &[])?;
+        drop(all_borders);
+        if valued.polygons.is_empty() {
+            return Err(format!("band {} of '{name}' has no square of four values to contour", band + 1));
+        }
+        if held_bytes.saturating_add(poly_feature_bytes(&valued.polygons)) > budget {
+            return Err(too_much(name, cap, "segments, border sides and mask coverage"));
+        }
+        let valued_geo = polys_meeting_extent_to_geo(&valued.polygons, &m.extent);
+        drop(valued);
+        if valued_geo.0.is_empty() {
+            return Err(format!(
+                "Mask '{}' does not cover any of the squares of '{name}' that have four values: move the mask over the raster or choose another mask",
+                m.name
+            ));
+        }
+        if held_bytes.saturating_add(kept_union_bytes(&[], &valued_geo) as u64) > budget {
+            return Err(too_much(name, cap, "segments, border sides and mask coverage"));
+        }
+        crate::control::check()?;
+        let covered_geo = rustgis_data::overlay::intersection_fine(&valued_geo, &m.poly);
+        let area = geo::Area::unsigned_area(&covered_geo);
+        if covered_geo.0.is_empty() || !area.is_finite() || area <= 0.0 {
+            return Err(format!(
+                "Mask '{}' does not cover any of the squares of '{name}' that have four values: move the mask over the raster or choose another mask",
+                m.name
+            ));
+        }
+        area
+    };
+    let uncovered_area = (m.area - covered_area).max(0.0);
+    let cell_area = (r.transform.pixel_width * r.transform.pixel_height).abs();
+    let coverage_tol = if cell_area.is_finite() { (cell_area * 0.01).max(m.area * 1e-9) } else { m.area * 1e-9 };
+    if uncovered_area > coverage_tol {
+        let pct = (uncovered_area / m.area) * 100.0;
+        let what = match kind {
+            Kind::Lines => "lines",
+            Kind::Polygons => "bands",
+            Kind::Shells => "shells",
+        };
+        return Ok(Some(LossMessage {
+            code: LossCode::DroppedMaskCoverage,
+            text: format!(
+                "Contour: {} of mask '{}' ({} of {} {} in {}) lies past the squares of '{name}' that have four values (outside the raster's edge or on no-data); the {what} stop short of the mask's boundary there",
+                format_pct(pct),
+                m.name,
+                format_area(uncovered_area),
+                format_area(m.area),
+                crs_area_unit(r.crs),
+                r.crs.label()
+            ),
+        }));
+    }
+    Ok(None)
 }
 
 /// Summary counts from writing contour shells.
@@ -1966,10 +2368,11 @@ fn write_shells(
         if band.polygons.is_empty() {
             continue;
         }
-        let polygons = match mask {
+        let (polygons, clip_dropped) = match mask {
             Some(m) => clip_polys_to_mask(&band.polygons, m),
-            None => band.polygons,
+            None => (band.polygons, 0),
         };
+        stats.flat += clip_dropped;
         if polygons.is_empty() {
             continue;
         }
@@ -2005,7 +2408,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         ));
     }
     let data = r.bands.get(plan.band).map(|b| b.data.as_slice()).filter(|d| d.len() == w * h).ok_or("the band holds no values")?;
-    let has_mask = p.get("mask").is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
+    let has_mask = mask_name(p)?.is_some();
     let need_borders = plan.kind != Kind::Lines || has_mask;
     // Planned once, so the memory the mask and march take doesn't shrink the limit of later steps.
     let cap_kind = if need_borders { Kind::Polygons } else { Kind::Lines };
@@ -2016,6 +2419,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         Some((m, rep)) => (Some(m), rep),
         None => (None, MaskReport::default()),
     };
+    let mask_records = usize::try_from(mask.as_ref().map_or(0, |m| m.bytes.div_ceil(record_bytes))).unwrap_or(usize::MAX);
     let surface = Surface { r, data, w, h, z_factor: plan.z_factor };
     let Some((lowest, highest, _)) = range(&surface)? else {
         return Err(format!("band {} of '{name}' has no values to contour", plan.band + 1));
@@ -2028,17 +2432,20 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             plan.z_factor
         ));
     }
-    let marched = march_within(&surface, &levels, need_borders, name, cap)?;
+    let marched = march_within(&surface, &levels, need_borders, name, cap.saturating_sub(mask_records))?;
     if plan.kind == Kind::Lines {
         lines_within_budget(&marched.segs, cap, record_bytes, mask.as_ref().map_or(0, |m| m.bytes), name)?;
     }
     let (mut messages, mut losses) = (Vec::new(), Vec::new());
     if let Some(m) = &mask {
         if mask_report.empty_features > 0 {
-            messages.push(format!(
-                "Contour: {} feature(s) of mask '{}' had no polygon with an area and were left out",
-                mask_report.empty_features, m.name
-            ));
+            losses.push(LossMessage {
+                code: LossCode::DroppedFeature,
+                text: format!(
+                    "Contour: {} feature(s) of mask '{}' had no polygon with an area and were left out",
+                    mask_report.empty_features, m.name
+                ),
+            });
         }
         if mask_report.invalid_features > 0 {
             losses.push(LossMessage {
@@ -2061,48 +2468,10 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             });
         }
     }
-    // Check how much of the mask lies inside the squares that have four values.
-    if let Some(m) = &mask {
-        let mut all_borders: Vec<Piece> =
-            marched.borders.iter().map(|side| Piece { from: cell_key(side.from), to: cell_key(side.to) }).collect();
-        cancel_pairs(&mut all_borders)?;
-        let valued = band_polygons(&surface, &all_borders, &[])?;
-        if valued.polygons.is_empty() {
-            return Err(format!("band {} of '{name}' has no square of four values to contour", plan.band + 1));
-        }
-        let valued_geo = polys_to_geo(&valued.polygons);
-        crate::control::check()?;
-        let covered_geo = rustgis_data::overlay::intersection_fine(&valued_geo, &m.poly);
-        let covered_area = geo::Area::unsigned_area(&covered_geo);
-        if covered_geo.0.is_empty() || !covered_area.is_finite() || covered_area <= 0.0 {
-            return Err(format!(
-                "Mask '{}' does not cover any of the squares of '{name}' that have four values: move the mask over the raster or choose another mask",
-                m.name
-            ));
-        }
-        let uncovered_area = (m.area - covered_area).max(0.0);
-        let cell_area = (r.transform.pixel_width * r.transform.pixel_height).abs();
-        let coverage_tol = if cell_area.is_finite() { (cell_area * 0.01).max(m.area * 1e-9) } else { m.area * 1e-9 };
-        if uncovered_area > coverage_tol {
-            let pct = (uncovered_area / m.area) * 100.0;
-            let what = match plan.kind {
-                Kind::Lines => "lines",
-                Kind::Polygons => "bands",
-                Kind::Shells => "shells",
-            };
-            losses.push(LossMessage {
-                code: LossCode::DroppedMaskCoverage,
-                text: format!(
-                    "Contour: {} of mask '{}' ({} of {} {} in {}) lies past the squares of '{name}' that have four values (outside the raster's edge or on no-data); the {what} stop short of the mask's boundary there",
-                    format_pct(pct),
-                    m.name,
-                    format_area(uncovered_area),
-                    format_area(m.area),
-                    crs_area_unit(r.crs),
-                    r.crs.label()
-                ),
-            });
-        }
+    if let Some(m) = &mask
+        && let Some(loss) = check_mask_coverage(&surface, first, last, &marched, m, plan.kind, plan.band, name, cap, budget)?
+    {
+        losses.push(loss);
     }
     let how = match &plan.spacing {
         Spacing::Every { interval, base } => format!("every {interval} from {base}"),
@@ -2154,7 +2523,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             // What the march holds (segments and border sides, including spare Vec capacity) and
             // the pieces of the borders share one limit: the pieces are charged as the records are.
             let held = marched.held_slots();
-            let room = cap.saturating_sub(held);
+            let room = cap.saturating_sub(held).saturating_sub(mask_records);
             let by_band = border_pieces(&surface, &marched.borders, &levels, room, cap, name)?;
             let held_bytes = (held as u64).saturating_mul(size_of::<Border>() as u64).saturating_add(mask.as_ref().map_or(0, |m| m.bytes));
             let mut written_bytes = 0u64;
@@ -2185,10 +2554,11 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
                 if band.polygons.is_empty() {
                     continue;
                 }
-                let polygons = match &mask {
+                let (polygons, clip_dropped) = match &mask {
                     Some(m) => clip_polys_to_mask(&band.polygons, m),
-                    None => band.polygons,
+                    None => (band.polygons, 0),
                 };
+                flat += clip_dropped;
                 if polygons.is_empty() {
                     continue;
                 }
@@ -2297,6 +2667,22 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
 mod tests {
     use super::*;
     use rustgis_data::raster::{ColorHint, GeoTransform};
+
+    fn lines_within(segs: &[Vec<(u64, u64)>], cap: usize, name: &str) -> Result<(), String> {
+        lines_within_budget(segs, cap, LINE_RECORD_BYTES, 0, name)
+    }
+
+    fn write_lines(
+        s: &Surface<'_>,
+        levels: &[f64],
+        segs_by_level: Vec<Vec<(u64, u64)>>,
+        mirrored: bool,
+        cap: usize,
+        name: &str,
+        out: &mut Dataset,
+    ) -> Result<(usize, usize), String> {
+        write_lines_with_mask(s, levels, segs_by_level, mirrored, None, cap, LINE_RECORD_BYTES, name, out)
+    }
 
     struct One<'a>(&'a Raster);
 
@@ -3940,5 +4326,115 @@ mod tests {
         assert_valid(&res);
         assert!(res.losses.is_empty(), "{:?}", res.losses);
         assert!((bands(&res).iter().map(|b| area(&b.2)).sum::<f64>() - 400.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mask_empty_feature_emits_dropped_feature_loss_and_clean_mask_emits_none() {
+        let r = dem(10, 10, |c, _| c * 10.0);
+        let mut with_empty = mask_dataset("mixed", Crs::Epsg(32723), vec![vec![rect_ring(1020.0, 4920.0, 1070.0, 4980.0)]]);
+        with_empty.push_next(None, vec![]);
+        let res = contour_with_mask(&r, &with_empty, vec![], serde_json::json!({"interval": 20, "outputType": "Shells"})).unwrap();
+        assert_valid(&res);
+        let dropped: Vec<_> = res.losses.iter().filter(|l| l.code == LossCode::DroppedFeature).collect();
+        assert_eq!(dropped.len(), 1, "{:?}", res.losses);
+        assert!(dropped[0].text.contains("1 feature(s) of mask 'mixed'"), "{}", dropped[0].text);
+
+        let clean = mask_dataset("clean", Crs::Epsg(32723), vec![vec![rect_ring(1020.0, 4920.0, 1070.0, 4980.0)]]);
+        let clean_res = contour_with_mask(&r, &clean, vec![], serde_json::json!({"interval": 20, "outputType": "Shells"})).unwrap();
+        assert!(clean_res.losses.is_empty(), "{:?}", clean_res.losses);
+    }
+
+    #[test]
+    fn geo_converters_count_dropped_non_finite_and_degenerate_parts() {
+        let good_ring = geo::LineString::new(vec![
+            geo::Coord { x: 0.0, y: 0.0 },
+            geo::Coord { x: 10.0, y: 0.0 },
+            geo::Coord { x: 10.0, y: 10.0 },
+            geo::Coord { x: 0.0, y: 0.0 },
+        ]);
+        let bad_ring = geo::LineString::new(vec![
+            geo::Coord { x: f64::NAN, y: 0.0 },
+            geo::Coord { x: 1.0, y: 0.0 },
+            geo::Coord { x: 1.0, y: 1.0 },
+            geo::Coord { x: f64::NAN, y: 0.0 },
+        ]);
+        let collapsed_hole = geo::LineString::new(vec![geo::Coord { x: 2.0, y: 2.0 }, geo::Coord { x: 2.0, y: 2.0 }]);
+        let clean_mp = geo::MultiPolygon::new(vec![geo::Polygon::new(good_ring.clone(), Vec::new())]);
+        let (clean_polys, clean_dropped) = geo_to_polys(&clean_mp);
+        assert_eq!((clean_polys.len(), clean_dropped), (1, 0));
+
+        let mixed_mp =
+            geo::MultiPolygon::new(vec![geo::Polygon::new(good_ring, vec![collapsed_hole]), geo::Polygon::new(bad_ring, Vec::new())]);
+        let (polys, dropped) = geo_to_polys(&mixed_mp);
+        assert_eq!((polys.len(), dropped), (1, 2));
+
+        let clean_mls =
+            geo::MultiLineString::new(vec![geo::LineString::new(vec![geo::Coord { x: 0.0, y: 0.0 }, geo::Coord { x: 5.0, y: 5.0 }])]);
+        let (clean_lines, clean_line_dropped) = geo_to_lines(&clean_mls);
+        assert_eq!((clean_lines.len(), clean_line_dropped), (1, 0));
+
+        let mixed_mls = geo::MultiLineString::new(vec![
+            geo::LineString::new(vec![geo::Coord { x: 0.0, y: 0.0 }, geo::Coord { x: 5.0, y: 5.0 }]),
+            geo::LineString::new(vec![geo::Coord { x: 1.0, y: 1.0 }, geo::Coord { x: 1.0, y: 1.0 }]),
+            geo::LineString::new(vec![geo::Coord { x: 0.0, y: f64::INFINITY }, geo::Coord { x: 1.0, y: 1.0 }]),
+        ]);
+        let (lines_out, line_dropped) = geo_to_lines(&mixed_mls);
+        assert_eq!((lines_out.len(), line_dropped), (1, 2));
+    }
+
+    #[test]
+    fn mask_union_complexity_refuses_crossing_grid_and_accepts_disjoint_grid() {
+        let strip = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            geo::Polygon::new(
+                geo::LineString::new(vec![
+                    geo::Coord { x: x0, y: y0 },
+                    geo::Coord { x: x1, y: y0 },
+                    geo::Coord { x: x1, y: y1 },
+                    geo::Coord { x: x0, y: y1 },
+                    geo::Coord { x: x0, y: y0 },
+                ]),
+                Vec::new(),
+            )
+        };
+        // 40 horizontal + 40 vertical strips -> 80 × 80 = 6,400 crossings, 400 coords total.
+        let mut crossing = Vec::with_capacity(80);
+        for i in 0..40 {
+            let p = f64::from(i) * 2.0;
+            crossing.push(strip(0.0, p, 100.0, p + 1.0));
+            crossing.push(strip(p, 0.0, p + 1.0, 100.0));
+        }
+        // Budget allows ~1,000 crossings (~200 KB) but refuses 6,400 crossings before union_all_fine.
+        let budget = 200_000;
+        let est = 400 * (size_of::<Coord>() * 2) as u64;
+        let err = check_mask_union_complexity(&crossing, est, budget, "dem", 1_000).unwrap_err();
+        assert_eq!(rustgis_data::error::ErrorCode::from_message(&err), Some(rustgis_data::error::ErrorCode::MemoryBudgetExceeded));
+
+        // 80 disjoint squares in an 8 × 10 grid (same 400 coords, 0 crossings) pass under the same budget.
+        let mut disjoint = Vec::with_capacity(80);
+        for r in 0..8 {
+            for c in 0..10 {
+                let (x, y) = (f64::from(c) * 2.0, f64::from(r) * 2.0);
+                disjoint.push(strip(x, y, x + 1.0, y + 1.0));
+            }
+        }
+        assert!(check_mask_union_complexity(&disjoint, est, budget, "dem", 1_000).is_ok());
+    }
+
+    #[test]
+    fn mask_coverage_check_enforces_budget_when_nodata_is_present() {
+        let nodata = f64::from(NODATA);
+        let r = dem(12, 12, |c, row| if c == 5.0 && row == 5.0 { nodata } else { c * 10.0 });
+        let s = surface(&r);
+        let levels = vec![20.0, 60.0];
+        let marched = march_within(&s, &levels, true, "dem", 100_000).unwrap();
+        assert!(marched.unusable > 0);
+        let mask_ds = mask_dataset("study", Crs::Epsg(32723), vec![vec![rect_ring(1020.0, 4920.0, 1080.0, 4980.0)]]);
+        let inp = WithMask { raster: &r, layer: &mask_ds, sel: vec![] };
+        let (prepared, _) = prepare_mask(&inp, &serde_json::json!({"mask": "study"}), &r, 10_000_000, "dem", 100_000).unwrap().unwrap();
+        let (first, last) = (r.transform.to_world(0.5, 0.5), r.transform.to_world(11.5, 11.5));
+        // Tiny budget must refuse the border trace for coverage check rather than allocating past it.
+        let err =
+            check_mask_coverage(&s, first, last, &marched, &prepared, Kind::Shells, 0, "dem", 5, 5 * POLYGON_RECORD_BYTES).unwrap_err();
+        assert_eq!(rustgis_data::error::ErrorCode::from_message(&err), Some(rustgis_data::error::ErrorCode::MemoryBudgetExceeded));
     }
 }
