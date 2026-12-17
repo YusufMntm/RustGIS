@@ -6876,6 +6876,21 @@ fn name_said(name: &str) -> String {
     if clean.chars().count() > NAME_CHARS { format!("{}…", clean.chars().take(NAME_CHARS).collect::<String>()) } else { clean }
 }
 
+/// A member path as a raster notice writes it: control characters taken out and kept within
+/// [`NAME_CHARS`] characters, trimming the middle when longer so the filename and extension stay
+/// visible (for example to tell a `.ctl` from its same-stem `.dat` inside a long folder path).
+fn raster_name_said(name: &str) -> String {
+    let clean: Vec<char> = name.chars().filter(|c| !c.is_control()).collect();
+    if clean.len() <= NAME_CHARS {
+        return clean.into_iter().collect();
+    }
+    let tail_len = NAME_CHARS / 2;
+    let head_len = NAME_CHARS - tail_len;
+    let head: String = clean.iter().take(head_len).collect();
+    let tail: String = clean.iter().skip(clean.len().saturating_sub(tail_len)).collect();
+    format!("{head}…{tail}")
+}
+
 /// An error from reading the archive's members, which names them, without control characters and
 /// at most a few hundred characters.
 fn error_said(text: &str) -> String {
@@ -6883,16 +6898,16 @@ fn error_said(text: &str) -> String {
     if clean.chars().count() > 4 * NAME_CHARS { format!("{}…", clean.chars().take(4 * NAME_CHARS).collect::<String>()) } else { clean }
 }
 
-/// `names` (at most `limit`, each as [`name_said`] writes it) with the count of the rest.
-fn names_said_within(names: &[String], limit: usize) -> String {
-    let shown: Vec<String> = names.iter().take(limit).map(|n| name_said(n)).collect();
+/// `names` (at most `limit`, each formatted by `say`) with the count of the rest.
+fn names_said_with(names: &[String], limit: usize, say: impl Fn(&str) -> String) -> String {
+    let shown: Vec<String> = names.iter().take(limit).map(|n| say(n)).collect();
     let more = names.len().saturating_sub(limit);
     if more > 0 { format!("{}, and {more} more", shown.join(", ")) } else { shown.join(", ") }
 }
 
 /// `names` (at most [`NAMED_MEMBERS`], each as [`name_said`] writes it) with the count of the rest.
 fn names_said(names: &[String]) -> String {
-    names_said_within(names, NAMED_MEMBERS)
+    names_said_with(names, NAMED_MEMBERS, name_said)
 }
 
 /// What a zip says of the GeoTIFF members it holds that its layers leave out.
@@ -6911,8 +6926,12 @@ fn rasters_said(rasters: &[(String, Vec<String>)]) -> String {
         .iter()
         .take(NAMED_RASTERS)
         .map(|(name, companions)| {
-            let name = name_said(name);
-            if companions.is_empty() { name } else { format!("{name} (with {})", names_said_within(companions, NAMED_RASTERS)) }
+            let name = raster_name_said(name);
+            if companions.is_empty() {
+                name
+            } else {
+                format!("{name} (with {})", names_said_with(companions, NAMED_RASTERS, raster_name_said))
+            }
         })
         .collect();
     let more = count.saturating_sub(NAMED_RASTERS);

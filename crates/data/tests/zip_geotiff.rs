@@ -438,3 +438,20 @@ fn seven_raster_members_name_five_and_count_the_rest() {
     );
     assert!(!note.text.contains("r6.grb2") && !note.text.contains("r7.hgt"), "{}", note.text);
 }
+
+#[test]
+fn long_path_ctl_and_dat_keep_their_filenames_in_the_notice() {
+    let dir = "nested_folder_".repeat(8);
+    let ctl = format!("{dir}/t.ctl");
+    let dat = format!("{dir}/t.dat");
+    assert!(ctl.chars().count() > 80);
+    let bytes = zip(&[
+        ("pts.geojson", SAMPLE_GEOJSON.to_vec()),
+        (ctl.as_str(), b"DSET ^t.dat\n".to_vec()),
+        (dat.as_str(), vec![0xff, 0xfe, 0x00, 0x01]),
+    ]);
+    let layers = read_zip_layers("long_ctl_dat.zip", &bytes, &CsvOptions::default()).unwrap();
+    let note = layers[0].report.messages.iter().find(|n| n.loss == Some(LossCode::DroppedFeature)).unwrap();
+    assert!(note.text.contains("…") && note.text.contains("/t.ctl (with ") && note.text.contains("/t.dat)"), "{}", note.text);
+    assert!(!note.text.contains(&ctl) && !note.text.contains(&dat), "{}", note.text);
+}
