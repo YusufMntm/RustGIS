@@ -269,15 +269,19 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
             Some(code) => s.run_part("map.projection", &json!({"type": code})).map(|_| ()),
             None => Err("a custom definition no projection code names".to_string()),
         };
+        let fallback = match project.crs_fallback {
+            Some(qgis::CrsFallback::Legacy) => "the legacy ProjectCrs",
+            Some(qgis::CrsFallback::Canvas) | None => "the map canvas's system",
+        };
         match set {
             Err(e) => {
                 projected = false;
                 // Web Mercator, as said, whatever projection a new map starts in.
                 let _ = s.run_part("map.projection", &json!({"type": "mercator"}));
                 let detail = match project.crs_error.as_deref() {
-                    Some(err) => format!(
-                        "the project's coordinate system ({err}) didn't read, and the map canvas's system {shown} ({e}), drawn in Web Mercator"
-                    ),
+                    Some(err) => {
+                        format!("the project's coordinate system ({err}) didn't read, and {fallback} {shown} ({e}), drawn in Web Mercator")
+                    }
                     None => format!("the project's coordinate system {shown} ({e}), drawn in Web Mercator"),
                 };
                 report.lost("", NoteKind::Approximated, LossCode::ApproximatedMapProjection, detail);
@@ -289,7 +293,7 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
                 let meridian = if degrees.is_some_and(|g| !g.greenwich) { ", its longitudes taken as from Greenwich" } else { "" };
                 let detail = match project.crs_error.as_deref() {
                     Some(err) => format!(
-                        "the project's coordinate system ({err}) didn't read; the map canvas's system {shown} is drawn in Equirectangular on WGS 84{meridian}"
+                        "the project's coordinate system ({err}) didn't read; {fallback} {shown} is drawn in Equirectangular on WGS 84{meridian}"
                     ),
                     None => format!("the project's coordinate system {shown}, drawn in Equirectangular on WGS 84{meridian}"),
                 };
@@ -302,7 +306,7 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
                         "",
                         NoteKind::Approximated,
                         LossCode::ApproximatedMapProjection,
-                        format!("the project's coordinate system ({err}) didn't read; drawn in the map canvas's system {shown} instead"),
+                        format!("the project's coordinate system ({err}) didn't read; drawn in {fallback} {shown} instead"),
                     );
                 }
                 report_crs_note(&mut report, "", "the project's coordinate system", project.crs_note.as_ref());
@@ -4691,5 +4695,72 @@ mod tests {
         assert_eq!(s_clean.map().projection, rustgis_map::Projection::WebMercator, "{out_clean}");
         assert!(out_clean["notes"].as_array().unwrap().is_empty(), "expected no notice without failed projectCrs: {out_clean}");
         assert!(s_clean.losses_given().is_empty(), "{:?}", s_clean.losses_given());
+    }
+
+    /// When `<projectCrs>` holds an unreadable definition and `mapcanvas/destinationsrs` holds no
+    /// usable system, a usable legacy `properties/SpatialRefSys/ProjectCrs` stands in with exactly
+    /// one `approximated.map-projection` notice naming the substitution; with no legacy element
+    /// either, the project falls back to Web Mercator with one notice; with no `<projectCrs>`, the
+    /// legacy system is used silently.
+    #[test]
+    fn qgis_import_reports_unreadable_project_crs_substituted_by_legacy_crs() {
+        for canvas_xml in [
+            "",
+            "<mapcanvas><destinationsrs><spatialrefsys><authid>USER:100010</authid><wkt>bad canvas wkt</wkt></spatialrefsys></destinationsrs></mapcanvas>",
+        ] {
+            let qgs = format!(
+                r#"<qgis version="3.40.0">
+                <projectCrs><spatialrefsys><authid>USER:100009</authid><wkt>not valid wkt</wkt></spatialrefsys></projectCrs>
+                {canvas_xml}
+                <properties><SpatialRefSys><ProjectCrs type="QString">EPSG:32633</ProjectCrs></SpatialRefSys></properties>
+                <projectlayers/>
+            </qgis>"#
+            );
+            let mut s = Session::new(crate::Project::default());
+            let out = s.run("project.importQgis", &json!({"text": qgs})).unwrap();
+            assert_eq!(s.map().projection, rustgis_map::Projection::Custom("EPSG:32633".into()), "{out}");
+            let notes = out["notes"].as_array().unwrap();
+            assert_eq!(notes.len(), 1, "expected one substitution notice: {out}");
+            assert_eq!(notes[0]["layer"], "", "{out}");
+            assert_eq!(notes[0]["loss"], LossCode::ApproximatedMapProjection.spec().id, "{out}");
+            let text = notes[0]["text"].as_str().unwrap();
+            assert!(
+                text.contains("USER:100009") && text.contains("WKT:") && text.contains("EPSG:32633") && text.contains("legacy ProjectCrs"),
+                "notice should name failed projectCrs and legacy substitution: {text}"
+            );
+            let losses: Vec<_> = s.losses_given().iter().filter(|(c, _)| *c == LossCode::ApproximatedMapProjection).collect();
+            assert_eq!(losses.len(), 1, "{losses:?}");
+        }
+
+        // Clean control: without `<projectCrs>` or canvas CRS, legacy `ProjectCrs` is used silently.
+        let clean = r#"<qgis version="2.18.0">
+            <properties><SpatialRefSys><ProjectCrs type="QString">EPSG:32633</ProjectCrs></SpatialRefSys></properties>
+            <projectlayers/>
+        </qgis>"#;
+        let mut s_clean = Session::new(crate::Project::default());
+        let out_clean = s_clean.run("project.importQgis", &json!({"text": clean})).unwrap();
+        assert_eq!(s_clean.map().projection, rustgis_map::Projection::Custom("EPSG:32633".into()), "{out_clean}");
+        assert!(out_clean["notes"].as_array().unwrap().is_empty(), "expected no notice without failed projectCrs: {out_clean}");
+        assert!(s_clean.losses_given().is_empty(), "{:?}", s_clean.losses_given());
+
+        // Without any usable legacy element either, falls back to Web Mercator with one notice as before.
+        let no_legacy = r#"<qgis version="3.40.0">
+            <projectCrs><spatialrefsys><authid>USER:100009</authid><wkt>not valid wkt</wkt></spatialrefsys></projectCrs>
+            <projectlayers/>
+        </qgis>"#;
+        let mut s_none = Session::new(crate::Project::default());
+        let out_none = s_none.run("project.importQgis", &json!({"text": no_legacy})).unwrap();
+        assert_eq!(s_none.map().projection, rustgis_map::Projection::WebMercator, "{out_none}");
+        let notes = out_none["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 1, "expected one Web Mercator fallback notice: {out_none}");
+        assert_eq!(notes[0]["layer"], "", "{out_none}");
+        assert_eq!(notes[0]["loss"], LossCode::ApproximatedMapProjection.spec().id, "{out_none}");
+        let text = notes[0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("USER:100009") && text.contains("WKT:") && text.contains("Web Mercator"),
+            "notice should name failed projectCrs and Web Mercator fallback: {text}"
+        );
+        let losses: Vec<_> = s_none.losses_given().iter().filter(|(c, _)| *c == LossCode::ApproximatedMapProjection).collect();
+        assert_eq!(losses.len(), 1, "{losses:?}");
     }
 }

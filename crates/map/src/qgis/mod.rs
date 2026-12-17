@@ -1078,6 +1078,16 @@ fn effect_of(layer: &crate::Layer) -> Option<&'static str> {
     }
 }
 
+/// Which fallback element supplied [`Project::crs`] when the primary coordinate system did not
+/// read, so import notes can name what stood in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrsFallback {
+    /// `mapcanvas/destinationsrs`.
+    Canvas,
+    /// Legacy `properties/SpatialRefSys/ProjectCrs`.
+    Legacy,
+}
+
 /// A QGIS project's layers and view, read from its `.qgs` text.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Project {
@@ -1090,8 +1100,12 @@ pub struct Project {
     pub crs_authid: Option<String>,
     /// Why `projectCrs` could not be resolved (naming each definition kind tried and its parser
     /// error), when non-empty definitions were present and none could be parsed; also kept when
-    /// `mapcanvas/destinationsrs` was substituted so import notes can report the fallback.
+    /// `mapcanvas/destinationsrs` or legacy `properties/SpatialRefSys/ProjectCrs` was substituted
+    /// so import notes can report the fallback.
     pub crs_error: Option<String>,
+    /// Which fallback element supplied `crs` when the primary coordinate system did not read (for
+    /// import notes); `None` when no substitution happened.
+    pub crs_fallback: Option<CrsFallback>,
     /// Datum or transformation approximation note from parsing an embedded WKT or PROJ definition.
     pub crs_note: Option<rustgis_data::loss::Note>,
     /// The view when it was saved: [xmin, ymin, xmax, ymax] in the project's coordinate system.
@@ -1182,25 +1196,40 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
     let canvas = root.children().find(|c| c.has_tag_name("mapcanvas") && c.attribute("name").is_none_or(|n| n == "theMapCanvas"));
     let from_project = child(root, "projectCrs").and_then(resolve_srs);
     let from_canvas = canvas.and_then(|c| child(c, "destinationsrs")).and_then(resolve_srs);
-    let project_srs = match (from_project, from_canvas) {
-        (Some(p), _) if p.crs.is_some() => Some(p),
+    let format_failed = |failed: ResolvedSrs| match (failed.authid.as_deref(), failed.error) {
+        (Some(a), Some(e)) if !e.starts_with("authid ") => Some(format!("{a}: {e}")),
+        (_, e) => e,
+    };
+    let (primary, mut crs_fallback) = match (from_project, from_canvas) {
+        (Some(p), _) if p.crs.is_some() => (Some(p), None),
         (Some(p), Some(mut c)) if c.crs.is_some() => {
-            c.error = match (p.authid.as_deref(), p.error) {
-                (Some(a), Some(e)) if !e.starts_with("authid ") => Some(format!("{a}: {e}")),
-                (_, e) => e,
-            };
-            Some(c)
+            c.error = format_failed(p);
+            (Some(c), Some(CrsFallback::Canvas))
         }
-        (None, Some(c)) if c.crs.is_some() => Some(c),
-        (Some(p), _) => Some(p),
-        (None, Some(c)) => Some(c),
-        (None, None) => child(root, "properties")
+        (None, Some(c)) if c.crs.is_some() => (Some(c), None),
+        (Some(p), _) => (Some(p), None),
+        (None, Some(c)) => (Some(c), None),
+        (None, None) => (None, None),
+    };
+    let project_srs = if primary.as_ref().is_some_and(|s| s.crs.is_some()) {
+        primary
+    } else {
+        let legacy = child(root, "properties")
             .and_then(|p| child(p, "SpatialRefSys"))
             .and_then(|s| child(s, "ProjectCrs"))
             .and_then(|p| p.text())
             .map(str::trim)
             .filter(|t| t.contains(':'))
-            .map(resolve_authid_only),
+            .map(resolve_authid_only);
+        match (primary, legacy) {
+            (Some(failed), Some(mut l)) if l.crs.is_some() => {
+                l.error = format_failed(failed);
+                crs_fallback = Some(CrsFallback::Legacy);
+                Some(l)
+            }
+            (Some(failed), _) => Some(failed),
+            (None, legacy) => legacy,
+        }
     };
     let (crs, crs_authid, crs_error, crs_note) = match project_srs {
         Some(s) => (s.crs, s.authid, s.error, s.note),
@@ -1211,6 +1240,7 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
         crs,
         crs_authid,
         crs_error,
+        crs_fallback,
         crs_note,
         extent: canvas.and_then(|c| child(c, "extent")).and_then(extent_of),
         layers: Vec::new(),
