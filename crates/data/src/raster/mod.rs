@@ -2092,6 +2092,17 @@ impl Raster {
             (x, y)
         }
     }
+
+    /// Ground cell size `(dx, dy)` at `row`'s centre for a Mercator raster: the stored cell size
+    /// multiplied by [`Crs::mercator_ground_scale`] at that row's centre latitude. `None` for any
+    /// non-Mercator coordinate system or a row whose latitude cannot be found.
+    pub fn mercator_row_cell_size(&self, row: usize) -> Option<(f64, f64)> {
+        let (x, y) = self.cell_size();
+        let at = self.transform.to_world(f64::from(self.width) * 0.5, row as f64 + 0.5);
+        let lat = self.transformer.to_lonlat_unnoted(at)?.y;
+        let scale = self.crs.mercator_ground_scale(lat)?;
+        Some((x * scale, y * scale))
+    }
 }
 
 /// Reads a raster file by path: a picture with a world file beside it placed by it (#2075).

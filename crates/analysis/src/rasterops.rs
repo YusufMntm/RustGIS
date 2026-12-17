@@ -252,11 +252,39 @@ impl TerrainCounter {
     }
 }
 
+/// How terrain functions (`slope`, `aspect`, `hillshade`) measure cell sizes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TerrainMethod {
+    /// Stored cell sizes (geographic rasters converted at their centre latitude): the default.
+    #[default]
+    Planar,
+    /// On a Mercator elevation model, each row's x and y cell sizes are scaled by
+    /// [`Crs::mercator_ground_scale`] at that row's centre latitude. Other coordinate systems
+    /// keep their planar cell sizes.
+    Ground,
+}
+
+impl TerrainMethod {
+    /// The method named `name` (`"planar"` or `"ground"`, ignoring ASCII case); `None` for any other.
+    pub fn named(name: &str) -> Option<TerrainMethod> {
+        if name.eq_ignore_ascii_case("planar") {
+            Some(TerrainMethod::Planar)
+        } else if name.eq_ignore_ascii_case("ground") {
+            Some(TerrainMethod::Ground)
+        } else {
+            None
+        }
+    }
+}
+
 /// Draw the interior from three borrowed rows; edges and no-data keep the scalar path. On
 /// `threads` threads (none: as many as pay off). Each output row is made from the
 /// three input rows around it and written where it lies, so rows go on several threads (#1252).
 /// Its cells measured on `ground` when given ([`Raster::cell_size_m_on`]), as the whole raster of
-/// which `r` is a part measures them, else on `r`'s own.
+/// which `r` is a part measures them, else on `r`'s own. With [`TerrainMethod::Ground`] on a
+/// Mercator raster, each row's cell size is scaled by [`Crs::mercator_ground_scale`] at that
+/// row's centre latitude.
+#[expect(clippy::too_many_arguments, reason = "internal traversal shared by terrain_reported and its parallel-equivalence tests")]
 fn terrain_counted_on(
     threads: Option<usize>,
     r: &Raster,
@@ -264,12 +292,15 @@ fn terrain_counted_on(
     zf: f64,
     ground: Option<&Extent>,
     core: Option<[usize; 4]>,
+    method: TerrainMethod,
     f: impl Fn(f64, f64) -> f64 + Sync,
 ) -> Result<(Vec<f32>, TerrainEdges), String> {
     let (w, h) = (r.width as usize, r.height as usize);
     let cell = ground.map_or_else(|| r.cell_size_m(), |g| r.cell_size_m_on(g));
+    let use_ground = method == TerrainMethod::Ground && r.crs.is_mercator();
+    let row_cell = |row: usize| -> (f64, f64) { if use_ground { r.mercator_row_cell_size(row).unwrap_or(cell) } else { cell } };
     let counts = TerrainCounter::new(core);
-    let scalar = |c, row| {
+    let scalar_with = |c: i64, row: i64, cell: (f64, f64)| {
         z(r, data, c, row)?;
         let (x, y) = gradient(r, data, c, row, zf, cell)?;
         let value = f(x, y);
@@ -278,6 +309,7 @@ fn terrain_counted_on(
         }
         Some(value)
     };
+    let scalar = |c: i64, row: i64| scalar_with(c, row, row_cell(row.max(0) as usize));
     let Some(len) = w.checked_mul(h) else { return per_cell(r, 1, scalar).map(|pixels| (pixels, counts.finish())) };
     if w < 3 || h < 3 || data.len() != len {
         return per_cell(r, 1, scalar).map(|pixels| (pixels, counts.finish()));
@@ -292,8 +324,9 @@ fn terrain_counted_on(
         threads,
         || (),
         |_, row, line: &mut [f32]| {
+            let cell = row_cell(row);
             // The first and last rows, and each row's first and last cells, take the edge path.
-            let edge = |col: usize| value(scalar(col as i64, row as i64));
+            let edge = |col: usize| value(scalar_with(col as i64, row as i64, cell));
             let (Some(top), Some(mid), Some(bottom)) = (
                 row.checked_sub(1).and_then(|t| data.get(t * w..(t + 1) * w)),
                 data.get(row * w..(row + 1) * w),
@@ -346,6 +379,7 @@ pub fn terrain_reported(
     zf: f64,
     ground: Option<&Extent>,
     core: Option<[usize; 4]>,
+    method: TerrainMethod,
     function: TerrainFunction,
 ) -> Result<(Vec<f32>, TerrainEdges, usize), String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -356,7 +390,7 @@ pub fn terrain_reported(
         _ => (0.0, 0.0),
     };
     let (cos_zen, sin_zen, cos_az, sin_az) = (zen.cos(), zen.sin(), az.cos(), az.sin());
-    let (pixels, edges) = terrain_counted_on(None, r, data, zf, ground, core, |gx, gy| match function {
+    let (pixels, edges) = terrain_counted_on(None, r, data, zf, ground, core, method, |gx, gy| match function {
         TerrainFunction::Slope => gx.hypot(gy).atan().to_degrees(),
         TerrainFunction::SlopePercent => {
             let value = 100.0 * gx.hypot(gy);
@@ -397,7 +431,7 @@ pub fn slope(r: &Raster, b: usize, zf: f64) -> Result<Vec<f32>, String> {
 /// [`slope`] of `r`, a part of a raster covering `ground`, its cells measured as the whole's are
 /// ([`Raster::cell_size_m_on`]); `None`: `r` is the whole.
 pub fn slope_on(r: &Raster, b: usize, zf: f64, ground: Option<&Extent>) -> Result<Vec<f32>, String> {
-    terrain_reported(r, b, zf, ground, None, TerrainFunction::Slope).map(|(pixels, _, _)| pixels)
+    terrain_reported(r, b, zf, ground, None, TerrainMethod::Planar, TerrainFunction::Slope).map(|(pixels, _, _)| pixels)
 }
 
 /// Slope as percent rise: 100 times the gradient magnitude, equivalent to 100 × tan(angle in radians).
@@ -420,7 +454,8 @@ pub const PERCENT_OVERFLOW: &str = "percent slope cells exceed the Float32 range
 /// part of a raster read with a margin, whose cells past the range the caller counts only where
 /// it keeps them.
 pub fn slope_percent_cells_on(r: &Raster, b: usize, zf: f64, ground: Option<&Extent>) -> Result<(Vec<f32>, usize), String> {
-    terrain_reported(r, b, zf, ground, None, TerrainFunction::SlopePercent).map(|(pixels, _, overflow)| (pixels, overflow))
+    terrain_reported(r, b, zf, ground, None, TerrainMethod::Planar, TerrainFunction::SlopePercent)
+        .map(|(pixels, _, overflow)| (pixels, overflow))
 }
 
 /// Aspect: the compass direction the slope faces, in degrees (flat cells are -1).
@@ -430,7 +465,7 @@ pub fn aspect(r: &Raster, b: usize) -> Result<Vec<f32>, String> {
 
 /// [`aspect`], as [`slope_on`].
 pub fn aspect_on(r: &Raster, b: usize, ground: Option<&Extent>) -> Result<Vec<f32>, String> {
-    terrain_reported(r, b, 1.0, ground, None, TerrainFunction::Aspect).map(|(pixels, _, _)| pixels)
+    terrain_reported(r, b, 1.0, ground, None, TerrainMethod::Planar, TerrainFunction::Aspect).map(|(pixels, _, _)| pixels)
 }
 
 /// Hillshade (1–255) lit from `azimuth` and `altitude` degrees: a cell in full shadow is 1, so
@@ -449,7 +484,8 @@ pub fn hillshade(r: &Raster, b: usize, azimuth: f64, altitude: f64, zf: f64) -> 
 /// (cos zenith − sin zenith · (gy · cos azimuth + gx · sin azimuth)) / √(1 + p²): a square root a
 /// cell and no trigonometry. Where 1 + p² overflows, the angles are taken instead.
 pub fn hillshade_on(r: &Raster, b: usize, azimuth: f64, altitude: f64, zf: f64, ground: Option<&Extent>) -> Result<Vec<f32>, String> {
-    terrain_reported(r, b, zf, ground, None, TerrainFunction::Hillshade { azimuth, altitude }).map(|(pixels, _, _)| pixels)
+    terrain_reported(r, b, zf, ground, None, TerrainMethod::Planar, TerrainFunction::Hillshade { azimuth, altitude })
+        .map(|(pixels, _, _)| pixels)
 }
 
 /// What a result says of its `n` cells whose value is finite but past the range of 32-bit floats,
@@ -4078,7 +4114,7 @@ mod tests {
         ground: Option<&Extent>,
         f: impl Fn(f64, f64) -> f64 + Sync,
     ) -> Result<Vec<f32>, String> {
-        terrain_counted_on(threads, r, data, zf, ground, None, f).map(|(pixels, _)| pixels)
+        terrain_counted_on(threads, r, data, zf, ground, None, TerrainMethod::Planar, f).map(|(pixels, _)| pixels)
     }
 
     /// A grid the machine can't hold is an error naming its size, not the end of the program
@@ -5198,19 +5234,21 @@ mod tests {
         let mut r = Raster::new("height", 5, 5, vec![values], gt, Crs::WebMercator, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
         let f = |x: f64, y: f64| x.hypot(y).atan().to_degrees();
         let data = band(&r, 0).unwrap();
-        let (want, full) = terrain_counted_on(Some(1), &r, data, 1.0, None, Some([0, 0, 5, 5]), f).unwrap();
+        let (want, full) = terrain_counted_on(Some(1), &r, data, 1.0, None, Some([0, 0, 5, 5]), TerrainMethod::Planar, f).unwrap();
         assert_eq!(full, TerrainEdges { clamped: 16, filled: 8, at_most: false });
         assert_eq!(want[12], NODATA);
         for threads in [2, 7] {
-            let (got, counts) = terrain_counted_on(Some(threads), &r, data, 1.0, None, Some([0, 0, 5, 5]), f).unwrap();
+            let (got, counts) =
+                terrain_counted_on(Some(threads), &r, data, 1.0, None, Some([0, 0, 5, 5]), TerrainMethod::Planar, f).unwrap();
             assert_eq!(got, want);
             assert_eq!(counts, full);
         }
-        let (got, inner) = terrain_counted_on(Some(1), &r, data, 1.0, None, Some([1, 1, 4, 4]), f).unwrap();
+        let (got, inner) = terrain_counted_on(Some(1), &r, data, 1.0, None, Some([1, 1, 4, 4]), TerrainMethod::Planar, f).unwrap();
         assert_eq!(got, want, "counting a core does not clip the computed raster");
         assert_eq!(inner, TerrainEdges { clamped: 0, filled: 8, at_most: false });
         r.bands[0].data[12] = 10.0;
-        let (_, clean) = terrain_counted_on(Some(1), &r, band(&r, 0).unwrap(), 1.0, None, Some([1, 1, 4, 4]), f).unwrap();
+        let (_, clean) =
+            terrain_counted_on(Some(1), &r, band(&r, 0).unwrap(), 1.0, None, Some([1, 1, 4, 4]), TerrainMethod::Planar, f).unwrap();
         assert_eq!(clean, TerrainEdges::default());
     }
 

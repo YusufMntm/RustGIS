@@ -505,6 +505,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("ascii-grid-crs", command_uses_ascii_crs),
     ("geotiff-crs", command_gives_geotiff_crs),
     ("slope-percent", command_uses_percent_slope),
+    ("terrain-method", command_uses_terrain_method),
     ("layer-credit", command_sets_layer_credit),
     ("tabulate-intersection-unit", command_uses_tabulate_unit),
     ("tabulate-intersection-empty-zones", command_uses_tabulate_empty_zones),
@@ -2719,6 +2720,23 @@ fn command_uses_percent_slope(id: &str, params: &serde_json::Value) -> bool {
         "raster.functionChain" => params.get("steps").and_then(serde_json::Value::as_array).is_some_and(|steps| steps.iter().any(percent)),
         "script.run" => {
             params.get("script").and_then(serde_json::Value::as_str).is_some_and(|s| script_uses(s, command_uses_percent_slope))
+        }
+        _ => false,
+    }
+}
+
+/// A saved `raster.function` or `raster.functionChain` terrain step with `"method": "ground"`
+/// (#4255): an older reader ignores `method` and computes planar cell sizes.
+fn command_uses_terrain_method(id: &str, params: &serde_json::Value) -> bool {
+    let ground = |p: &serde_json::Value| {
+        matches!(p.get("function").and_then(serde_json::Value::as_str), Some("slope" | "aspect" | "hillshade"))
+            && p.get("method").and_then(serde_json::Value::as_str).is_some_and(|m| m.eq_ignore_ascii_case("ground"))
+    };
+    match id {
+        "raster.function" => ground(params),
+        "raster.functionChain" => params.get("steps").and_then(serde_json::Value::as_array).is_some_and(|steps| steps.iter().any(ground)),
+        "script.run" => {
+            params.get("script").and_then(serde_json::Value::as_str).is_some_and(|s| script_uses(s, command_uses_terrain_method))
         }
         _ => false,
     }
@@ -5174,6 +5192,8 @@ mod tests {
             (&["geotiff-crs"], "layer.addData", json!({"path": "local.tif", "crs": "EPSG:31255"})),
             (&["slope-percent"], "raster.function", json!({"function": "slope", "units": "percent"})),
             (&["slope-percent"], "raster.functionChain", json!({"steps": [{"function": "slope", "units": "percent"}]})),
+            (&["terrain-method"], "raster.function", json!({"function": "slope", "method": "ground"})),
+            (&["terrain-method"], "raster.functionChain", json!({"steps": [{"function": "hillshade", "method": "ground"}]})),
             (&["tabulate-intersection-unit"], "tabulateIntersection", json!({"areaUnit": "ac"})),
             (&["tabulate-intersection-empty-zones"], "tabulateIntersection", json!({"includeEmptyZones": true})),
             (&["layout-element-background"], "layout.update", json!({"element": 1, "background": {}})),
