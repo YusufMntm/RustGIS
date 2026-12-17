@@ -120,6 +120,14 @@ Cells of a raster inside the area asked for were left out, because they could no
 
 **What to do:** Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster. For an interpolation, give a cell size that divides the latitudes asked for, or, near a pole, a `crs` that holds it, such as a polar stereographic one.
 
+### `dropped.overlap` { #dropped.overlap }
+
+Tiles of a raster mosaic overlap and hold different values there. The mosaic shows the first tile listed, so the later tiles' values in those cells were left out.
+
+**Where you see it:** Add Raster Mosaic (`stac.addMosaic`), and **Download as mosaic** in the STAC Search pane. The notice gives how many values differed, at the detail the mosaic was read at.
+
+**What to do:** Put the tile to show first in the list, or clip the tiles so they don't overlap.
+
 ### `dropped.outside-input` { #dropped.outside-input }
 
 Cells of a raster were left without a value in a result because they lie outside another raster the result combines them with, so there was nothing to combine them with there.
@@ -218,6 +226,14 @@ A raster's colour table was not kept: its colour indexes were resampled as grey 
 raster with a colour table, held or read in place from its file.
 
 **What to do:** Draw the result with a colour ramp or classes; where the table's colours must be kept at a coarser size, export the map at a lower resolution instead of resampling the raster.
+
+### `dropped.class-names` { #dropped.class-names }
+
+A raster's class names were not kept because resampling can mix the values they describe.
+
+**Where you see it:** georeferencing or projecting a raster with bilinear, cubic or average resampling.
+
+**What to do:** Use nearest-neighbour or mode resampling to keep class names, or set the class names again on the resampled values.
 
 ### `dropped.transparency-mask` { #dropped.transparency-mask }
 
@@ -518,9 +534,9 @@ latitude, or draw the line yourself; for a saved setting, convert the layer's la
 
 ### `dropped.label-priority` { #dropped.label-priority }
 
-A label class's priority, which orders its labels where they compete, was removed: a field it reads was deleted, or a style or symbology with it was put on a layer that doesn't have its fields or where it gives no number; or it is kept but doesn't read on the layer's fields when a project is opened or labels are turned on. The class's labels are placed as without one.
+A label class's priority, which orders its labels where they compete, was removed: a field it reads was deleted, or a style or symbology with it was put on a layer that doesn't have its fields or where it gives no number; or it is kept but can give labels no number: its fields are gone or hold dates when a project is opened, labels are turned on or the layer's source gives other fields, or a refreshed service gives text in them. Labels it gives no number come after any it gives one.
 
-**Where you see it:** deleting a field (`edit.deleteField`) that a label class's priority reads; or applying a saved style (`style.apply`) or pasting symbology onto a layer that can't rank by its priority (with the copied labels on, a paste whose priority doesn't read there is refused instead). Opening a project, importing maps or adding a layer file whose layer lacks the priority's field keeps the priority and says so, as turning labels on does: it ranks again when the field is back.
+**Where you see it:** deleting a field (`edit.deleteField`) that a label class's priority reads; or applying a saved style (`style.apply`) or pasting symbology onto a layer that can't rank by its priority (with the copied labels on, a paste whose priority doesn't read there is refused instead). Opening a project, importing maps or adding a layer file whose layer lacks the priority's field keeps the priority and says so, as do turning labels on, refreshing a service, replacing a GeoPackage table's contents, and reading a source that gives dates in what was a text field: it ranks again when the field gives numbers again.
 
 **What to do:** Set the label class's priority field again, in the Labeling pane or with labels.placement, to a field of the layer.
 
@@ -561,6 +577,14 @@ RustGIS reads, such as a fitness device's heart rate and cadence in `extensions`
 with details of their own (a route is read as a line, without its points' names or times).
 
 **What to do:** Keep the source file. Export the details you need to another format before importing, or read them with a tool that keeps them.
+
+### `dropped.elevation-tiles` { #dropped.elevation-tiles }
+
+Elevation tiles that were asked for couldn't be read or were not heights, or held pixels that were not opaque, so their cells have no value in the elevation raster made from them.
+
+**Where you see it:** Elevation From Tiles (`raster.elevationFromTiles`), when a tile of the box fails (a server that errors or has none there), doesn't arrive within two minutes, isn't a square image of 16 to 1,024 cells a side matching the first valid tile, or holds pixels that are not opaque. One notice carries the tile count, the non-opaque cell count, or both, and the affected cells have no value. The command checks dimensions and opacity only (not whether an opaque tile's colours encode elevation), so check the tiles address and encoding. Where no tile can be read, or no output cell holds a height, the command stops with an error instead.
+
+**What to do:** Check the tiles address and that its server has tiles over the box, then make the raster again; a tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for). A smaller bbox or a lower zoom asks for fewer tiles.
 
 ## Changed
 
@@ -693,6 +717,14 @@ Positions were moved to fit the coordinate system they were written in, for exam
 
 **What to do:** Export in a coordinate system that holds the positions, such as WGS 84.
 
+### `changed.elevation-box` { #changed.elevation-box }
+
+The box asked for reached past the area elevation tiles cover (longitudes within 180 degrees, latitudes within 85.05 degrees), so the elevation raster was made for the part of it inside that area.
+
+**Where you see it:** Elevation From Tiles (`raster.elevationFromTiles`), when the box (or the view, by default) reaches past 85.05 degrees north or south, or past 180 degrees east or west. The notice says the box was cut there.
+
+**What to do:** Ask for a box inside the area the tiles cover; elevation tiles have none beyond it.
+
 ### `changed.label-field` { #changed.label-field }
 
 A label class of a saved style applied to a layer named a field the layer doesn't have, so it labels another of the layer's fields: the Default class keeps the layer's own label field, and another class takes the Default class's field (or the first field that looks like a name).
@@ -745,11 +777,11 @@ A multipatch was drawn flat instead of as its 3D faces: as its footprint, with i
 
 ### `approximated.overview` { #approximated.overview }
 
-A raster's overview values were used instead of full-resolution samples.
+A raster's overview values were used instead of full-resolution samples, including for a georeference or projection warp.
 
-**Where you see it:** reading spectral zones or surface elevations from a reduced raster, or spectral points from a held overview; an elevation profile (`profile.*`) of a raster read in place, read in the app's window from the overview the layer holds; a line of sight (`analysis.lineOfSight`) of a raster read in place, where the app couldn't read its file first (a desktop script's line, the Assistant, or an agent attached to the app); either one where the raster's file isn't there now, or where the line crosses 180° or lies at or past a world raster's edge, read from the overview the layer holds, or read from a coarser level of the file when the part under the line is more than a run holds. Standalone in-place spectral point and zone reads, and feature creation with an in-place elevation surface, use full-resolution values. Synchronous browser scripts and desktop script lines beyond the prepared prefix can still sample a held overview and report this loss.
+**Where you see it:** georeferencing or projecting a raster from a held overview; reading spectral zones or surface elevations from a reduced raster, or spectral points from a held overview; an elevation profile (`profile.*`) of a raster read in place, read in the app's window from the overview the layer holds; a line of sight (`analysis.lineOfSight`) of a raster read in place, where the app couldn't read its file first (a desktop script's line, the Assistant, or an agent attached to the app); either one where the raster's file isn't there now, or where the line crosses 180° or lies at or past a world raster's edge, read from the overview the layer holds, or read from a coarser level of the file when the part under the line is more than a run holds. Standalone in-place spectral point and zone reads, and feature creation with an in-place elevation surface, use full-resolution values. Synchronous browser scripts and desktop script lines beyond the prepared prefix can still sample a held overview and report this loss.
 
-**What to do:** Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter. To read the raster's file, run a profile through `rustgis-cli mcp` (not attached to the app) or a script outside the app, and a line of sight there or from the Workflows pane. A profile over a part too large can be read as shorter lines. A line of sight can't be split, which moves its observer or target; a viewshed from the same observer (`analysis.viewshed`) can check a target on the ground, but it can read a coarser level of a large file too, where it can miss ground narrower than a cell of that level, and it doesn't cross the east–west edge of a raster round the whole Earth.
+**What to do:** Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter. Before georeferencing or projecting, load the full-resolution raster when full-resolution values matter. To read the raster's file, run a profile through `rustgis-cli mcp` (not attached to the app) or a script outside the app, and a line of sight there or from the Workflows pane. A profile over a part too large can be read as shorter lines. A line of sight can't be split, which moves its observer or target; a viewshed from the same observer (`analysis.viewshed`) can check a target on the ground, but it can read a coarser level of a large file too, where it can miss ground narrower than a cell of that level, and it doesn't cross the east–west edge of a raster round the whole Earth.
 
 ### `approximated.feature-sample` { #approximated.feature-sample }
 
@@ -773,19 +805,19 @@ Symbol levels were drawn less strictly than set: part of a layer was drawn a fea
 
 ### `approximated.polygons-inverted` { #approximated.polygons-inverted }
 
-A polygon layer set to be filled outside its polygons drew them filled instead: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or the rings it cuts out of the view have more vertices than memory allows copying.
+A polygon layer set to be filled outside its polygons drew them filled instead: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or the rings it cuts out of the view have more vertices than memory allows copying. An imported style's inverted polygon renderer was left out where the layer can't take it: on a layer of lines or points it draws with the renderer inside it, on a graphics layer each graphic with its own symbol; one with no renderer inside it, or none RustGIS reads, or a heat map, draws without it.
 
-**Where you see it:** drawing a map or exporting it with **Fill outside** on (`layer.invertPolygons`) for a layer read in place from its file, styled feature by feature, extruded or with too many vertices in view, or on the globe.
+**Where you see it:** drawing a map or exporting it with **Fill outside** on (`layer.invertPolygons`) for a layer read in place from its file, styled feature by feature, extruded or with too many vertices in view, or on the globe. Also importing a QGIS project or style (`.qgs`, `.qgz`, `.qml`) whose inverted polygon renderer the layer can't draw so.
 
-**What to do:** Load the whole layer (Load All Features, `layer.loadAll`) to fill outside it; on the globe, switch to a flat map; style the layer by class, not feature by feature, and without extrusion; zoom in, or filter or clip the layer to fewer features.
+**What to do:** Load the whole layer (Load All Features, `layer.loadAll`) to fill outside it; on the globe, switch to a flat map; style the layer by class, not feature by feature, and without extrusion; zoom in, or filter or clip the layer to fewer features. Apply a style with an inverted polygon renderer to a polygon layer, with a renderer inside it.
 
 ### `approximated.merged-features` { #approximated.merged-features }
 
-A layer set to merge its features drew them apart, each with its own outline or line ends: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or its lines and polygons have more vertices than memory allows merging.
+A layer set to merge its features drew them apart, each with its own outline or line ends: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or its lines and polygons have more vertices than memory allows merging. An imported style's merged feature renderer was left out where the layer can't take it: on a layer of points it draws with the renderer inside it, on a graphics layer each graphic with its own symbol; one with no renderer inside it, or none RustGIS reads, or a heat map, draws without it.
 
-**Where you see it:** drawing a map or exporting it with **Merge features** on (`layer.mergeFeatures`) for a layer read in place from its file, styled feature by feature, extruded or too large to merge, or on the globe.
+**Where you see it:** drawing a map or exporting it with **Merge features** on (`layer.mergeFeatures`) for a layer read in place from its file, styled feature by feature, extruded or too large to merge, or on the globe. Also importing a QGIS project or style (`.qgs`, `.qgz`, `.qml`) whose merged feature renderer the layer can't draw so.
 
-**What to do:** Load the whole layer (Load All Features, `layer.loadAll`) to merge its features; on the globe, switch to a flat map to see them merged; style the layer by class, not feature by feature, and without extrusion; filter or clip a layer too large to merge to fewer features.
+**What to do:** Load the whole layer (Load All Features, `layer.loadAll`) to merge its features; on the globe, switch to a flat map to see them merged; style the layer by class, not feature by feature, and without extrusion; filter or clip a layer too large to merge to fewer features. Apply a style with a merged feature renderer to a line or polygon layer, with a renderer inside it.
 
 ### `approximated.style-effect` { #approximated.style-effect }
 
@@ -863,9 +895,17 @@ A terrain result measured a Mercator elevation model's cells as they are stored,
 
 A raster on another grid or coordinate system was resampled onto the output grid so its cells could be combined with the primary raster.
 
-**Where you see it:** Band Math (`raster.function` with `"function": "bandMath"`) when an expression quotes another raster layer (`'cover'`, `'cover'.b2`) whose grid or coordinate system differs from the primary `layer`. One notice names each resampled layer, the primary raster and the resampling method used (`nearest` by default for integer rasters, `bilinear` otherwise, or the explicit `resampling` parameter). Layers already on the same grid get no notice. Change Detection (`raster.change`) says it when the second raster (`after`) is on another grid than the first (`before`); it takes each cell's nearest cell and has no `resampling` parameter, so project the second raster onto the first one's grid (`raster.project` with `grid`) to choose the method. A whole-number raster with no no-data value gets 0, a value, in the cells of that grid it doesn't cover, and Change Detection then compares those zeros without counting them as outside it: clip the first raster to the area both cover instead.
+**Where you see it:** Band Math (`raster.function` with `"function": "bandMath"`, or a `bandMath` step in `raster.functionChain`) when an expression quotes another raster layer or earlier step `id` (`'cover'`, `'cover'.b2`) whose grid or coordinate system differs from the step's input grid. One notice names each resampled raster, the target grid and the resampling method used (`nearest` by default for integer rasters, `bilinear` otherwise, or the explicit `resampling` parameter). Inputs already on the same grid get no notice. Change Detection (`raster.change`) says it when the second raster (`after`) is on another grid than the first (`before`); it takes each cell's nearest cell and has no `resampling` parameter, so project the second raster onto the first one's grid (`raster.project` with `grid`) to choose the method. A whole-number raster with no no-data value gets 0, a value, in the cells of that grid it doesn't cover, and Change Detection then compares those zeros without counting them as outside it: clip the first raster to the area both cover instead.
 
 **What to do:** Project the raster onto the output grid beforehand (`raster.project` with `grid`), or pass `resampling` to choose how it is sampled.
+
+### `approximated.map-projection` { #approximated.map-projection }
+
+The map couldn't take a coordinate system as its projection, such as a QGIS project's custom system that no EPSG or ESRI code names or a geographic system on another datum or prime meridian, so it is drawn in Web Mercator or in Equirectangular (plate carrée) on WGS 84 instead; the layers keep their own systems.
+
+**Where you see it:** Import QGIS Project (`project.importQgis`) when the project's coordinate system is a custom definition (a `USER:…` code with embedded WKT or PROJ) that no EPSG or ESRI code names, one RustGIS can't read or draw a map in, or a geographic system on a datum other than WGS 84 or a prime meridian other than Greenwich (drawn in Equirectangular on WGS 84, with longitudes taken as from Greenwich when the meridian differs). Layers whose files have no coordinate system of their own still take the definition embedded for them.
+
+**What to do:** Set the map's projection yourself (map.projection) to an EPSG or ESRI code for the system, or for one near it.
 
 ### `approximated.staging-scale` { #approximated.staging-scale }
 

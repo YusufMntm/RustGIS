@@ -654,8 +654,9 @@ Only what you changed is written: the columns whose values differ, and the geome
 (converted back to the table's coordinate system and single or multi type). RustGIS keeps x and y
 only, so where the table holds heights or measures (Z or M), in a column declared with them or in
 the row's own geometry, an edited or new geometry would lose them or be given made-up ones: the
-save is refused and nothing is written. Undo the shape edits to save the rest, or export the layer
-to a new table or file. A new row
+save is refused and nothing is written. So is an edited geometry of a row loaded with only some of
+its parts, such as a collection of a point and a polygon, which the save would reduce to the parts
+loaded. Undo the shape edits to save the rest, or export the layer to a new table or file. A new row
 takes the value of its key field, else the table's default key (`serial`, identity), else its
 feature id, and its feature takes the key it was saved with. A new row's empty fields take their
 column's default, NULL when it has none. Fields the table has no column for
@@ -736,7 +737,9 @@ the simplified layers a publication layout's globe locator map keeps: they can't
 Geometry is converted back to the table's coordinate system and must match its declared family.
 Single-part columns reject multipart features; collection, curve and surface columns cannot
 receive geometry writes. Geometry writes that would lose existing Z/M dimensions, or insert
-geometry into a table requiring them, are refused; attribute-only edits can still be saved.
+geometry into a table requiring them, are refused, as are those to a row loaded with only some of
+its geometry's parts (a collection of a point and a polygon loads with the parts of its first type,
+with a notice); attribute-only edits can still be saved.
 Read-only files cannot be saved. These editing commands are desktop-only; normal GeoPackage
 reading remains available in the browser.
 
@@ -2349,6 +2352,17 @@ light, which is said; a raster archive export refuses it then, as it does when c
 be worked out, rather than write the archive without them. In the browser they are worked out for rasters of at most 500,000 cells. A
 value outside 0 to 45 in a file written by hand is set to the nearest and said as it opens
 (`changed.repaired`). In a script, `"adapt": 30` sets it, and `null` or 0 removes it.
+
+**Z scaling**, on a Shaded Relief layer (`raster.symbology` `"zScaling": "adjusted"`), makes the sun's
+and the fill light use a Z factor that grows as the map zooms out, so the relief doesn't flatten: the
+Z factor plus the ground a drawn pixel covers, in metres, to the power `"zPower"` (0 to 2, default
+0.664) times `"zPixelFactor"` (0 to 1000, default 0.024), as ArcGIS Pro's Hillshade "Adjusted" scaling
+works. A pixel is never taken as less than one cell of the DEM. For a 30 m DEM that adds about 0.23 at
+full resolution, 2.4 at 1 km a pixel and 11 at 10 km. The cast shadows and the sky keep the Z factor
+as set, as their grids are worked out once over the whole raster. `"none"` or `null`, the default,
+lights with the Z factor at every scale; `zPower` and `zPixelFactor` are refused without `"adjusted"`,
+and a left-out number keeps the layer's. A relief preset keeps the setting, and a project that
+sets it needs `shaded-relief-z-scaling`. The Shaded Relief panel has no row for it yet.
 
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
 sky visibility and fill light) and its rock tint are blended between the cells' centres, as its

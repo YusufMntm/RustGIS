@@ -4536,6 +4536,7 @@ fn a_qgis_project_in_degrees_opens_in_equirectangular() {
   <mapcanvas name="theMapCanvas"><extent><xmin>5</xmin><ymin>45</ymin><xmax>15</xmax><ymax>50</ymax></extent></mapcanvas><projectlayers/></qgis>"#
         )
     };
+    let map_proj_code = rustgis_data::loss::LossCode::ApproximatedMapProjection.spec().id;
     let mut s = world();
     for (crs, datum_note) in [
         ("EPSG:4326", false),
@@ -4552,6 +4553,7 @@ fn a_qgis_project_in_degrees_opens_in_equirectangular() {
         let text = serde_json::to_string(&out["notes"]).unwrap();
         assert!(!text.contains("Web Mercator"), "{crs}: {text}");
         assert_eq!(text.contains("drawn in Equirectangular on WGS 84"), datum_note, "{crs}: {text}");
+        assert_eq!(out["notes"].as_array().unwrap().iter().any(|n| n["loss"] == map_proj_code), datum_note, "{crs}: {text}");
         // The saved view, read in degrees.
         let c = s.map().to_lonlat(s.map().camera.center).unwrap();
         assert!((c.x - 10.0).abs() < 0.5 && (c.y - 47.5).abs() < 0.5, "{crs}: {c:?}");
@@ -4561,6 +4563,7 @@ fn a_qgis_project_in_degrees_opens_in_equirectangular() {
     assert_eq!(s.map().projection.code(), "equirectangular");
     let text = serde_json::to_string(&out["notes"]).unwrap();
     assert!(text.contains("on WGS 84") && text.contains("from Greenwich"), "{text}");
+    assert!(out["notes"].as_array().unwrap().iter().any(|n| n["loss"] == map_proj_code), "{text}");
     // A projected one keeps its own projection.
     s.run("project.importQgis", &json!({"text": qgs("EPSG:2056").replace("<xmin>5</xmin>", "<xmin>2600000</xmin>")})).unwrap();
     assert_eq!(s.map().projection.code(), "EPSG:2056");
@@ -4568,6 +4571,7 @@ fn a_qgis_project_in_degrees_opens_in_equirectangular() {
 
 #[test]
 fn a_qgis_project_with_a_geographic_proj_string_keeps_its_saved_view() {
+    let map_proj_code = rustgis_data::loss::LossCode::ApproximatedMapProjection.spec().id;
     for (crs, datum_note, saved_view) in [
         ("+proj=longlat +datum=WGS84", false, true),
         ("+proj=latlong +datum=WGS84", false, true),
@@ -4587,6 +4591,7 @@ fn a_qgis_project_with_a_geographic_proj_string_keeps_its_saved_view() {
         let notes = serde_json::to_string(&out["notes"]).unwrap();
         assert!(!notes.contains("Web Mercator"), "{crs}: {notes}");
         assert_eq!(notes.contains("drawn in Equirectangular on WGS 84"), datum_note, "{crs}: {notes}");
+        assert_eq!(out["notes"].as_array().unwrap().iter().any(|n| n["loss"] == map_proj_code), datum_note, "{crs}: {notes}");
         let c = s.map().to_lonlat(s.map().camera.center).unwrap();
         assert_eq!((c.x - 10.0).abs() < 0.5 && (c.y - 47.5).abs() < 0.5, saved_view, "{crs}: {c:?}");
     }
@@ -6747,9 +6752,10 @@ fn locked_labels_stay_with_their_features_when_rows_move() {
     use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
     use rustgis_engine::render::View;
     let mut s = world();
-    // Three buoys on one spot of the South Atlantic: only the first one's label fits.
+    // Three buoys on one spot of the South Atlantic: only the first one's label fits, the shortest
+    // of those left (#4826).
     let mut d = Dataset::new("Buoys", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
-    for name in ["Alpha", "Beta", "Gamma"] {
+    for name in ["Beta", "Alpha", "Gamma"] {
         d.push(Some(Geometry::Point(rustgis_geom::Coord::new(-20.0, -30.0))), vec![V::Text(name.into())]);
     }
     let id = s.map_mut().add_dataset(d);
@@ -6759,16 +6765,16 @@ fn locked_labels_stay_with_their_features_when_rows_move() {
         let labels = rustgis_engine::render::render(s.map_mut(), &v).unwrap().labels;
         labels.into_iter().map(|l| l.text).filter(|t| ["Alpha", "Beta", "Gamma"].contains(&t.as_str())).collect()
     };
-    assert_eq!(draw(&mut s), ["Alpha"]);
+    assert_eq!(draw(&mut s), ["Beta"]);
     s.run("labels.lock", &json!({"on": true})).unwrap();
-    assert_eq!(draw(&mut s), ["Alpha"]);
+    assert_eq!(draw(&mut s), ["Beta"]);
     s.map_mut().layer_mut(id).unwrap().selection = vec![0];
     s.run("edit.delete", &Value::Null).unwrap();
-    assert!(draw(&mut s).is_empty(), "Beta's label wasn't placed when the lock was taken");
+    assert!(draw(&mut s).is_empty(), "Alpha's label wasn't placed when the lock was taken");
     s.run("labels.lock", &json!({"on": false})).unwrap();
-    assert_eq!(draw(&mut s), ["Beta"], "unlocked, Beta's fits");
+    assert_eq!(draw(&mut s), ["Alpha"], "unlocked, Alpha's fits");
     s.run("labels.lock", &json!({"on": true})).unwrap();
-    assert_eq!(draw(&mut s), ["Beta"], "and is locked in turn");
+    assert_eq!(draw(&mut s), ["Alpha"], "and is locked in turn");
 }
 
 /// A feature added after locking has no label, even when it takes the id of a feature deleted
@@ -13474,6 +13480,251 @@ fn identify_reports_vector_tile_features() {
     s.run("map.selectTiles", &json!({"index": 0})).unwrap();
     let r = s.run("identify", &at).unwrap();
     assert_eq!((&r["tileLayer"], &r["attributes"]["name"]), (&json!("parks"), &json!("Central")), "{r}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Identify adds one plain notice per vector tile layer whose tiles near the point couldn't be
+/// read, with the same reason text map export reports, while still listing features from other
+/// tile layers and saying nothing for a good or empty tile (#4589).
+#[test]
+fn identify_notes_unreadable_vector_tile_under_point() {
+    use rustgis_engine::render::rustgis_tiles::mvt;
+    let dir = std::env::temp_dir().join(format!("rustgis-identify-bad-tile-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write_mbtiles = |name: &str, tile_bytes: &[u8]| {
+        let path = dir.join(format!("{name}.mbtiles"));
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE metadata (name text, value text);
+             CREATE TABLE tiles (zoom_level integer, tile_column integer, tile_row integer, tile_data blob);
+             INSERT INTO metadata VALUES ('format', 'pbf'), ('minzoom', '0'), ('maxzoom', '0'),
+                 ('json', '{\"vector_layers\":[{\"id\":\"pts\"}]}');",
+        )
+        .unwrap();
+        c.execute("INSERT INTO tiles VALUES (0, 0, 0, ?1)", [tile_bytes]).unwrap();
+        path
+    };
+    let good_tile = mvt::encode(&mvt::Tile {
+        layers: vec![mvt::Layer {
+            name: "pts".into(),
+            extent: 4096,
+            features: vec![mvt::Feature {
+                id: Some(1),
+                kind: mvt::GeomKind::Point,
+                geometry: vec![vec![[2048.0, 2048.0]]],
+                props: vec![("name".into(), mvt::Value::String("hello".into()))],
+            }],
+        }],
+    });
+    let good_path = write_mbtiles("good", &good_tile);
+    let bad_path = write_mbtiles("bad", &[0u8; 64]);
+    let zoom0 = 2.0 * 20_037_508.342_789_244 / 256.0;
+
+    // Good tile: feature listed, no notice; empty part of the same tile: null, no notice.
+    let mut s = new_session(Project::default());
+    s.run("layer.addData", &json!({"path": good_path.display().to_string(), "name": "good"})).unwrap();
+    s.map_mut().camera.center = rustgis_geom::Coord::new(0.0, 0.0);
+    s.map_mut().camera.res = zoom0;
+    s.run("share.exportMap", &json!({"path": dir.join("good.png").display().to_string()})).unwrap();
+    let mark = s.notice_mark();
+    let found = s.run("identify", &json!({"lon": 0.0, "lat": 0.0, "tolerancePx": 10, "mode": "visible"})).unwrap();
+    assert_eq!(found["tileLayer"], "good", "{found}");
+    assert_eq!(found["attributes"]["name"], "hello", "{found}");
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
+    let empty = s.run("identify", &json!({"lon": 150.0, "lat": -70.0, "tolerancePx": 10, "mode": "visible"})).unwrap();
+    assert!(empty.is_null(), "{empty}");
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
+
+    // Corrupt tile: share.exportMap reports "malformed field key", and identify emits one plain
+    // notice naming the layer and the same reason, with no LossCode.
+    let mut s = new_session(Project::default());
+    s.run("layer.addData", &json!({"path": bad_path.display().to_string(), "name": "bad"})).unwrap();
+    s.map_mut().camera.center = rustgis_geom::Coord::new(0.0, 0.0);
+    s.map_mut().camera.res = zoom0;
+    let export_mark = s.notice_mark();
+    s.run("share.exportMap", &json!({"path": dir.join("bad.png").display().to_string()})).unwrap();
+    assert!(
+        s.notices_since(export_mark).iter().any(|n| n.text.contains("bad:") && n.text.contains("tiles left out: malformed field key")),
+        "{:?}",
+        s.notices_since(export_mark)
+    );
+    let expected = "bad: 1 tile near the point couldn't be read (malformed field key), so features there may be missing";
+    let mark = s.notice_mark();
+    let res = s.run("identify", &json!({"lon": 0.0, "lat": 0.0, "tolerancePx": 10, "mode": "visible"})).unwrap();
+    assert!(res.is_null(), "{res}");
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].text, expected);
+    assert!(notices[0].loss().is_none(), "plain notice, not a LossCode: {:?}", notices[0]);
+    assert!(!notices[0].error, "{:?}", notices[0]);
+    assert!(notices[0].translated(|key, _| key.to_string()).is_some(), "translatable template: {:?}", notices[0]);
+
+    // Good tile layer alongside corrupt tile layer: features from the good layer are still listed
+    // beside the notice for the corrupt one (both visible and topmost when bad is on top).
+    s.run("layer.addData", &json!({"path": good_path.display().to_string(), "name": "good"})).unwrap();
+    // Put "bad" on top of "good" in draw order so topmost also checks "bad" before finding "good".
+    s.map_mut().tiles.reverse();
+    for mode in ["visible", "topmost"] {
+        let mark = s.notice_mark();
+        let res = s.run("identify", &json!({"lon": 0.0, "lat": 0.0, "tolerancePx": 10, "mode": mode})).unwrap();
+        assert_eq!(res["tileLayer"], "good", "{mode}: {res}");
+        assert_eq!(res["attributes"]["name"], "hello", "{mode}: {res}");
+        let notices = s.notices_since(mark);
+        assert_eq!(notices.len(), 1, "{mode}: {notices:?}");
+        assert_eq!(notices[0].text, expected, "{mode}");
+        assert!(notices[0].loss().is_none(), "{mode}: {:?}", notices[0]);
+    }
+
+    rustgis_data::mbtiles::close(&good_path);
+    rustgis_data::mbtiles::close(&bad_path);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// When the identify tolerance box spans a good tile and a corrupt neighbour tile in the same
+/// vector tile layer, the good tile's features are still listed alongside the notice (#4589).
+#[test]
+fn identify_notes_corrupt_neighbour_tile_while_listing_good_tile_features() {
+    use rustgis_engine::render::rustgis_tiles::mvt;
+    let dir = std::env::temp_dir().join(format!("rustgis-identify-adj-tile-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("adjacent.mbtiles");
+    let c = rusqlite::Connection::open(&path).unwrap();
+    c.execute_batch(
+        "CREATE TABLE metadata (name text, value text);
+         CREATE TABLE tiles (zoom_level integer, tile_column integer, tile_row integer, tile_data blob);
+         INSERT INTO metadata VALUES ('format', 'pbf'), ('minzoom', '1'), ('maxzoom', '1'),
+             ('json', '{\"vector_layers\":[{\"id\":\"pts\"}]}');",
+    )
+    .unwrap();
+    // Zoom 1: tile (1, 0, 0) in XYZ is TMS row 1 (west of lon 0, northern hemisphere). Put a point
+    // near its eastern edge, and put corrupt bytes in its eastern neighbour (1, 1, 0) -> TMS row 1.
+    let good_tile = mvt::encode(&mvt::Tile {
+        layers: vec![mvt::Layer {
+            name: "pts".into(),
+            extent: 4096,
+            features: vec![mvt::Feature {
+                id: Some(1),
+                kind: mvt::GeomKind::Point,
+                geometry: vec![vec![[4090.0, 2048.0]]],
+                props: vec![("name".into(), mvt::Value::String("edge".into()))],
+            }],
+        }],
+    });
+    c.execute("INSERT INTO tiles VALUES (1, 0, 1, ?1)", [&good_tile[..]]).unwrap();
+    c.execute("INSERT INTO tiles VALUES (1, 1, 1, ?1)", [&[0u8; 64][..]]).unwrap();
+    drop(c);
+
+    let half = 20_037_508.342_789_244;
+    let m_per_px = half / 512.0 * 0.9;
+    let lat = rustgis_geom::merc_to_lonlat(rustgis_geom::Coord::new(0.0, half / 2.0)).y;
+    let mut s = new_session(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "name": "adjacent"})).unwrap();
+    s.map_mut().camera.center = rustgis_geom::Coord::new(0.0, lat);
+    s.map_mut().camera.res = m_per_px;
+    s.run("share.exportMap", &json!({"path": dir.join("adj.png").display().to_string()})).unwrap();
+
+    let expected = "adjacent: 1 tile near the point couldn't be read (malformed field key), so features there may be missing";
+    let mark = s.notice_mark();
+    let res = s.run("identify", &json!({"lon": 0.0, "lat": lat, "tolerancePx": 10, "mode": "visible"})).unwrap();
+    assert_eq!(res["tileLayer"], "adjacent", "{res}");
+    assert_eq!(res["attributes"]["name"], "edge", "{res}");
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].text, expected);
+    assert!(notices[0].loss().is_none(), "{:?}", notices[0]);
+    assert!(!notices[0].error, "{:?}", notices[0]);
+
+    // Zero tolerance on the tile boundary (lon 0 is the western edge of corrupt tile 1/1/0):
+    // still checks that tile and emits its read-error notice.
+    let mark = s.notice_mark();
+    let zero = s.run("identify", &json!({"lon": 0.0, "lat": lat, "tolerancePx": 0, "mode": "visible"})).unwrap();
+    assert!(zero.is_null(), "{zero}");
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].text, expected);
+
+    // Well inside the good tile (corrupt neighbour outside tolerance box): no notice.
+    let mark = s.notice_mark();
+    let clean = s.run("identify", &json!({"lon": -90.0, "lat": lat, "tolerancePx": 10, "mode": "visible"})).unwrap();
+    assert!(clean.is_null(), "{clean}");
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
+
+    rustgis_data::mbtiles::close(&path);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// In visible mode, an upper vector tile layer that fills the 100-feature identify limit still
+/// lets a corrupt lower vector tile layer emit its read-error notice; topmost mode still stops at
+/// the upper layer (#4589).
+#[test]
+fn identify_notes_corrupt_lower_layer_after_upper_layer_fills_limit() {
+    use rustgis_engine::render::rustgis_tiles::mvt;
+    let dir = std::env::temp_dir().join(format!("rustgis-identify-limit-tile-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write_mbtiles = |name: &str, tile_bytes: &[u8]| {
+        let path = dir.join(format!("{name}.mbtiles"));
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE metadata (name text, value text);
+             CREATE TABLE tiles (zoom_level integer, tile_column integer, tile_row integer, tile_data blob);
+             INSERT INTO metadata VALUES ('format', 'pbf'), ('minzoom', '0'), ('maxzoom', '0'),
+                 ('json', '{\"vector_layers\":[{\"id\":\"pts\"}]}');",
+        )
+        .unwrap();
+        c.execute("INSERT INTO tiles VALUES (0, 0, 0, ?1)", [tile_bytes]).unwrap();
+        path
+    };
+    let limit = 100;
+    let upper_tile = mvt::encode(&mvt::Tile {
+        layers: vec![mvt::Layer {
+            name: "pts".into(),
+            extent: 4096,
+            features: (0..limit)
+                .map(|i| mvt::Feature {
+                    id: Some(i as u64 + 1),
+                    kind: mvt::GeomKind::Point,
+                    geometry: vec![vec![[2048.0, 2048.0]]],
+                    props: vec![("name".into(), mvt::Value::String(format!("p{i}")))],
+                })
+                .collect(),
+        }],
+    });
+    let upper_path = write_mbtiles("upper", &upper_tile);
+    let lower_path = write_mbtiles("lower", &[0u8; 64]);
+    let zoom0 = 2.0 * 20_037_508.342_789_244 / 256.0;
+
+    let mut s = new_session(Project::default());
+    s.run("layer.addData", &json!({"path": lower_path.display().to_string(), "name": "lower"})).unwrap();
+    s.run("layer.addData", &json!({"path": upper_path.display().to_string(), "name": "upper"})).unwrap();
+    if s.map().tiles[s.map().tiles_in_draw_order()[0]].name != "upper" {
+        s.map_mut().tiles.reverse();
+    }
+    assert_eq!(s.map().tiles[s.map().tiles_in_draw_order()[0]].name, "upper");
+    s.map_mut().camera.center = rustgis_geom::Coord::new(0.0, 0.0);
+    s.map_mut().camera.res = zoom0;
+    s.run("share.exportMap", &json!({"path": dir.join("limit.png").display().to_string()})).unwrap();
+
+    let expected = "lower: 1 tile near the point couldn't be read (malformed field key), so features there may be missing";
+    let mark = s.notice_mark();
+    let res = s.run("identify", &json!({"lon": 0.0, "lat": 0.0, "tolerancePx": 10, "mode": "visible"})).unwrap();
+    let results = res["results"].as_array().expect("visible mode lists all 100 features");
+    assert_eq!(results.len(), limit);
+    assert!(results.iter().all(|r| r["tileLayer"] == "upper"), "{results:?}");
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].text, expected);
+    assert!(notices[0].loss().is_none(), "{:?}", notices[0]);
+    assert!(!notices[0].error, "{:?}", notices[0]);
+
+    // Topmost stops at "upper" once it finds features, so "lower" is not checked.
+    let mark = s.notice_mark();
+    let top = s.run("identify", &json!({"lon": 0.0, "lat": 0.0, "tolerancePx": 10, "mode": "topmost"})).unwrap();
+    let top_results = top["results"].as_array().expect("topmost mode lists upper's 100 features");
+    assert_eq!(top_results.len(), limit);
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
+
+    rustgis_data::mbtiles::close(&upper_path);
+    rustgis_data::mbtiles::close(&lower_path);
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -3110,6 +3110,11 @@ struct Candidate {
     /// [`Rank::NONE`] without one.
     rank: Rank,
     priority: f64,
+    /// The area of its text's box, as its class breaks it into lines, or abbreviated or on one line
+    /// where it is placed so along a line: among equal priorities, the
+    /// smaller is placed first (#4826). 0, so as the rows go, for a label moved by hand and for a
+    /// class sized by an expression, whose biggest names would all come last.
+    box_area: f32,
     key: rustgis_map::LabelKey,
     // Ready slots and deferred curve positions are mutually exclusive. Slot 0 is the
     // own place; alternatives keep slots 1.. even when invalid (locks name these slots).
@@ -3376,6 +3381,7 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
             tier: 0.0,
             rank: Rank::NONE,
             priority,
+            box_area: 0.0,
             key,
             alternatives: Vec::new(),
             way: None,
@@ -3414,7 +3420,8 @@ fn tile_candidate(label: PlacedLabel, priority: f64, i: usize) -> Candidate {
 
 /// The order labels are placed in: the heavier first, then the layer above and the class listed
 /// first, then the higher rank among a class's own labels (#4826), then the higher priority; a
-/// priority of no number last, not first (`total_cmp` puts NaN above everything).
+/// priority of no number last, not first (`total_cmp` puts NaN above everything). Among those still
+/// equal, as points' labels are, the smaller box, which leaves more room for others (#4826).
 fn placed_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
     let rank = |p: f64| if p.is_nan() { f64::NEG_INFINITY } else { p };
     b.weight
@@ -3422,6 +3429,7 @@ fn placed_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
         .then_with(|| b.tier.total_cmp(&a.tier))
         .then_with(|| b.rank.total_cmp(&a.rank))
         .then_with(|| rank(b.priority).total_cmp(&rank(a.priority)))
+        .then_with(|| a.box_area.total_cmp(&b.box_area))
 }
 
 #[cfg(test)]
@@ -4104,8 +4112,7 @@ fn gpu_turned(
     let (sky, fog) = tilt_sky(map);
     let tilt = Some(SceneTilt { camera: view.camera, sky: mesh::premul(sky), fog: mesh::premul(fog) });
     if view.camera.pitch == 0.0 {
-        let (bw, bh) = view.camera.rotated_size(view.width, view.height);
-        let north = View { width: bw.ceil() + 2.0, height: bh.ceil() + 2.0, camera: Camera { bearing: 0.0, ..view.camera }, ..*view };
+        let north = turned_north(view);
         let Some(RenderOutput::Gpu(scene)) =
             render_frame(map, &north, full_res_rasters, Backend::Gpu, Labels::Turned(view), false, failed_source, env)
         else {
@@ -5439,12 +5446,30 @@ pub fn sync_tilted_view(map: &mut Map, view: &View) -> bool {
     sync_tilted(map, view, &bands, false, &Env::default())
 }
 
-/// Reads what a flat `view` shows of the map's streamed layers, without waiting, as drawing it
-/// does: takes in the reads that finished and starts those the view lacks. A copy of the map drawn
-/// off the UI thread then has nothing of its own to read. True while reads are still on their way.
+/// Reads what `view` shows of the map's streamed layers, without waiting, as drawing it does (flat,
+/// turned, tilted or on the globe): takes in the reads that finished and starts those the view
+/// lacks. A copy of the map drawn off the UI thread then has nothing of its own to read
+/// ([`Map::leave_reads`]). True while reads are still on their way.
 pub fn sync_view(map: &mut Map, view: &View) -> bool {
+    let mut view = *view;
+    view.camera.bearing = rustgis_map::camera::normalize_bearing(view.camera.bearing);
+    view.camera.pitch = rustgis_map::camera::normalize_pitch(view.camera.pitch);
+    if !map.projection.is_globe() {
+        if view.camera.pitch != 0.0 {
+            return sync_tilted_view(map, &view);
+        }
+        if view.camera.bearing != 0.0 {
+            view = turned_north(&view);
+        }
+    }
     let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
-    map.sync_sources_in(&view_lonlat(map, view), view_own(map, view).as_ref(), scale, false, &Env::default())
+    map.sync_sources_in(&view_lonlat(map, &view), view_own(map, &view).as_ref(), scale, false, &Env::default())
+}
+
+/// The north-up view a turned flat `view` is drawn from: large enough to hold it.
+fn turned_north(view: &View) -> View {
+    let (bw, bh) = view.camera.rotated_size(view.width, view.height);
+    View { width: bw.ceil() + 2.0, height: bh.ceil() + 2.0, camera: Camera { bearing: 0.0, ..view.camera }, ..*view }
 }
 
 /// Reads the streamed layers once for a tilted `view`: every layer drawn in one of its `bands`
@@ -5626,8 +5651,7 @@ fn render_turned(
     failed_source: &mut Option<u64>,
     env: &Env,
 ) -> Option<Rendered> {
-    let (bw, bh) = view.camera.rotated_size(view.width, view.height);
-    let north = View { width: bw.ceil() + 2.0, height: bh.ceil() + 2.0, camera: Camera { bearing: 0.0, ..view.camera }, ..*view };
+    let north = turned_north(view);
     let Some(RenderOutput::Cpu(mut r)) =
         render_frame(map, &north, full_res_rasters, Backend::Cpu, Labels::Turned(view), record, failed_source, env)
     else {
@@ -6911,6 +6935,7 @@ fn render_frame_attempt(
                     texture: texture.as_deref().map(Vec::as_slice),
                     water: lake_light.as_deref(),
                     turns: turns.as_deref().map(Vec::as_slice),
+                    z_pixel_m: None,
                 };
                 let mut draw_it = |pm: &mut Pixmap, opacity: f32| match address.as_deref() {
                     // Drawn from less than the view needs (a coarser level, tiles that couldn't be
@@ -9040,6 +9065,13 @@ fn render_frame_attempt(
                             }
                         });
                         let (bw, bh) = (text::spaced_block_width(&text, csize, face, class.spacing), text::block_height(&text, csize));
+                        // The area of its box, for the order: of its text as placed, so measured again
+                        // where that is abbreviated or unwrapped to follow a line. (Letters spread
+                        // along a line take its length, not the name's: by it, the names of the
+                        // longest lines would come last.)
+                        let box_of =
+                            |text: &str| text::spaced_block_width(text, csize, face, class.spacing) * text::block_height(text, csize);
+                        let mut box_area = bw * bh;
                         let from_shown = |(x, y): (f32, f32)| match shown {
                             Some(to) => to
                                 .camera
@@ -9196,6 +9228,7 @@ fn render_frame_attempt(
                                         at = close(&a);
                                         if !at.is_empty() {
                                             (text, chars, advances) = (short, c, a);
+                                            box_area = box_of(&text);
                                         }
                                     }
                                     // Spread over `stretch` of the line, the middle first; where it
@@ -9422,6 +9455,7 @@ fn render_frame_attempt(
                             squared = true;
                             places.push((0, cx, cy, None, glyphs));
                             text = unwrapped.take().unwrap_or_default();
+                            box_area = box_of(&text);
                         } else if let (Some(line_text), Geometry::Polygon(polys)) = (unwrapped.as_deref(), g)
                             && class.placement == LabelPlacement::Curved
                             && let Some(((cx, cy), glyphs)) = area_labels::glyphs(
@@ -9436,6 +9470,7 @@ fn render_frame_attempt(
                         {
                             places.push((0, cx, cy, None, glyphs));
                             text = unwrapped.take().unwrap_or_default();
+                            box_area = box_of(&text);
                         } else {
                             let (lx, ly) = place(class.placement);
                             // Turned by its angle expression (degrees clockwise), about its centre,
@@ -9697,10 +9732,11 @@ fn render_frame_attempt(
                         // Heavier classes first (#2803; labels moved by hand before all of them,
                         // so the others keep off them), then, among equals, layers above, the
                         // classes listed first (#732), then the class's own priority (#4826), then
-                        // bigger polygons: a class (ci ≤ MAX_LABEL_CLASSES, 1e9 each) never
-                        // outweighs a layer (1e12), nor an area (≤ 1e8) a class. A line's repeats
-                        // come after its label at the middle, nearest first (lines have no area),
-                        // and share its rank: a line that ranks higher has them all first.
+                        // bigger polygons, then the smaller box (`box_area`): a class (ci ≤
+                        // MAX_LABEL_CLASSES, 1e9 each) never outweighs a layer (1e12), nor an area
+                        // (≤ 1e8) a class. A line's repeats come after its label at the middle,
+                        // nearest first (lines have no area), and share its rank: a line that ranks
+                        // higher has them all first.
                         let weight = if moved.is_some() { PLACED_FIRST } else { class.weight };
                         let tier = (n_layers - li) as f64 * 1e12 - ci as f64 * 1e9;
                         let rank = label_ranks.get(ci).and_then(Option::as_ref).map_or(Rank::NONE, |r| r.of(ds_ptr, row));
@@ -9856,6 +9892,7 @@ fn render_frame_attempt(
                                 tier,
                                 rank,
                                 priority: pri - i as f64,
+                                box_area: if moved.is_some() || class.by.size.is_some() { 0.0 } else { box_area },
                                 key,
                                 alternatives,
                                 way,
@@ -11062,24 +11099,28 @@ thread_local! {
 }
 
 /// While held, the bands of a tilted view drawn on this thread make up one view
-/// ([`TILTED_VIEW`]); dropped, as it was.
-struct TiltedView(Option<Extent>);
+/// ([`TILTED_VIEW`]) and share its scale for adjusted relief Z scaling ([`raster::ScaleView`]);
+/// dropped, as it was.
+struct TiltedView {
+    prev: Option<Extent>,
+    _scale: raster::ScaleView,
+}
 
 impl TiltedView {
     fn set(view: &View, bands: &[rustgis_map::camera::Band]) -> Self {
-        Self::of(bands.iter().map(|b| cull_extent(&band_view(view, b), 0.0)))
+        Self::of(view, bands.iter().map(|b| cull_extent(&band_view(view, b), 0.0)))
     }
 
     /// The bands drawn, each its own `views`' extent (a drape's grown by its margin).
-    fn of(views: impl Iterator<Item = Extent>) -> Self {
+    fn of(view: &View, views: impl Iterator<Item = Extent>) -> Self {
         let whole = views.reduce(|a, b| a.union(&b));
-        Self(TILTED_VIEW.with(|t| t.replace(whole)))
+        Self { prev: TILTED_VIEW.with(|t| t.replace(whole)), _scale: raster::ScaleView::set(view) }
     }
 }
 
 impl Drop for TiltedView {
     fn drop(&mut self) {
-        TILTED_VIEW.with(|t| t.set(self.0));
+        TILTED_VIEW.with(|t| t.set(self.prev));
     }
 }
 
@@ -11105,6 +11146,7 @@ fn render_globe_drape_drawn(map: &mut Map, view: &View, boxes: &[Extent], max_si
         }
     }
     let _draping = Draping(DRAPING_GLOBE.with(|d| d.replace(true)));
+    let _scale = raster::ScaleView::set(view);
     // Edits' and labels' places shown as these patches draw them, through longitude/latitude.
     map.note_shown_system();
     let (display, lock) = (map.label_display, map.label_lock.take());
@@ -11183,10 +11225,13 @@ fn render_tilt_drape_drawn(map: &mut Map, view: &View, margin: f64, max_side: u3
     let _water = BandWater::set(ground.as_ref().and_then(|g| g.water().cloned()));
     let _glint = TiltGlint::set(ground.as_ref().and_then(|g| terrain::Glint::of(map, view, g)));
     // The whole of what the bands draw, each grown by the margin a pan shows.
-    let _whole = TiltedView::of(bands.iter().map(|b| {
-        let (camera, w, h) = drape_band(b, margin, ppp, max_side);
-        camera.extent(w, h)
-    }));
+    let _whole = TiltedView::of(
+        view,
+        bands.iter().map(|b| {
+            let (camera, w, h) = drape_band(b, margin, ppp, max_side);
+            camera.extent(w, h)
+        }),
+    );
     for b in bands {
         let (camera, w, h) = drape_band(&b, margin, ppp, max_side);
         let v = View { width: w, height: h, pixels_per_point: ppp, camera, sky: false };
@@ -15131,6 +15176,7 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            box_area: 0.0,
             key: (1, 0, 0, 0),
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
             way: None,
@@ -15187,6 +15233,7 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            box_area: 0.0,
             key: (1, 0, 0, 0),
             way: None,
             forms: Forms::default(),
@@ -15238,6 +15285,7 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            box_area: 0.0,
             key: (1, 0, 0, 0),
             way: None,
             forms: Forms::default(),
@@ -15275,6 +15323,7 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            box_area: 0.0,
             key: (1, 0, 0, 0),
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
             way: None,
@@ -15342,6 +15391,7 @@ mod tests {
                         tier: 0.0,
                         rank: Rank::NONE,
                         priority: -f64::from(i),
+                        box_area: 0.0,
                         key: (u32::MAX, i as u64, 0, 0),
                         alternatives,
                         way: None,
@@ -17222,7 +17272,7 @@ mod tests {
     fn locked_labels_keep_full_width_feature_ids() {
         let mut m = Map::new("Map");
         let mut d = Dataset::new("pts", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
-        for (name, lon) in [("Alpha", -0.1), ("Beta", 0.1)] {
+        for (name, lon) in [("Beta", -0.1), ("Alpha", 0.1)] {
             d.push(Some(Geometry::Point(Coord::new(lon, 0.0))), vec![Value::Text(name.into())]);
         }
         d.features.set_id(0, 1);
@@ -17238,13 +17288,13 @@ mod tests {
             sky: false,
         };
         let texts = |m: &mut Map, view: &View| render(m, view).unwrap().labels.into_iter().map(|l| l.text).collect::<Vec<_>>();
-        assert_eq!(texts(&mut m, &view), ["Alpha"]);
+        assert_eq!(texts(&mut m, &view), ["Beta"]);
         view.camera.res /= 16.0;
-        assert_eq!(texts(&mut m, &view), ["Alpha"], "Beta was not placed when the lock was taken");
+        assert_eq!(texts(&mut m, &view), ["Beta"], "Alpha was not placed when the lock was taken");
         m.label_display.locked = false;
-        assert_eq!(texts(&mut m, &view), ["Alpha", "Beta"]);
+        assert_eq!(texts(&mut m, &view), ["Beta", "Alpha"]);
         m.label_display.locked = true;
-        assert_eq!(texts(&mut m, &view), ["Alpha", "Beta"]);
+        assert_eq!(texts(&mut m, &view), ["Beta", "Alpha"]);
         let mut ids: Vec<u64> = m.label_lock.as_ref().unwrap().iter().map(|((_, f, ..), _)| *f).collect();
         ids.sort_unstable();
         assert_eq!(ids, [1, (1_u64 << 32) + 1]);
@@ -18979,6 +19029,7 @@ mod tests {
                 sun_color: None,
                 shadow_color: None,
                 adapt: 0.0,
+                z_adjust: None,
             };
         };
         let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1200.0, bearing: 0.0, pitch: 0.0 };
@@ -19025,6 +19076,7 @@ mod tests {
             sun_color: None,
             shadow_color: None,
             adapt: 0.0,
+            z_adjust: None,
         };
         // Drawn only zoomed out past a scale between the centre's and the far band's.
         l.max_scale = Some((centre + farthest) / 2.0);
@@ -19082,6 +19134,7 @@ mod tests {
                 sun_color: None,
                 shadow_color: None,
                 adapt: 0.0,
+                z_adjust: None,
             };
             // Drawn only zoomed in past 1:1: or in a group drawn only there.
             if grouped {
@@ -21270,6 +21323,7 @@ mod tests {
             sun_color: None,
             shadow_color: None,
             adapt: 0.0,
+            z_adjust: None,
         };
         let dem = map.layer_by_name("dem").unwrap().id;
         map.layer_mut(dem).unwrap().visible = false;
