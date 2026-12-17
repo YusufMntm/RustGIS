@@ -502,7 +502,7 @@ fn kriging_gp_run_neighbours_limits() {
     .unwrap();
     let notices: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("neighbours")).collect();
     assert_eq!(notices.len(), 1, "{:?}", said(&s, mark));
-    assert!(notices[0].text.contains("50") && notices[0].text.contains("32"), "{}", notices[0].text);
+    assert!(notices[0].text.contains("50") && notices[0].text.contains("using at most 32"), "{}", notices[0].text);
 
     // Non-whole and below-2 values are refused naming the accepted range, with no clamp notice.
     for bad in [json!(2.9), json!(1), json!(0), json!(-3), json!("abc")] {
@@ -571,10 +571,26 @@ fn analysis_interpolate_power_and_neighbors_limits() {
     let notices: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("neighbors")).collect();
     assert_eq!(notices.len(), 1, "{:?}", said(&s, mark));
     assert!(
-        notices[0].text.contains("50") && notices[0].text.contains("1 to 32") && notices[0].text.contains("using 32"),
+        notices[0].text.contains("50") && notices[0].text.contains("1 to 32") && notices[0].text.contains("using at most 32"),
         "{}",
         notices[0].text
     );
+
+    // With fewer than 32 points, the cap notice still reports the cap ("using at most 32"), not a false count.
+    let mut few = rustgis_data::Dataset::new(
+        "FewPts",
+        rustgis_data::GeometryType::Point,
+        vec![rustgis_data::Field::new("v", rustgis_data::FieldType::Double)],
+    );
+    for (x, y, v) in [(0.0, 0.0, 1.0), (1.0, 0.0, 2.0), (0.5, 1.0, 3.0)] {
+        few.push(Some(rustgis_data::Geometry::Point(rustgis_data::Coord::new(x, y))), vec![rustgis_data::Value::Float(v)]);
+    }
+    s.map_mut().add_dataset(few);
+    let mark = s.notice_mark();
+    s.run("analysis.interpolate", &json!({"layer": "FewPts", "field": "v", "cellSize": 0.5, "neighbors": 50, "name": "few50"})).unwrap();
+    let notices: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("neighbors")).collect();
+    assert_eq!(notices.len(), 1, "{:?}", said(&s, mark));
+    assert!(notices[0].text.contains("50") && notices[0].text.contains("using at most 32"), "{}", notices[0].text);
 
     // Non-whole or below-1 neighbors are refused naming the accepted range.
     for bad in [json!(2.9), json!("2.9"), json!("2.0000000000000001"), json!(0), json!(-1), json!("abc"), json!(true)] {

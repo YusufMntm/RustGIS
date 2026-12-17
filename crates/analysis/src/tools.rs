@@ -7167,7 +7167,7 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
             (
                 max_neighbours,
                 Some(format!(
-                    "Ordinary Kriging: neighbours {asked} is above the most it takes (2 to {max_neighbours}): using {max_neighbours}"
+                    "Ordinary Kriging: neighbours {asked} is above the most it takes (2 to {max_neighbours}): using at most {max_neighbours}"
                 )),
             )
         } else {
@@ -17089,7 +17089,7 @@ mod tests {
         .unwrap_or_else(|e| panic!("{e}"));
         let notices: Vec<_> = capped.messages.iter().filter(|msg| msg.contains("neighbours")).collect();
         assert_eq!(notices.len(), 1, "{:?}", capped.messages);
-        assert!(notices[0].contains("50") && notices[0].contains("32"), "{}", notices[0]);
+        assert!(notices[0].contains("50") && notices[0].contains("using at most 32"), "{}", notices[0]);
         for clean in [
             serde_json::json!(2),
             serde_json::json!(12),

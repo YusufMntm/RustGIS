@@ -3258,7 +3258,7 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
             if let Some(asked) = clamped_neighbors {
                 s.notify_text(
                     crate::notice_text::NoticeText::format(
-                        "Geostatistical Wizard: neighbors {asked} is above the most it takes (1 to {max}): using {max}",
+                        "Geostatistical Wizard: neighbors {asked} is above the most it takes (1 to {max}): using at most {max}",
                         [("asked", asked.to_string().into()), ("max", MAX_NEIGHBORS.to_string().into())],
                     ),
                     false,
