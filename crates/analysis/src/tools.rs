@@ -1855,7 +1855,7 @@ fn num(p: &Json, k: &str) -> Option<f64> {
 /// A non-negative whole number from a JSON integer, an integral finite float (up to 2^53, where
 /// every integer is exact), or a string holding one; `None` for negative, fractional, non-finite
 /// or non-numeric values.
-fn whole_u64(v: &Json) -> Option<u64> {
+pub fn whole_u64(v: &Json) -> Option<u64> {
     const MAX_EXACT_F64: f64 = 9_007_199_254_740_992.0;
     if let Some(n) = v.as_u64() {
         return Some(n);
@@ -1865,11 +1865,20 @@ fn whole_u64(v: &Json) -> Option<u64> {
     }
     if let Some(t) = v.as_str() {
         let t = t.trim();
+        if rustgis_data::Value::text_has_fraction(t) {
+            return None;
+        }
         if let Ok(n) = t.parse::<u64>() {
             return Some(n);
         }
-        if let Ok(f) = t.parse::<f64>() {
-            return (f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= MAX_EXACT_F64).then_some(f as u64);
+        if let Ok(f) = t.parse::<f64>()
+            && f.is_finite()
+            && f >= 0.0
+            && f.fract() == 0.0
+            && f <= MAX_EXACT_F64
+            && !rustgis_data::Value::Text(t.to_string()).rounds_as_double()
+        {
+            return Some(f as u64);
         }
     }
     None
@@ -17062,6 +17071,7 @@ mod tests {
         for bad in [
             serde_json::json!(2.9),
             serde_json::json!("2.9"),
+            serde_json::json!("2.0000000000000001"),
             serde_json::json!(1),
             serde_json::json!(0),
             serde_json::json!(-2),
@@ -17086,6 +17096,8 @@ mod tests {
             serde_json::json!(32),
             serde_json::json!(12.0),
             serde_json::json!("12"),
+            serde_json::json!("2.000"),
+            serde_json::json!("1e1"),
             serde_json::json!(null),
             serde_json::json!(""),
         ] {

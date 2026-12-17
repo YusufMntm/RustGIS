@@ -577,7 +577,7 @@ fn analysis_interpolate_power_and_neighbors_limits() {
     );
 
     // Non-whole or below-1 neighbors are refused naming the accepted range.
-    for bad in [json!(2.9), json!("2.9"), json!(0), json!(-1), json!("abc"), json!(true)] {
+    for bad in [json!(2.9), json!("2.9"), json!("2.0000000000000001"), json!(0), json!(-1), json!("abc"), json!(true)] {
         let mark = s.notice_mark();
         let err =
             s.run("analysis.interpolate", &json!({"layer": "Cities", "field": "pop_max", "cellSize": 10, "neighbors": bad})).unwrap_err();
@@ -585,8 +585,16 @@ fn analysis_interpolate_power_and_neighbors_limits() {
         assert!(s.notices_since(mark).iter().all(|n| n.error), "bad={bad}: {:?}", said(&s, mark));
     }
 
-    // Values inside the accepted ranges (including bounds and null) give no power/neighbors notice.
-    for (power, neighbors) in [(json!(0.5), json!(1)), (json!(2), json!(12)), (json!(10), json!(32)), (json!(null), json!(null))] {
+    // Values inside the accepted ranges (including bounds, null and blank text) give no power/neighbors notice.
+    for (power, neighbors) in [
+        (json!(0.5), json!(1)),
+        (json!(2), json!(12)),
+        (json!(10), json!(32)),
+        (json!(null), json!(null)),
+        (json!(""), json!("")),
+        (json!("  "), json!("2.000")),
+        (json!("2"), json!("1e1")),
+    ] {
         let mark = s.notice_mark();
         s.run(
             "analysis.interpolate",
@@ -622,18 +630,25 @@ fn profile_samples_limits() {
     );
 
     // Below 2 or non-whole values are refused naming both ends (2 and 10000), with no notice.
-    for bad in [json!(1), json!(0), json!(-5), json!(2.5), json!("2.5"), json!("abc"), json!(true)] {
+    for bad in [json!(1), json!(0), json!(-5), json!(2.5), json!("2.5"), json!("2.0000000000000001"), json!("abc"), json!(true)] {
         let mark = s.notice_mark();
         let err = s.run("profile.create", &json!({"layer": dem, "points": line, "samples": bad})).unwrap_err();
         assert!(err.contains("whole number") && err.contains("2 to 10000"), "bad={bad}: {err}");
         assert!(s.notices_since(mark).iter().all(|n| n.error), "bad={bad}: {:?}", said(&s, mark));
     }
 
-    // Values inside 2..=10000 (and omitted/null) give no notice.
-    for clean in [json!(2), json!(500), json!(10_000), json!(null)] {
+    // Values inside 2..=10000 (and omitted/null/blank) give no notice.
+    for (clean, want) in [
+        (json!(2), 2),
+        (json!(500), 500),
+        (json!(10_000), 10_000),
+        (json!("2.000"), 2),
+        (json!("1e1"), 10),
+        (json!(null), 200),
+        (json!(""), 200),
+    ] {
         let mark = s.notice_mark();
         let p = s.run("profile.create", &json!({"layer": dem, "points": line, "samples": clean})).unwrap();
-        let want = clean.as_u64().unwrap_or(200) as usize;
         assert_eq!(p["samples"].as_array().unwrap().len(), want);
         assert!(said(&s, mark).is_empty(), "clean={clean}: {:?}", said(&s, mark));
     }

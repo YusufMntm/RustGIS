@@ -606,7 +606,7 @@ fn ground(s: &mut Session, p: &Value, paths: &[&[Coord]], command: &str) -> Resu
 /// above the cap it returns the cap and the asked count so the caller says so once the profile succeeds.
 fn profile_samples(p: &Value) -> Result<(usize, Option<u64>), String> {
     let max = rustgis_analysis::rasterops::MAX_PROFILE_SAMPLES;
-    match p.get("samples").filter(|v| !v.is_null()) {
+    match p.get("samples").filter(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty())) {
         None => Ok((200, None)),
         Some(v) => {
             let asked = super::whole_u64(v).filter(|&n| n >= 2).ok_or_else(|| format!("samples must be a whole number from 2 to {max}"))?;

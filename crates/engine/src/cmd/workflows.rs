@@ -3130,7 +3130,8 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
     const MIN_POWER: f64 = 0.5;
     const MAX_POWER: f64 = 10.0;
     const MAX_NEIGHBORS: usize = 32;
-    let (power, clamped_power) = match p.get("power").filter(|v| !v.is_null()) {
+    let given = |k: &str| p.get(k).filter(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
+    let (power, clamped_power) = match given("power") {
         Some(_) => {
             let given = f(p, "power").ok_or("power must be a number (0.5 to 10)")?;
             let given = if given == 0.0 { 0.0 } else { given };
@@ -3139,7 +3140,7 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
         }
         None => (2.0, None),
     };
-    let (neighbors, clamped_neighbors) = match p.get("neighbors").filter(|v| !v.is_null()) {
+    let (neighbors, clamped_neighbors) = match given("neighbors") {
         Some(v) => {
             let asked = super::whole_u64(v)
                 .filter(|&n| n >= 1)

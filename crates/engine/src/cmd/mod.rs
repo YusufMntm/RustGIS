@@ -282,28 +282,7 @@ pub(crate) fn uint(p: &Value, k: &str) -> Option<u64> {
     f(p, k).filter(|x| *x >= 0.0 && x.fract() == 0.0 && *x <= u64::MAX as f64).map(|x| x as u64)
 }
 
-/// A non-negative whole number from a JSON integer, an integral finite float (up to 2^53, where
-/// every integer is exact), or a string holding one; `None` for negative, fractional, non-finite
-/// or non-numeric values.
-pub(crate) fn whole_u64(v: &Value) -> Option<u64> {
-    const MAX_EXACT_F64: f64 = 9_007_199_254_740_992.0;
-    if let Some(n) = v.as_u64() {
-        return Some(n);
-    }
-    if let Some(f) = v.as_f64() {
-        return (f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= MAX_EXACT_F64).then_some(f as u64);
-    }
-    if let Some(t) = v.as_str() {
-        let t = t.trim();
-        if let Ok(n) = t.parse::<u64>() {
-            return Some(n);
-        }
-        if let Ok(f) = t.parse::<f64>() {
-            return (f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= MAX_EXACT_F64).then_some(f as u64);
-        }
-    }
-    None
-}
+pub(crate) use rustgis_analysis::whole_u64;
 
 /// Moves item `from` of `items` to `p`'s `to` (0: first; past the end: last) for `map.move` and
 /// `layout.move`, and gives where it went. A move to where the item is changes nothing and leaves

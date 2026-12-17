@@ -825,7 +825,10 @@ fn run_into(s: &mut Session, g: &ModelGraph, report: &mut RunReport) -> Result<V
                     return Err(e);
                 };
                 let wanted = output_name(n);
-                check_output_name(&format!("Output '{}'", n.id), wanted)?;
+                if let Err(e) = check_output_name(&format!("Output '{}'", n.id), wanted) {
+                    report.nodes.push(NodeRun { node: n.id.clone(), status: "error", message: e.clone(), layer: None });
+                    return Err(e);
+                }
                 // A tool's own layer is renamed; an input passed straight through (or a tool's
                 // table) stays as it is.
                 let source = g.edges.iter().find(|e| e.to == n.id && e.to_port == IN).and_then(|e| handed.get(e.from.as_str()).copied());
