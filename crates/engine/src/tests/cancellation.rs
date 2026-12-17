@@ -110,6 +110,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("imagery.mosaic", json!({"name": "Valley"})),
         ("raster.rasterize", json!({"layer": "Squares", "field": "name", "cellSize": 0.0005, "path": out("burned.tif")})),
         ("raster.mosaic", json!({"inputs": ["dem_later", out("tile.tif"), dem], "path": out("mosaic.tif")})),
+        ("stac.addMosaic", json!({"path": out("tiles.json")})),
         (
             "dl.classify",
             json!({"layer": "scene", "training": "training", "classField": "class", "bands": [1, 2], "epochs": if boundaries { 2 } else { 30 }, "model": "landcover"}),
@@ -142,6 +143,10 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         use base64::Engine;
         std::fs::write(out("tile.tif"), base64::engine::general_purpose::STANDARD.decode(&data).unwrap()).unwrap();
         std::fs::write(out("mosaic.tif"), b"before").unwrap();
+        // A list of that tile, which `stac.addMosaic` reads.
+        let list =
+            json!({"type": "FeatureCollection", "features": [{"type": "Feature", "id": "tile", "assets": {"data": {"href": "tile.tif"}}}]});
+        std::fs::write(out("tiles.json"), list.to_string()).unwrap();
     }
     // Every command that runs in the background is here, and only those.
     /// Keeps the shared fixture list in step with the production registry.
@@ -177,6 +182,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("share.exportMap", json!({"path": out("map.png"), "width": 64, "height": 48})),
         ("map.exportOrbit", json!({"path": out("orbit.zip"), "frames": 3, "width": 64, "height": 64, "dpi": 48})),
         ("map.exportBlock", json!({"path": out("block.glb"), "texture": 256})),
+        ("animation.export", json!({"path": out("animation.zip"), "fps": 2, "width": 64, "height": 64})),
         ("layout.export", json!({"path": out("layout.pdf"), "dpi": 36})),
         ("report.export", json!({"path": out("report.pdf"), "dpi": 36})),
         ("source.publish", json!({"layer": "towns"})),
@@ -216,6 +222,10 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     // don't draw it.
     let mut bands = session(&s);
     bands.run("layer.addDataBytes", &json!({"fileName": "bands.tif", "data": tiny_bands()})).unwrap();
+    // Two keyframes a second apart, three frames at 2 a second, on a copy as the others need none.
+    let mut animated = session(&s);
+    animated.run("animation.add", &Value::Null).unwrap();
+    animated.run("animation.add", &json!({"seconds": 1})).unwrap();
     for (command, p) in &exports {
         // A block's model needs a block on the DEM, which the other exports don't draw.
         let block = *command == "map.exportBlock";
@@ -226,6 +236,8 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
             &field
         } else if p["band"] == "all" {
             &bands
+        } else if *command == "animation.export" {
+            &animated
         } else {
             &s
         };

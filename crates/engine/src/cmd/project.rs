@@ -35,6 +35,9 @@ pub fn commands() -> Vec<C> {
             .view()
             .params(r#"{"tool": "explore"|"select"|"selectPolygon"|"selectLasso"|"selectRadius"|"zoomIn"|"measure"|"measureArea"|"createPoint"|"createLine"|"createPolygon"|"editVertices"|"rotatedBox"|"circle"|"cutPolygon"|"reshape"|"graphicPoint"|"graphicText"|"graphicLine"|"graphicCurve"|"graphicFreehand"|"graphicPolygon"|"graphicLasso"|"graphicRectangle"|"graphicCircle"|"graphicEllipse"|"graphicPicture"}"#),
         C::new("info.project", "Project Info", "Project", info).inputs(super::tiles::listing_inputs).roles(&[]).effects(crate::policy::Effects::NONE).view().params(r#"{"nameFilter"?: string, "includeFields"?: bool}"#),
+        C::new("project.needsAttention", "Needs Attention", "Project", needs_attention).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
+            r#"{} → [{kind, map, subject, count, status, cause, action, guide, details: {errorCode, path, error}, actions: [{cmd, params}]}] (what needs attention in the project: missing or unreadable layer sources). kind is the row's stable identity ("source-unreadable"), not an error code: with map and subject it keys the row (a duplicated map keeps its layer ids), and it stays the same when the cause changes. cause is one plain sentence. action says what to do: the error code's advice when the cause has a code, otherwise the kind's; guide is the URL of the user guide entry for that advice. details.errorCode is the cause's error code (see rustgis-cli explain), null when the error has none; details.path is the source path; details.error is the reader's message, null when the error code already says it. Layer subjects are {kind: "layer", id}. Activate the named map before running an action; actions is empty when an earlier map has the same name, until one of them is renamed. Supply a replacement path to run layer.repairSource."#,
+        ),
         C::new("info.commands", "List Commands", "Help", list).roles(&[]).effects(crate::policy::Effects::NONE).view(),
         // The session log (#797): read, written out, emptied, turned on or off. It sits outside
         // the project, so none of these changes the project or takes an undo step.
@@ -47,6 +50,11 @@ pub fn commands() -> Vec<C> {
         C::new("project.clearLog", "Clear Session Log", "Project", clear_log).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved)).view(),
         C::new("project.logCommands", "Log Commands", "Project", log_commands).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved)).view().params(r#"{"on"?: bool (default: turn it the other way)}"#),
     ]
+}
+
+/// `project.needsAttention` is cheap on the UI thread: it inspects layer metadata and does no I/O.
+fn needs_attention(s: &mut Session, _: &Value) -> CmdResult {
+    Ok(Value::Array(crate::attention::sources(&s.project).map(|source| source.row()).collect()))
 }
 
 /// `project.log`: the log's entries that match, newest last.
@@ -478,12 +486,15 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
             (None, None, None)
         }
     };
+    let outgoing_opened = s.opened;
+    let outgoing_open_reads = collect_abandoned_open_reads(s);
     s.exchange = None;
     super::connections::clear_active();
     s.database_logins.clear_activations();
     s.database_logins.clear_requests();
     // Kept until the command ends: a failure gives the project back with its history.
     s.put_aside();
+    s.defer_abandoned_open_reads(outgoing_opened, outgoing_open_reads);
     s.project = p;
     // Its database layers open once its saved logins are in (`connections::resolve_project`).
     #[cfg(not(target_arch = "wasm32"))]
@@ -535,20 +546,38 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
                     continue;
                 }
                 let Some(rl) = layer.raster.as_mut() else { continue };
-                // The session log lists the files the open read; these are read after it, on a
-                // thread of their own, so it names each and says so rather than leave it out.
-                if let Some(path) = &rl.path {
-                    rustgis_data::provenance::incomplete(std::path::Path::new(path), "read after the project showed: not listed");
-                }
-                if let Err(e) = rl.begin_reload() {
-                    log::warn!("{}: {e}", layer.name);
-                    if !rl.reads_off_window() {
-                        unread_rasters.add(1, &layer.name);
+                // The session log lists the files the open read; plain local files read whole off
+                // the window get the mark until their read lands and adds them to the entry
+                // ([`Session::apply_landed_open_inputs`]). Remote downloads and reads that don't
+                // capture inputs keep no mark; a synchronous failure marks the file with why.
+                match rl.begin_reload() {
+                    Ok(()) => {
+                        if rl.records_read_inputs()
+                            && let Some(path) = &rl.path
+                        {
+                            rustgis_data::provenance::incomplete(std::path::Path::new(path), crate::project_log::OPEN_READ_MARK);
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(path) = &rl.path
+                            && !rustgis_data::login_address::is_wrapper(path)
+                            && !rustgis_data::s3_address::is_wrapper(path)
+                            && !path.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("s3://"))
+                        {
+                            let why = crate::project_log::open_read_failed_mark(Session::redacted(&e).as_str());
+                            rustgis_data::provenance::incomplete(std::path::Path::new(path), &why);
+                        }
+                        log::warn!("{}: {e}", layer.name);
+                        if !rl.reads_off_window() {
+                            unread_rasters.add(1, &layer.name);
+                        }
                     }
                 }
             }
         });
     }
+    // What it started reading after it showed lands in its log entry, which its command writes.
+    s.note_open_reads();
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(notice) = unread_rasters.raster_read_warning() {
         s.say_read(notice);
@@ -574,6 +603,28 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
     say_opened_raster_losses(s);
     repair_and_report_opened_views(s, report_views);
     Ok(())
+}
+
+/// Collects the pending or already-landed open reads of the project about to be replaced: those
+/// that landed carry their observed inputs, and those still being read carry why they never
+/// landed. Applied immediately unless the replacement can still be rolled back ([`Session::put_aside`]).
+fn collect_abandoned_open_reads(s: &mut Session) -> Vec<crate::project_log::LandedOpenInput> {
+    let opened = s.opened;
+    let mut gone = Vec::new();
+    for rl in s.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()).filter_map(|l| l.raster.as_mut()) {
+        let Some(path) = rl.path.clone() else { continue };
+        if let Some((read_id, landed)) = rl.take_landed_inputs() {
+            gone.push(crate::project_log::LandedOpenInput::new(opened, read_id, path, landed));
+        } else if let Some(read_id) = rl.abandon_read_inputs() {
+            gone.push(crate::project_log::LandedOpenInput::new(
+                opened,
+                read_id,
+                path,
+                Err(crate::project_log::OPEN_READ_REPLACED.to_string()),
+            ));
+        }
+    }
+    gone
 }
 
 fn say_opened_raster_losses(s: &mut Session) {

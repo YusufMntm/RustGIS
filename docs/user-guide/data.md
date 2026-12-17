@@ -130,9 +130,11 @@ that file is added by itself, from the folder the package was unpacked to; one b
 file itself (`Chile.qml` beside `Chile.ppkx`) is applied to every layer the package adds, read as
 Add Data reads one beside any file. Data the package holds outside those folders, or in folders nested
 too deep or that can't be read, is counted and said too (`dropped.package-data`), as are its text files (`.txt`, `.dat`) and
-an `.xml` that isn't a dataset's metadata: a text file may be a table or notes, which can't be told
-apart surely, so it isn't guessed. Add one by itself with `"layer"` and its path in the package
-(`p30/stations.txt`). The browser has no folder to unpack to,
+an `.xml` that is neither a dataset's metadata nor a CityGML model: a text file may be a table or
+notes, which can't be told apart surely, so it isn't guessed. Add one by itself with `"layer"` and
+its path in the package (`p30/stations.txt`). A CityGML model named `.xml` is told by its root
+(read from the start of the file, not its name), and is listed and added like any other dataset, picked
+by its path (`p30/city.xml`). The browser has no folder to unpack to,
 and can't open a `.gdb` folder either: open the package in the desktop app, or convert its data
 to a format the browser reads (such as a GeoPackage) and add that.
 
@@ -2347,6 +2349,17 @@ light, which is said; a raster archive export refuses it then, as it does when c
 be worked out, rather than write the archive without them. In the browser they are worked out for rasters of at most 500,000 cells. A
 value outside 0 to 45 in a file written by hand is set to the nearest and said as it opens
 (`changed.repaired`). In a script, `"adapt": 30` sets it, and `null` or 0 removes it.
+
+**Z scaling**, on a Shaded Relief layer (`raster.symbology` `"zScaling": "adjusted"`), makes the sun's
+and the fill light use a Z factor that grows as the map zooms out, so the relief doesn't flatten: the
+Z factor plus the ground a drawn pixel covers, in metres, to the power `"zPower"` (0 to 2, default
+0.664) times `"zPixelFactor"` (0 to 1000, default 0.024), as ArcGIS Pro's Hillshade "Adjusted" scaling
+works. A pixel is never taken as less than one cell of the DEM. For a 30 m DEM that adds about 0.23 at
+full resolution, 2.4 at 1 km a pixel and 11 at 10 km. The cast shadows and the sky keep the Z factor
+as set, as their grids are worked out once over the whole raster. `"none"` or `null`, the default,
+lights with the Z factor at every scale; `zPower` and `zPixelFactor` are refused without `"adjusted"`,
+and a left-out number keeps the layer's. A relief preset keeps the setting, and a project that
+sets it needs `shaded-relief-z-scaling`. The Shaded Relief panel has no row for it yet.
 
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
 sky visibility and fill light) and its rock tint are blended between the cells' centres, as its

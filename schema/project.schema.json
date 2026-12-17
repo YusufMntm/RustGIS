@@ -1414,6 +1414,7 @@
           "label-repel",
           "label-repel-breaks",
           "label-callout-from",
+          "label-priority",
           "layer-raster-mask",
           "layer-shadow",
           "layer-glow",
@@ -1449,6 +1450,7 @@
           "raster-scaled",
           "point-clusters",
           "features-merged",
+          "polygons-inverted",
           "layout-element-anchor",
           "point-displacement",
           "displacement-centre-outline",
@@ -1457,7 +1459,8 @@
           "raster-classify-manual",
           "layout-element-shadow",
           "layout-ellipse-shadow",
-          "keyframe-turn"
+          "keyframe-turn",
+          "shaded-relief-z-scaling"
         ],
         "type": "string"
       },
@@ -1634,6 +1637,7 @@
     "label-repel",
     "label-repel-breaks",
     "label-callout-from",
+    "label-priority",
     "layer-raster-mask",
     "layer-shadow",
     "layer-glow",
@@ -1669,6 +1673,7 @@
     "raster-scaled",
     "point-clusters",
     "features-merged",
+    "polygons-inverted",
     "layout-element-anchor",
     "point-displacement",
     "displacement-centre-outline",
@@ -1677,7 +1682,8 @@
     "raster-classify-manual",
     "layout-element-shadow",
     "layout-ellipse-shadow",
-    "keyframe-turn"
+    "keyframe-turn",
+    "shaded-relief-z-scaling"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

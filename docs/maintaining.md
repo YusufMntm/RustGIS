@@ -148,6 +148,9 @@ saved step or a recorded relief preset's settings; `null` is white),
 `shaded-relief-adapt` (a Shaded Relief's light adapted to the landforms, stored as `adapt`, left out
 at 0, or set by a saved step's `"adapt"` on a Shaded Relief or in a recorded relief preset's
 settings, where 0 and `null` are one light),
+`shaded-relief-z-scaling` (a Shaded Relief whose Z factor is adjusted to the scale, stored as `z_adjust`,
+left out when none, or set by a saved step's `"zScaling": "adjusted"` on a Shaded Relief or in a
+recorded relief preset's settings, where `"none"` and `null` are none),
 `raster-relief-preset` (a saved `raster.reliefPreset` or `raster.saveReliefPreset` step, which an
 older reader doesn't have; presets themselves are preferences, and a project holds only the values
 applied),
@@ -284,6 +287,11 @@ A label class starting its callout lines at fields (`callout_from`, set by Conve
 the labels the map draws a line from) requires `label-callout-from`, in a layer or a saved style: an older
 reader would start every line at the annotation's own point, drawing none, and save the layer again
 without the setting.
+
+A label class that ranks its own labels (`labels.placement` with a `priorityField`, or with
+`priorityReversed` on) requires `label-priority`, in a layer, a saved style or a saved
+`labels.placement` step: an older reader would place the labels in the rows' order and save the layer
+again without the setting, or run the step without it.
 
 Projects and map files with a tile layer drawn nearest (`map.setTiles` with `"resampling":
 "nearest"`) require `tile-resampling`, so an older reader refuses them instead of drawing the layer

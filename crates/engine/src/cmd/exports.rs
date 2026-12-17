@@ -153,6 +153,7 @@ pub(crate) fn destination<'a>(id: &str, params: &'a Value, tool: Option<&rustgis
         Some(spec) if super::gp::writes_files(spec) => "output",
         Some(_) => return None,
         None if id == "layout.publication" => "coverage",
+        None if id == "stac.download" => "folder",
         None if AT_PATH.contains(&id) => "path",
         None => return None,
     };
@@ -472,7 +473,16 @@ fn for_download<'a>(command: &str, p: &'a Value) -> Result<(Cow<'a, Value>, Vec<
 
 /// Exports that render map, layout, report, presentation or scene text with installed fonts.
 fn uses_fonts(command: &str) -> bool {
-    matches!(command, "share.exportMap" | "layout.export" | "report.export" | "presentation.export" | "map.exportOrbit" | "map.exportBlock")
+    matches!(
+        command,
+        "share.exportMap"
+            | "layout.export"
+            | "report.export"
+            | "presentation.export"
+            | "map.exportOrbit"
+            | "map.exportBlock"
+            | "animation.export"
+    )
 }
 
 /// Why a font-drawing export is refused while the CJK font folders are still being scanned.

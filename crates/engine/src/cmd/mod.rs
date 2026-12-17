@@ -74,6 +74,7 @@ pub mod stac;
 pub mod stac_area;
 pub mod stac_bands;
 pub mod stac_download;
+pub mod stac_mosaic;
 pub mod surface;
 pub mod symbology_copy;
 pub mod table_stats;
@@ -154,6 +155,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(stac_area::commands());
     v.extend(stac_bands::commands());
     v.extend(stac_download::commands());
+    v.extend(stac_mosaic::commands());
     v.extend(portals::commands());
     v.extend(catalogs::commands());
     v.extend(webdata::commands());
@@ -281,6 +283,8 @@ pub(crate) fn kept(p: &Value, k: &str, took: Option<f64>, range: &str) -> Result
 pub(crate) fn uint(p: &Value, k: &str) -> Option<u64> {
     f(p, k).filter(|x| *x >= 0.0 && x.fract() == 0.0 && *x <= u64::MAX as f64).map(|x| x as u64)
 }
+
+pub(crate) use rustgis_analysis::whole_u64;
 
 /// Moves item `from` of `items` to `p`'s `to` (0: first; past the end: last) for `map.move` and
 /// `layout.move`, and gives where it went. A move to where the item is changes nothing and leaves
