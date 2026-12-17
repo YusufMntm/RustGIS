@@ -141,8 +141,27 @@ fn saved_group(s: &Session, p: &Value) -> Result<(Vec<LayerGroup>, Vec<Layer>), 
         })
         .collect();
     let saved: HashSet<u32> = groups.iter().map(|g| g.id).collect();
+    let saved_layers: HashSet<u32> = ids.iter().copied().collect();
     for g in &mut groups {
         g.parent = g.parent.filter(|p| saved.contains(p));
+    }
+    let saved_parents: HashMap<u32, Option<u32>> = groups.iter().map(|g| (g.id, g.parent)).collect();
+    let mut layer_parents: HashMap<u32, Option<u32>> = HashMap::new();
+    for g in &groups {
+        for c in &g.children {
+            layer_parents.insert(*c, Some(g.id));
+        }
+    }
+    for g in &mut groups {
+        if m.group_layers(g.id).is_empty() {
+            g.before = g.before.filter(|b| {
+                *b != g.id
+                    && ((saved_layers.contains(b) && layer_parents.get(b).copied().flatten() == g.parent)
+                        || saved_parents.get(b).copied() == Some(g.parent))
+            });
+        } else {
+            g.before = None;
+        }
     }
     Ok((groups, layers))
 }
@@ -179,9 +198,10 @@ fn read(text: &str) -> Result<GroupFile, String> {
     Ok(file)
 }
 
-/// The layers of the group file in `text`, with nothing said of what reading them changed.
-pub(crate) fn layers_in(text: &str) -> Result<Vec<Layer>, String> {
-    read(text).map(|file| file.layers)
+/// The groups and layers of the group file in `text`, with nothing said of what reading them
+/// changed.
+pub(crate) fn groups_and_layers_in(text: &str) -> Result<(Vec<LayerGroup>, Vec<Layer>), String> {
+    read(text).map(|file| (file.groups, file.layers))
 }
 
 /// The name of the file's first outermost group, which notices name it by.

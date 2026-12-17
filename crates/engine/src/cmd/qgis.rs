@@ -512,7 +512,7 @@ fn add_groups(s: &mut Session, project: &qgis::Project, came_in: &[CameIn], repo
         }
     }
     // Parents come before the groups in them, so no link should be dropped; said if one is.
-    let dropped = m.tidy_groups();
+    let dropped = m.tidy_groups().parents;
     if dropped > 0 {
         report.approximated("", format!("groups whose place in another couldn't be kept ({dropped}), put at the top level"));
     }

@@ -242,12 +242,17 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-ellipse-shadow",
     KEYFRAME_TURN,
     "shaded-relief-z-scaling",
+    EMPTY_GROUP_ORDER,
 ];
 /// An animation keyframe keeping the view's bearing or pitch (`Keyframe::bearing`,
 /// `Keyframe::pitch`, #4497), north-up and untilted too: an older reader would play and export it
 /// at the camera's own bearing and pitch, and save the project without them, so that it would
 /// follow the camera from then on.
 pub(crate) const KEYFRAME_TURN: &str = "keyframe-turn";
+/// An empty layer group keeping its place in the outline above a sibling (`LayerGroup::before`,
+/// #4065): an older reader would list it at the end of its level and save the project without
+/// the anchor.
+pub(crate) const EMPTY_GROUP_ORDER: &str = "empty-group-order";
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
 pub(crate) const FIELD_CONFLICTS: &str = "field-conflicts";
@@ -2017,7 +2022,9 @@ impl Project {
             done.groups_removed.add(groups_before - m.service_groups.len() - m.groups.len(), &m.name);
             done.members_removed.add(members_removed, &m.name);
             done.group_names_cut.add(names_cut, &m.name);
-            done.group_parents.add(m.tidy_groups(), &m.name);
+            let tidy = m.tidy_groups();
+            done.group_parents.add(tidy.parents, &m.name);
+            done.group_anchors.add(tidy.anchors, &m.name);
             // A projection this version can't use (a hand edit, or a newer file) falls back to
             // Web Mercator rather than being named while another is drawn.
             if let rustgis_map::Projection::Custom(code) = &m.projection
@@ -2216,7 +2223,7 @@ impl Project {
             let more = if more > 0 { format!("; and {more} more layer(s)") } else { String::new() };
             notices.push((ReadPart::Maps, format!("{}{more}", added_fields.join("; ")).into()));
         }
-        notices.extend(done.notices(&self.name, when).into_iter().map(|(part, notice)| (part, notice.into())));
+        notices.extend(done.notices(&self.name, when));
         notices
     }
 
@@ -2243,13 +2250,10 @@ impl Project {
     /// A consumed download cannot run again when an older undo snapshot is restored.
     pub(crate) fn discard_import_reservation(&mut self, token: &str) {
         for map in &mut self.maps {
-            let removed: std::collections::HashSet<_> =
+            let removed: Vec<u32> =
                 map.layers.iter().filter(|layer| layer.dataset.source.as_deref() == Some(token)).map(|layer| layer.id).collect();
-            map.layers.retain(|layer| !removed.contains(&layer.id));
+            map.remove_layers(&removed);
             map.tiles.retain(|tile| tile.id != token);
-            for group in &mut map.groups {
-                group.children.retain(|id| !removed.contains(id));
-            }
         }
     }
 
@@ -2265,16 +2269,13 @@ impl Project {
     pub(crate) fn omit_pending_imports(&mut self) {
         // A recovery copy preserves completed work without persisting runtime-only reservations.
         for map in self.maps.iter_mut().chain(self.offline_areas.iter_mut().map(|area| &mut area.data)) {
-            let pending: std::collections::HashSet<_> = map
+            let pending: Vec<u32> = map
                 .layers
                 .iter()
                 .filter(|layer| layer.dataset.source.as_deref().is_some_and(|source| source.starts_with("geolibre-pending:")))
                 .map(|layer| layer.id)
                 .collect();
-            map.layers.retain(|layer| !pending.contains(&layer.id));
-            for group in &mut map.groups {
-                group.children.retain(|id| !pending.contains(id));
-            }
+            map.remove_layers(&pending);
             map.tiles.retain(|tile| !tile.id.starts_with("geolibre-pending:"));
         }
     }
@@ -3290,14 +3291,14 @@ impl Tally {
 pub(crate) fn content_notices(repairs: rustgis_map::content::ContentRepairs, name: &str) -> Vec<NoticeText> {
     let mut done = Repaired::default();
     done.content(repairs, name);
-    done.notices(name, "while importing the item").into_iter().map(|(_, n)| n).collect()
+    done.notices(name, "while importing the item").into_iter().map(|(_, n)| n.text).collect()
 }
 
 /// Successful tile additions use the same counted, redacted notices as project reads.
 pub(crate) fn tile_notices(repairs: rustgis_map::tiles::TileRepairs, name: &str) -> Vec<NoticeText> {
     let mut done = Repaired::default();
     done.tile(repairs, name);
-    done.notices(name, "while checking the tile layer").into_iter().map(|(_, n)| n).collect()
+    done.notices(name, "while checking the tile layer").into_iter().map(|(_, n)| n.text).collect()
 }
 
 /// What [`Project::repair`] removed, cut or renamed outside the layouts, for its notices.
@@ -3312,6 +3313,7 @@ struct Repaired {
     group_names_cut: Tally,
     group_settings: Tally,
     group_parents: Tally,
+    group_anchors: Tally,
     content_text: Tally,
     content_filters: Tally,
     content_entries: Tally,
@@ -3352,12 +3354,12 @@ impl Repaired {
     }
 
     /// One deferred notice per kind: only trusted templates and kind labels are translated.
-    fn notices(&self, name: &str, when: &'static str) -> Vec<(ReadPart, NoticeText)> {
+    fn notices(&self, name: &str, when: &'static str) -> Vec<(ReadPart, ReadNotice)> {
         let name = short_name(name);
-        let mut notices = Vec::new();
+        let mut notices: Vec<(ReadPart, ReadNotice)> = Vec::new();
         let mut say = |part, tally: &Tally, text: NoticeText| {
             if tally.count > 0 {
-                notices.push((part, NoticeText::format("{name}: {message}", [("name", name.clone().into()), ("message", text)])));
+                notices.push((part, NoticeText::format("{name}: {message}", [("name", name.clone().into()), ("message", text)]).into()));
             }
         };
         let message = |key, t: &Tally, extra: Vec<(&'static str, NoticeText)>| {
@@ -3492,6 +3494,16 @@ impl Repaired {
                 vec![],
             ),
         );
+        let t = &self.group_anchors;
+        if t.count > 0 {
+            let text = message(
+                "{n} empty group(s) with an invalid position anchor moved to the end of their level {when} (in {places})",
+                t,
+                vec![],
+            );
+            let full = NoticeText::format("{name}: {message}", [("name", name.clone().into()), ("message", text)]);
+            notices.push((ReadPart::Maps, ReadNotice::loss(LossCode::DroppedReference, full)));
+        }
         notices
     }
 }

@@ -251,8 +251,10 @@ pub(crate) fn place(s: &mut Session, mi: usize, clip: LayerClip, p: &Value) -> R
     let mut groups = groups;
     groups.sort_by_key(|g| depths.get(&g.id).copied().unwrap_or(0));
     let mut new_groups: HashMap<u32, u32> = HashMap::new();
+    let mut old_befores: Vec<(u32, Option<u32>)> = Vec::new();
     for mut g in groups {
         let old = g.id;
+        let old_before = g.before.take();
         g.children = g.children.iter().filter_map(|c| new_ids.get(c).copied()).collect();
         let (name, cut) = unique_group_name(m, &g.name);
         g.name = name;
@@ -264,6 +266,7 @@ pub(crate) fn place(s: &mut Session, mi: usize, clip: LayerClip, p: &Value) -> R
         let gid = m.add_group(g);
         new_groups.insert(old, gid);
         group_ids.push(gid);
+        old_befores.push((gid, old_before));
     }
     // Adding a group gathers its layers before its subgroups exist, which can reorder them: the
     // copied order is put back, then each group (outermost first) gathered again, as a clipboard or
@@ -271,6 +274,50 @@ pub(crate) fn place(s: &mut Session, mi: usize, clip: LayerClip, p: &Value) -> R
     m.restore_order(&pasted);
     for g in &group_ids {
         m.gather_group(*g);
+    }
+    // Remap empty groups' `before` anchors once every pasted layer and group has its new id; drop
+    // any anchor that wasn't copied, isn't a sibling at the same level, or forms a cycle (#4065).
+    let mut remapped_anchors: Vec<(u32, u32)> = Vec::new();
+    for (gid, old_before) in old_befores {
+        let Some(old_target) = old_before else { continue };
+        if !m.group_layers(gid).is_empty() {
+            continue;
+        }
+        let Some(target) = new_ids.get(&old_target).or_else(|| new_groups.get(&old_target)).copied() else { continue };
+        if target == gid {
+            continue;
+        }
+        let parent = m.group(gid).and_then(|g| g.parent);
+        let same_level = if m.layer(target).is_some() {
+            m.group_of(target).map(|g| g.id) == parent
+        } else {
+            m.group(target).is_some_and(|tg| tg.parent == parent)
+        };
+        if same_level {
+            remapped_anchors.push((gid, target));
+        }
+    }
+    for (gid, target) in remapped_anchors {
+        if let Some(g) = m.groups.iter_mut().find(|g| g.id == gid) {
+            g.before = Some(target);
+        }
+    }
+    let mut before_map: HashMap<u32, Option<u32>> = group_ids.iter().filter_map(|gid| Some((*gid, m.group(*gid)?.before))).collect();
+    for gid in &group_ids {
+        let Some(first) = before_map.get(gid).copied().flatten() else { continue };
+        let mut seen = vec![*gid];
+        let mut next = Some(first);
+        while let Some(target) = next {
+            if seen.contains(&target) {
+                if let Some(g) = m.groups.iter_mut().find(|g| g.id == *gid) {
+                    g.before = None;
+                }
+                before_map.insert(*gid, None);
+                break;
+            }
+            seen.push(target);
+            next = before_map.get(&target).copied().flatten();
+        }
     }
     let map = m.name.clone();
     if mi == s.project.active_map
@@ -328,7 +375,7 @@ fn copy_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inpu
     let s = input;
     let (ids, groups) = copy_selection(input, p)?;
     let mut inputs = super::Inputs::layers(ids.iter().filter_map(|id| s.map().layer(*id)).map(|l| (s.map(), l)));
-    inputs.state = json!(groups.iter().map(|g| (g.id, g.parent, &g.children)).collect::<Vec<_>>());
+    inputs.state = json!(groups.iter().map(|g| (g.id, g.parent, &g.children, g.before)).collect::<Vec<_>>());
     Ok(inputs)
 }
 /// Binds detached clipboard incarnations, destination and existing mask dependencies without rebinding ids.
@@ -343,7 +390,7 @@ fn paste_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inp
     });
     let mut inputs = super::Inputs::layers(masks.map(|l| (map, l)));
     inputs.maps.push(map.instance_id());
-    inputs.state = json!({"group":group,"clipboard":clip.layers.iter().map(|l|(l.instance_id(),&l.name,&l.mask,&l.raster_mask,crate::policy::input_source(l))).collect::<Vec<_>>(),"groups":clip.groups.iter().map(|g|(g.id,g.parent,&g.children)).collect::<Vec<_>>()});
+    inputs.state = json!({"group":group,"clipboard":clip.layers.iter().map(|l|(l.instance_id(),&l.name,&l.mask,&l.raster_mask,crate::policy::input_source(l))).collect::<Vec<_>>(),"groups":clip.groups.iter().map(|g|(g.id,g.parent,&g.children,g.before)).collect::<Vec<_>>()});
     Ok(inputs)
 }
 
