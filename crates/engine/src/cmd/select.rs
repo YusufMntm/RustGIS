@@ -797,21 +797,6 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
     out
 }
 
-/// The failure reason(s) from a tile pick's error without the per-source tile counts
-/// (`"1 tiles left out: "`), matching the reason text map export reports.
-fn tile_read_reason(error: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for raw in error.split("; ") {
-        let digits = raw.bytes().take_while(u8::is_ascii_digit).count();
-        let reason =
-            if digits > 0 { raw.get(digits..).and_then(|tail| tail.strip_prefix(" tiles left out: ")).unwrap_or(raw) } else { raw };
-        if !reason.is_empty() && !parts.contains(&reason) {
-            parts.push(reason);
-        }
-    }
-    if parts.is_empty() { error.to_string() } else { parts.join("; ") }
-}
-
 /// Whether identify lists a tile layer's features: archives, vector tiles and overlays added as
 /// data, not basemaps from the catalog or MapLibre styles, so a click on empty map doesn't list a
 /// basemap's roads; one `picked` in the Layers pane whichever it is, a style too.
@@ -828,7 +813,8 @@ fn lists_features(t: &rustgis_map::tiles::TileLayer, picked: bool) -> bool {
 /// its tile layer's index (only those `keep` takes; only the first layer with any when
 /// `first_layer`): those [`lists_features`] takes, or with `picked` (the tile layer picked in the
 /// Layers pane) only that one. The tiles looked at are those drawn there. Also returns one plain
-/// notice per tile layer whose tile under the point couldn't be read.
+/// notice per eligible tile layer whose tiles near the point couldn't be read, even after `limit`
+/// features have been collected (without collecting more features).
 fn tile_features(
     s: &Session,
     lon: f64,
@@ -851,12 +837,14 @@ fn tile_features(
             continue;
         }
         // Its tiles read under the open guard the layer kept, as when it is drawn (#4005).
-        let picked =
-            t.open_guard.with(|| draw::pick(&rustgis_render::tile_spec(t), at.x, at.y, m_per_px, tol_px as f32, limit - out.len()));
-        if let Some(error) = picked.error {
+        let picked = t
+            .open_guard
+            .with(|| draw::pick(&rustgis_render::tile_spec(t), at.x, at.y, m_per_px, tol_px as f32, limit.saturating_sub(out.len())));
+        if !picked.errors.is_empty() {
+            let reason = picked.errors.iter().map(|e| e.reason.as_str()).collect::<Vec<_>>().join("; ");
             notices.push(NoticeText::format(
-                "{layer}: the tile under the point couldn't be read ({reason}), so its features aren't listed",
-                [("layer", t.name.clone().into()), ("reason", tile_read_reason(&error).into())],
+                "{layer}: some of its tiles near the point couldn't be read ({reason}), so features there may be missing",
+                [("layer", t.name.clone().into()), ("reason", reason.into())],
             ));
         }
         for p in &picked.features {
@@ -875,7 +863,7 @@ fn tile_features(
                 .collect();
             out.push((i, json!({"layer": format!("{} › {}", t.name, p.source_layer), "tileLayer": t.name, "sourceLayer": p.source_layer, "attributes": attrs})));
         }
-        if out.len() >= limit || (first_layer && !picked.features.is_empty()) {
+        if first_layer && !picked.features.is_empty() {
             break;
         }
     }
@@ -1365,16 +1353,5 @@ mod tests {
         for kind in [TileKind::Raster, TileKind::Cog] {
             assert!(!lists_features(&tile(kind, "", false), true), "{kind:?}");
         }
-    }
-
-    #[test]
-    fn tile_read_reason_strips_tile_counts_and_deduplicates() {
-        assert_eq!(tile_read_reason("1 tiles left out: malformed field key"), "malformed field key");
-        assert_eq!(tile_read_reason("1 tiles left out: malformed field key; 2 tiles left out: malformed field key"), "malformed field key");
-        assert_eq!(
-            tile_read_reason("1 tiles left out: malformed field key; 1 tiles left out: http status: 500"),
-            "malformed field key; http status: 500"
-        );
-        assert_eq!(tile_read_reason("couldn't open archive"), "couldn't open archive");
     }
 }
