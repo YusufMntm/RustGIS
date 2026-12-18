@@ -76,10 +76,19 @@ pub(crate) fn add_within(s: &mut Session, text: &str, reach: Reach, p: &Value) -
     // Before anything they name is read (the repair after placing them reads it).
     let named = crate::received::hold(file.layers.iter_mut().flat_map(Layer::addresses_mut), reach);
     let what = format!("the layer file of '{}'", outermost(&file));
+    let group_name = outermost(&file).to_string();
+    let dropped_anchors = tidy_group_file_anchors(&mut file.groups, &file.layers);
     let mi = s.project.active_map;
     let placed = super::layer_copy::place(s, mi, LayerClip { layers: file.layers, groups: file.groups }, p)?;
     for notice in label_notices {
         s.say_read(notice);
+    }
+    if dropped_anchors > 0 {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedReference,
+            format!("{group_name}: {dropped_anchors} empty group(s) with an invalid position anchor moved to the end of their level")
+                .into(),
+        );
     }
     for (code, text) in effect_notices {
         s.notify_loss(code, text);
@@ -262,6 +271,54 @@ fn check(file: &GroupFile) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Clears `before` on non-empty groups and drops invalid (missing, self, wrong-level, ambiguous
+/// between a sibling layer and sibling group, or cyclic) `before` anchors on empty groups in a
+/// validated group file (#4065), returning how many invalid anchors were dropped so the caller can
+/// report a `LossCode::DroppedReference` notice.
+fn tidy_group_file_anchors(groups: &mut [LayerGroup], layers: &[Layer]) -> usize {
+    let parent_of: HashMap<u32, Option<u32>> = groups.iter().map(|g| (g.id, g.parent)).collect();
+    let mut non_empty: HashSet<u32> = HashSet::new();
+    let mut layer_parent: HashMap<u32, u32> = HashMap::new();
+    for g in groups.iter() {
+        if !g.children.is_empty() {
+            for &c in &g.children {
+                layer_parent.insert(c, g.id);
+            }
+            let mut cur = Some(g.id);
+            for _ in 0..=MAX_GROUP_DEPTH {
+                let Some(id) = cur else { break };
+                if !non_empty.insert(id) {
+                    break;
+                }
+                cur = parent_of.get(&id).copied().flatten();
+            }
+        }
+    }
+    let mut layers_at: HashMap<Option<u32>, HashSet<u32>> = HashMap::new();
+    for l in layers {
+        layers_at.entry(layer_parent.get(&l.id).copied()).or_default().insert(l.id);
+    }
+    let mut groups_at: HashMap<Option<u32>, HashSet<u32>> = HashMap::new();
+    for g in groups.iter() {
+        groups_at.entry(g.parent).or_default().insert(g.id);
+    }
+    let mut dropped = 0;
+    for g in groups.iter_mut() {
+        if non_empty.contains(&g.id) {
+            g.before = None;
+        } else if let Some(target) = g.before {
+            let is_layer = layers_at.get(&g.parent).is_some_and(|s| s.contains(&target));
+            let is_group = target != g.id && groups_at.get(&g.parent).is_some_and(|s| s.contains(&target));
+            // Must name exactly one sibling at this level (neither missing nor ambiguous).
+            if is_layer == is_group {
+                g.before = None;
+                dropped += 1;
+            }
+        }
+    }
+    dropped + rustgis_map::break_group_anchor_cycles(groups)
 }
 
 #[cfg(test)]

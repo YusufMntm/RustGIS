@@ -1835,7 +1835,7 @@ impl Project {
     /// With `defer_databases`, its saved database layers are left for a window to open off the
     /// frame (`connection_logins::resolve_project`).
     pub(crate) fn normalize_after(&mut self, when: &'static str, defer_databases: bool) -> Vec<ReadNotice> {
-        let mut notices: Vec<ReadNotice> = self.repair(false, when, false, defer_databases).into_iter().map(|(_, n)| n).collect();
+        let mut notices: Vec<ReadNotice> = self.repair(false, when, false, defer_databases, true).into_iter().map(|(_, n)| n).collect();
         // Only an open counts these with reads of its own; here they are said with the rest.
         notices.extend(std::mem::take(&mut self.unread_rasters).raster_read_warning());
         notices
@@ -1849,7 +1849,7 @@ impl Project {
     /// something, and one for the presentation pages whose map the project doesn't have, each
     /// with the part of the project it is about.
     pub(crate) fn normalize_opened(&mut self, defer_point_clouds: bool) -> Vec<(ReadPart, ReadNotice)> {
-        let mut notices = self.repair(true, "while opening the project", defer_point_clouds, defer_point_clouds);
+        let mut notices = self.repair(true, "while opening the project", defer_point_clouds, defer_point_clouds, true);
         let ignored = self.maps.iter().flat_map(|m| &m.tiles).filter_map(crate::cmd::tiles::ignored_tms);
         notices.extend(ignored.map(|text| (ReadPart::Maps, text.into())));
         // Frames centred where their map's projection can't show the centre (a pole on Web
@@ -1870,7 +1870,14 @@ impl Project {
     /// formats are filled in for compatibility. The saved point clouds and database layers it is
     /// told to defer are left for a window to open off the frame, and with the point clouds, the
     /// rasters read from their files (or from the project).
-    fn repair(&mut self, opened: bool, when: &'static str, defer_point_clouds: bool, defer_databases: bool) -> Vec<(ReadPart, ReadNotice)> {
+    fn repair(
+        &mut self,
+        opened: bool,
+        when: &'static str,
+        defer_point_clouds: bool,
+        defer_databases: bool,
+        include_offline: bool,
+    ) -> Vec<(ReadPart, ReadNotice)> {
         if self.maps.is_empty() {
             self.maps.push(Map::new("Map"));
         }
@@ -2211,6 +2218,13 @@ impl Project {
             }
             read_in_place(m);
         }
+        if include_offline {
+            for area in &mut self.offline_areas {
+                let tidy = area.data.tidy_groups();
+                done.group_parents.add(tidy.parents, &area.data.name);
+                done.group_anchors.add(tidy.anchors, &area.data.name);
+            }
+        }
         self.unread_rasters.absorb(unread_rasters);
         let failed_reads = [
             unread_vectors
@@ -2517,8 +2531,8 @@ impl Project {
         let repair_notices = match (normalize, map_limit) {
             (false, _) => Vec::new(),
             (true, None) => p.normalize_opened(defer_point_clouds),
-            // A map import defers only its database layers.
-            (true, Some(_)) => p.repair(true, "while importing the maps", false, defer_point_clouds),
+            // A map import defers only its database layers and excludes offline snapshots.
+            (true, Some(_)) => p.repair(true, "while importing the maps", false, defer_point_clouds, false),
         };
         // The label audit reads the text again, whole, with no check inside it: Cancel is looked at
         // before it starts.

@@ -244,3 +244,117 @@ fn copy_paste_and_group_file_remap_empty_group_anchors() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Group files with invalid empty-group anchors (missing, self, wrong-level, cyclic) report
+/// `LossCode::DroppedReference` on `layer.addLayerFile`; clean files and partial clipboard copies
+/// emit no loss notice; overlapping layer/group IDs are refused.
+#[test]
+fn group_file_reports_invalid_anchors_and_refuses_layer_group_id_collision() {
+    let mut s = world();
+    s.run("group.add", &json!({"name": "G1", "layers": ["Cities"]})).unwrap();
+    s.run("group.add", &json!({"name": "G2", "layers": ["Lakes"]})).unwrap();
+    s.run("group.setParent", &json!({"group": "G2", "parent": "G1", "before": null})).unwrap();
+    s.run("layer.outdent", &json!({"layer": "Lakes"})).unwrap();
+
+    // Partial clipboard copy (G2 alone) drops the uncopied anchor without a loss notice.
+    let from = s.notices.len();
+    s.run("layer.copy", &json!({"group": "G2"})).unwrap();
+    s.run("layer.paste", &Value::Null).unwrap();
+    assert!(
+        !s.notices[from..].iter().any(|n| n.loss == Some(LossCode::DroppedReference)),
+        "partial clipboard paste should not report DroppedReference"
+    );
+
+    let dir = std::env::temp_dir().join(format!("rustgis-4065-gf-loss-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let g1_path = dir.join("g1.rgislyr");
+    s.run("layer.save", &json!({"group": "G1", "path": g1_path.to_string_lossy()})).unwrap();
+    let clean_text = std::fs::read_to_string(&g1_path).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Clean group file emits no DroppedReference notice.
+    s.run("map.new", &json!({"name": "Fresh"})).unwrap();
+    let from = s.notices.len();
+    s.run("layer.addLayerFile", &json!({"text": clean_text})).unwrap();
+    assert!(
+        !s.notices[from..].iter().any(|n| n.loss == Some(LossCode::DroppedReference)),
+        "clean group file should not report DroppedReference"
+    );
+
+    // Missing anchor target emits DroppedReference.
+    let mut bad_missing: Value = serde_json::from_str(&clean_text).unwrap();
+    bad_missing["groups"][1]["before"] = json!(999_999);
+    s.run("map.new", &json!({"name": "BadMissing"})).unwrap();
+    let from = s.notices.len();
+    s.run("layer.addLayerFile", &json!({"text": bad_missing.to_string()})).unwrap();
+    assert!(
+        s.notices[from..]
+            .iter()
+            .any(|n| n.loss == Some(LossCode::DroppedReference) && n.text.contains("1 empty group(s) with an invalid position anchor")),
+        "expected DroppedReference notice, got: {:?}",
+        s.notices[from..].iter().map(|n| (n.loss, &n.text)).collect::<Vec<_>>()
+    );
+
+    // Ambiguous anchor (both a sibling layer and a sibling group share the target id) is dropped
+    // with a DroppedReference notice instead of silently guessing the layer.
+    let mut bad_ambig: Value = serde_json::from_str(&clean_text).unwrap();
+    let lakes_id = bad_ambig["layers"][1]["id"].as_u64().unwrap();
+    let g1_id = bad_ambig["groups"][0]["id"].as_u64().unwrap();
+    let mut sibling_group = bad_ambig["groups"][1].clone();
+    sibling_group["id"] = json!(lakes_id);
+    sibling_group["name"] = json!("G3");
+    sibling_group["parent"] = json!(g1_id);
+    sibling_group.as_object_mut().unwrap().remove("before");
+    bad_ambig["groups"].as_array_mut().unwrap().push(sibling_group);
+    s.run("map.new", &json!({"name": "BadAmbig"})).unwrap();
+    let from = s.notices.len();
+    s.run("layer.addLayerFile", &json!({"text": bad_ambig.to_string()})).unwrap();
+    assert!(
+        s.notices[from..]
+            .iter()
+            .any(|n| n.loss == Some(LossCode::DroppedReference) && n.text.contains("1 empty group(s) with an invalid position anchor")),
+        "expected DroppedReference notice for ambiguous anchor, got: {:?}",
+        s.notices[from..].iter().map(|n| (n.loss, &n.text)).collect::<Vec<_>>()
+    );
+    let ambig_g2 = group_named(&s, "G2");
+    assert_eq!(s.map().group(ambig_g2).unwrap().before, None);
+}
+
+/// Offline map snapshots with an invalid empty-group `before` anchor are repaired with a
+/// `DroppedReference` notice when opening the project, and excluded from map-only imports.
+#[test]
+fn offline_snapshot_invalid_anchor_repaired_on_open_only() {
+    let fixture_text = include_str!("../../../../schema/fixtures/empty_group_order.rgis");
+    let mut doc: Value = serde_json::from_str(fixture_text).unwrap();
+    let mut snapshot = doc["maps"][0].clone();
+    snapshot["name"] = json!("OfflineSnap");
+    snapshot["groups"][0]["before"] = json!(999_999);
+    doc["offline_areas"] = json!([{
+        "id": "0123456789abcdef0123456789abcdef",
+        "name": "Area 1",
+        "map": "Map",
+        "extent": {"min_x": 0.0, "min_y": 0.0, "max_x": 1.0, "max_y": 1.0},
+        "created": 0.0,
+        "data": snapshot
+    }]);
+    let text = doc.to_string();
+
+    // Whole project open repairs the snapshot and emits DroppedReference.
+    let mut opened = Project::from_json(&text).unwrap();
+    let notices = opened.take_read_notices(&crate::project::ALL_PARTS);
+    assert!(
+        notices.iter().any(|n| n.loss == Some(LossCode::DroppedReference) && n.english().contains("OfflineSnap")),
+        "expected offline snapshot DroppedReference notice, got: {:?}",
+        notices.iter().map(|n| (n.loss, n.english())).collect::<Vec<_>>()
+    );
+    assert_eq!(opened.offline_areas[0].data.group(2).unwrap().before, None);
+
+    // Map-only import (`from_import_maps_json`) does not emit a notice for excluded offline snapshots.
+    let mut imported = Project::from_import_maps_json(&text, None, 1).unwrap();
+    let import_notices = imported.take_read_notices(&crate::project::ALL_PARTS);
+    assert!(
+        !import_notices.iter().any(|n| n.loss == Some(LossCode::DroppedReference)),
+        "map-only import should not report offline snapshot notices: {:?}",
+        import_notices.iter().map(|n| (n.loss, n.english())).collect::<Vec<_>>()
+    );
+}

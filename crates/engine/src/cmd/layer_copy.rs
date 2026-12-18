@@ -298,25 +298,20 @@ pub(crate) fn place(s: &mut Session, mi: usize, clip: LayerClip, p: &Value) -> R
         m.gather_group(*g);
     }
     // Remap empty groups' `before` anchors once every pasted layer and group has its new id; drop
-    // any anchor that wasn't copied, isn't a sibling at the same level, or forms a cycle (#4065).
+    // any anchor that wasn't copied, isn't uniquely a sibling at the same level, or forms a cycle (#4065).
     let mut remapped_anchors: Vec<(u32, u32)> = Vec::new();
     for (gid, old_before) in old_befores {
         let Some(old_target) = old_before else { continue };
         if !m.group_layers(gid).is_empty() {
             continue;
         }
-        let Some(target) = new_ids.get(&old_target).or_else(|| new_groups.get(&old_target)).copied() else { continue };
-        if target == gid {
-            continue;
-        }
         let parent = m.group(gid).and_then(|g| g.parent);
-        let same_level = if m.layer(target).is_some() {
-            m.group_of(target).map(|g| g.id) == parent
-        } else {
-            m.group(target).is_some_and(|tg| tg.parent == parent)
-        };
-        if same_level {
-            remapped_anchors.push((gid, target));
+        let layer_target = new_ids.get(&old_target).copied().filter(|&id| m.group_of(id).map(|g| g.id) == parent);
+        let group_target =
+            new_groups.get(&old_target).copied().filter(|&id| id != gid && m.group(id).is_some_and(|tg| tg.parent == parent));
+        match (layer_target, group_target) {
+            (Some(target), None) | (None, Some(target)) => remapped_anchors.push((gid, target)),
+            _ => {}
         }
     }
     for (gid, target) in remapped_anchors {
@@ -324,23 +319,7 @@ pub(crate) fn place(s: &mut Session, mi: usize, clip: LayerClip, p: &Value) -> R
             g.before = Some(target);
         }
     }
-    let mut before_map: HashMap<u32, Option<u32>> = group_ids.iter().filter_map(|gid| Some((*gid, m.group(*gid)?.before))).collect();
-    for gid in &group_ids {
-        let Some(first) = before_map.get(gid).copied().flatten() else { continue };
-        let mut seen = vec![*gid];
-        let mut next = Some(first);
-        while let Some(target) = next {
-            if seen.contains(&target) {
-                if let Some(g) = m.groups.iter_mut().find(|g| g.id == *gid) {
-                    g.before = None;
-                }
-                before_map.insert(*gid, None);
-                break;
-            }
-            seen.push(target);
-            next = before_map.get(&target).copied().flatten();
-        }
-    }
+    rustgis_map::break_group_anchor_cycles(&mut m.groups);
     let map = m.name.clone();
     if mi == s.project.active_map
         && let Some(first) = pasted.first()
