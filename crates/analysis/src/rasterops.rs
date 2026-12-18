@@ -312,6 +312,9 @@ fn terrain_counted_on(
             let mut cols = Vec::new();
             cols.try_reserve_exact(w).map_err(|_| format!("raster is too wide ({w} columns)"))?;
             for col in 0..w {
+                if col & 1023 == 0 {
+                    crate::control::check()?;
+                }
                 let Some(c) = r.mercator_col_cell_size(col) else {
                     return Err(format!(
                         "cannot compute Mercator ground scale for column {col} (latitude out of range); use method \"planar\" or clip the DEM away from the poles"
@@ -324,6 +327,9 @@ fn terrain_counted_on(
             let mut rows = Vec::new();
             rows.try_reserve_exact(h).map_err(|_| format!("raster is too tall ({h} rows)"))?;
             for row in 0..h {
+                if row & 1023 == 0 {
+                    crate::control::check()?;
+                }
                 let Some(c) = r.mercator_row_cell_size(row) else {
                     return Err(format!(
                         "cannot compute Mercator ground scale for row {row} (latitude out of range); use method \"planar\" or clip the DEM away from the poles"
@@ -336,11 +342,11 @@ fn terrain_counted_on(
     } else {
         GroundCells::Fixed(cell)
     };
-    let cell_at = |col: usize, row: usize| -> (f64, f64) {
+    let cell_at = |col: usize, row: usize| -> Option<(f64, f64)> {
         match &ground_cells {
-            GroundCells::Fixed(c) => *c,
-            GroundCells::ByRow(rows) => rows.get(row).copied().unwrap_or(cell),
-            GroundCells::ByCol(cols) => cols.get(col).copied().unwrap_or(cell),
+            GroundCells::Fixed(c) => Some(*c),
+            GroundCells::ByRow(rows) => rows.get(row).copied(),
+            GroundCells::ByCol(cols) => cols.get(col).copied(),
         }
     };
     let counts = TerrainCounter::new(core);
@@ -353,7 +359,10 @@ fn terrain_counted_on(
         }
         Some(value)
     };
-    let scalar = |c: i64, row: i64| scalar_with(c, row, cell_at(c.max(0) as usize, row.max(0) as usize));
+    let scalar = |c: i64, row: i64| {
+        let cell = cell_at(c.max(0) as usize, row.max(0) as usize)?;
+        scalar_with(c, row, cell)
+    };
     let Some(len) = w.checked_mul(h) else { return per_cell(r, 1, scalar).map(|pixels| (pixels, counts.finish())) };
     if w < 3 || h < 3 || data.len() != len {
         return per_cell(r, 1, scalar).map(|pixels| (pixels, counts.finish()));
@@ -370,12 +379,12 @@ fn terrain_counted_on(
         |_, row, line: &mut [f32]| {
             let row_cell = match &ground_cells {
                 GroundCells::Fixed(c) => Some(*c),
-                GroundCells::ByRow(rows) => Some(rows.get(row).copied().unwrap_or(cell)),
+                GroundCells::ByRow(rows) => rows.get(row).copied(),
                 GroundCells::ByCol(_) => None,
             };
-            let cell_for = |col: usize| -> (f64, f64) { row_cell.unwrap_or_else(|| cell_at(col, row)) };
+            let cell_for = |col: usize| -> Option<(f64, f64)> { row_cell.or_else(|| cell_at(col, row)) };
             // The first and last rows, and each row's first and last cells, take the edge path.
-            let edge = |col: usize| value(scalar_with(col as i64, row as i64, cell_for(col)));
+            let edge = |col: usize| value(cell_for(col).and_then(|c| scalar_with(col as i64, row as i64, c)));
             let (Some(top), Some(mid), Some(bottom)) = (
                 row.checked_sub(1).and_then(|t| data.get(t * w..(t + 1) * w)),
                 data.get(row * w..(row + 1) * w),
@@ -396,7 +405,10 @@ fn terrain_counted_on(
                     if !r.is_valid(center) {
                         NODATA
                     } else if [a, b, c, d, f0, g, hh, i].iter().all(|v| r.is_valid(*v)) {
-                        let cell = cell_for(col);
+                        let Some(cell) = cell_for(col) else {
+                            *o = NODATA;
+                            continue;
+                        };
                         let [a, b, c, d, f0, g, hh, i] = [a, b, c, d, f0, g, hh, i].map(|v| f64::from(v) * zf);
                         let x = ((c + 2.0 * f0 + i) - (a + 2.0 * d + g)) / (8.0 * cell.0) * r.transform.pixel_width.signum();
                         let y = ((a + 2.0 * b + c) - (g + 2.0 * hh + i)) / (8.0 * cell.1) * -r.transform.pixel_height.signum();

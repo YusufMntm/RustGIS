@@ -486,11 +486,15 @@ fn ground_method_handles_world_mercator_north_first_axes_and_refuses_pole_rows()
     // Uniform stored gradient along rows (easting) so each column's slope depends on that column's latitude.
     let neu_cells: Vec<f32> = (0..nw * nh).map(|i| ((i / nw) as f64 * cell_y * stored_grad) as f32).collect();
     let neu_raster = Raster::new("dem_neu", nw, nh, vec![neu_cells], neu_gt, neu_crs, None, ColorHint::Gray, "Float32").unwrap();
-    let (neu_px, _) = run_pixels_and_notes(
+    let (neu_px, neu_notes) = run_pixels_and_notes(
         neu_raster.clone(),
         "raster.function",
         json!({"layer": "dem_neu", "function": "slope", "method": "ground", "name": "out"}),
         "out",
+    );
+    assert!(
+        neu_notes.iter().any(|(t, l)| l.is_none() && t.contains("column by column") && t.contains("scaled by column latitude")),
+        "{neu_notes:?}"
     );
     let row = 4usize;
     let s_south = neu_px[row * nw as usize + 2];
@@ -504,6 +508,19 @@ fn ground_method_handles_world_mercator_north_first_axes_and_refuses_pole_rows()
         let got = neu_px[row * nw as usize + col];
         assert!((got - expected).abs() < 0.05, "neu col {col} (lat {lat:.1}°): got={got} expected={expected}");
     }
+
+    // Aspect is unchanged by uniform Mercator cell scaling, so ground matches planar and emits no
+    // ground-measured notice.
+    let (asp_planar, _) =
+        run_pixels_and_notes(mercator(), "raster.function", json!({"layer": "dem3857", "function": "aspect", "name": "out"}), "out");
+    let (asp_ground, asp_notes) = run_pixels_and_notes(
+        mercator(),
+        "raster.function",
+        json!({"layer": "dem3857", "function": "aspect", "method": "ground", "name": "out"}),
+        "out",
+    );
+    assert_eq!(asp_planar.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), asp_ground.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    assert!(asp_notes.iter().all(|(t, _)| !t.contains("on the ground")), "{asp_notes:?}");
 
     // Extreme Web Mercator northing where a row's inverse projection rounds to 90°: ground refuses
     // rather than silently falling back to planar while claiming row-by-row ground scaling.

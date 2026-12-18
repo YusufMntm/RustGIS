@@ -1151,6 +1151,9 @@ struct GroundStep {
     function: String,
     /// Latitude or latitude span as text (`38.5° N`, or `30.0° N–60.0° N`), empty when not Mercator.
     place: String,
+    /// Whether the Mercator raster's native first axis is north/south (`+axis=neu`), so scaling
+    /// runs column by column instead of row by row.
+    north_first: bool,
 }
 
 fn format_lat(lat: f64) -> String {
@@ -1162,19 +1165,33 @@ fn mercator_ground_step(r: &Raster, function: &str, ground: Option<&rustgis_geom
     let lo = format_lat(ext.min_y);
     let hi = format_lat(ext.max_y);
     let place = if lo == hi { lo } else { format!("{lo}–{hi}") };
-    GroundStep { raster: r.name.clone(), crs: r.crs.label(), function: function.to_string(), place }
+    GroundStep { raster: r.name.clone(), crs: r.crs.label(), function: function.to_string(), place, north_first: r.mercator_north_first() }
 }
 
-/// One plain notice for every Mercator terrain step measured on the ground row by row.
+/// One plain notice for every Mercator terrain step measured on the ground along its northing axis.
 fn ground_measured_note(steps: &[(GroundStep, usize)]) -> Option<String> {
     if steps.is_empty() {
         return None;
     }
     let total: usize = steps.iter().map(|(_, n)| *n).sum();
-    let items: Vec<String> =
-        steps.iter().map(|(g, _)| format!("{} ({}): {} scaled by row latitude ({})", g.raster, g.function, g.crs, g.place)).collect();
+    let all_north_first = steps.iter().all(|(g, _)| g.north_first);
+    let any_north_first = steps.iter().any(|(g, _)| g.north_first);
+    let how = if all_north_first {
+        "column by column"
+    } else if any_north_first {
+        "by latitude"
+    } else {
+        "row by row"
+    };
+    let items: Vec<String> = steps
+        .iter()
+        .map(|(g, _)| {
+            let axis = if g.north_first { "column" } else { "row" };
+            format!("{} ({}): {} scaled by {axis} latitude ({})", g.raster, g.function, g.crs, g.place)
+        })
+        .collect();
     Some(format!(
-        "{} terrain step{} measured a Mercator elevation model's cells on the ground row by row: {}",
+        "{} terrain step{} measured a Mercator elevation model's cells on the ground {how}: {}",
         total,
         if total == 1 { "" } else { "s" },
         items.join("; ")
@@ -2412,14 +2429,21 @@ fn apply_function(
             }
             rasterops::TerrainMethod::Ground => {
                 if r.crs.is_mercator() {
-                    let note = mercator_ground_step(r, function, ground);
-                    match remaps.ground_measured.iter_mut().find(|(c, _)| *c == note) {
-                        Some((_, n)) => *n = n.saturating_add(1),
-                        None => remaps.ground_measured.push((note, 1)),
+                    if function != "aspect" {
+                        let note = mercator_ground_step(r, function, ground);
+                        match remaps.ground_measured.iter_mut().find(|(c, _)| *c == note) {
+                            Some((_, n)) => *n = n.saturating_add(1),
+                            None => remaps.ground_measured.push((note, 1)),
+                        }
                     }
                 } else {
-                    let note =
-                        GroundStep { raster: r.name.clone(), crs: r.crs.label(), function: function.to_string(), place: String::new() };
+                    let note = GroundStep {
+                        raster: r.name.clone(),
+                        crs: r.crs.label(),
+                        function: function.to_string(),
+                        place: String::new(),
+                        north_first: false,
+                    };
                     match remaps.ground_ignored.iter_mut().find(|(c, _)| *c == note) {
                         Some((_, n)) => *n = n.saturating_add(1),
                         None => remaps.ground_ignored.push((note, 1)),
