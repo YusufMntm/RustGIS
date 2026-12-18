@@ -69,6 +69,11 @@ impl Project {
         if !required.contains(&super::DBF_ENCODING) && self.tables.iter().any(|t| t.dataset.dbf_encoding.is_some()) {
             required.push(super::DBF_ENCODING);
         }
+        if !required.contains(&super::TABLE_DEFINITION_QUERY)
+            && self.tables.iter().any(|t| t.definition_query.as_deref().is_some_and(|q| !q.trim().is_empty()))
+        {
+            required.push(super::TABLE_DEFINITION_QUERY);
+        }
         if self.coordinate_system.is_some() || self.crs_from_first_layer {
             required.push(super::PROJECT_CRS);
         }
@@ -3680,7 +3685,7 @@ fn project_any_saved_crs(project: &Project, pred: impl Fn(rustgis_data::raster::
             crs.is_some_and(pred)
         })
         || tables.iter().any(|t| {
-            let super::Table { id: _, dataset, instance_id: _, selection: _ } = t;
+            let super::Table { id: _, dataset, definition_query: _, instance_id: _, selection: _ } = t;
             dataset.any_saved_crs(pred)
         })
         || maps.iter().any(|m| m.any_saved_crs(pred))

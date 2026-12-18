@@ -205,12 +205,23 @@ fn named_table(s: &Session, p: &Value) -> Result<Option<usize>, String> {
 }
 
 /// Selects rows of a standalone table by a where clause: the same engine and modes as a layer's,
-/// kept in memory with the table, and undone and redone with the project. A table has no
-/// definition query, time window or display filters, so every row is a candidate.
+/// kept in memory with the table, and undone and redone with the project. Only rows kept by the
+/// table's definition query are selected; hidden matches are reported, as for a layer.
 fn table_by_attributes(s: &mut Session, i: usize, p: &Value) -> CmdResult {
     let w = ps(p, "where").ok_or("where is required")?;
     let table = s.project.tables.get(i).ok_or("no such table")?;
-    let rows = rustgis_data::query::select_with_diagnostics(w, &table.dataset)?;
+    let kept = table.query_rows(&table.dataset);
+    let mut rows = rustgis_data::query::select_with_diagnostics(w, &table.dataset)?;
+    let mut hidden = Vec::new();
+    if let Some(kept) = kept {
+        rows.retain(|r| {
+            let shown = kept.get(*r).is_none_or(|d| *d);
+            if !shown {
+                hidden.push(*r);
+            }
+            shown
+        });
+    }
     let applied = rows.len();
     s.selection_intent = s.selection_intent.max(s.selection_epoch());
     let table = s.project.tables.get_mut(i).ok_or("no such table")?;
@@ -228,9 +239,19 @@ fn table_by_attributes(s: &mut Session, i: usize, p: &Value) -> CmdResult {
     table.selection.sort_unstable();
     table.selection.dedup();
     let selected = table.selection.len();
+    let unselected = hidden.iter().filter(|r| table.selection.binary_search(r).is_err()).count();
     let name = table.dataset.name.clone();
     // A template, so a translated interface says it in its language; the table's name stays literal.
     s.notify_text(NoticeText::format("{n} rows selected in {name}", [("n", selected.to_string().into()), ("name", name.into())]), false);
+    if unselected > 0 {
+        s.notify_text(
+            NoticeText::format(
+                "{n} more rows match but are hidden by the table's definition query, and aren't selected",
+                [("n", unselected.to_string().into())],
+            ),
+            false,
+        );
+    }
     Ok(json!({"selected": selected, "matched": applied}))
 }
 
