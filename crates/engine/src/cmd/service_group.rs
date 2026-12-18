@@ -414,11 +414,17 @@ pub(crate) fn reloaded_label_losses(
             }
             Err(_) => (Weighing::Nothing(String::new()), false),
         };
+        // Only fall back to the synthetic-row type check when rows cannot be judged (partial or
+        // empty read); on a complete non-empty read, let `weighs_nothing` judge the actual rows so
+        // conditional priorities like `if(flag = 1, when_col, score)` still rank when real rows
+        // take the numeric branch.
+        let unread_by_type: Vec<bool> =
+            if partial || layer.dataset.features.is_empty() { layer.labels.priority_unread(&layer.dataset).collect() } else { Vec::new() };
         // (Once for each expression: a look at the values can read the whole layer.)
         let mut judged = std::collections::HashMap::new();
-        for (c, unread_by_type) in layer.labels.in_order().zip(layer.labels.priority_unread(&layer.dataset)) {
+        for (idx, c) in layer.labels.in_order().enumerate() {
             let Some(by) = c.priority.as_deref() else { continue };
-            if unread_by_type {
+            if unread_by_type.get(idx).copied().unwrap_or(false) {
                 losses.priorities += 1;
                 continue;
             }

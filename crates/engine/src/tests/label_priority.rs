@@ -554,3 +554,36 @@ fn pg_discard_schema_change_text_priority_and_labels_off() {
     assert!(off.iter().all(|n| !n.text.contains("priority") && !n.text.contains("label")), "{off:?}");
     assert_eq!(off.iter().filter(|n| n.loss == Some(LossCode::AssumedNoQuery)).count(), 1, "{off:?}");
 }
+
+/// On a complete non-empty reload, a conditional priority referencing a column that turned to Date
+/// is judged against the real rows so it is not flagged as lost when real rows take a numeric
+/// branch; on an empty or partial reload, the type check still catches a date-typed priority.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pg_discard_schema_change_conditional_date_priority_judges_real_rows() {
+    use rustgis_data::{Field, FieldType, GeometryType, Value as Data};
+    use rustgis_map::Layer;
+
+    let old_fields =
+        vec![Field::new("flag", FieldType::Integer), Field::new("when_col", FieldType::Integer), Field::new("score", FieldType::Integer)];
+    let new_fields =
+        vec![Field::new("flag", FieldType::Integer), Field::new("when_col", FieldType::Date), Field::new("score", FieldType::Integer)];
+    let mut ds = rustgis_data::Dataset::new("Events", GeometryType::Point, new_fields.clone());
+    ds.push(None, vec![Data::Int(0), Data::parse("2026-01-02", FieldType::Date), Data::Int(42)]);
+    let mut layer = Layer::new(1, ds);
+    layer.labels.enabled = true;
+    layer.labels.default.field = "score".into();
+    layer.labels.default.priority = Some("if(flag = 1, when_col, score)".into());
+
+    // Real row has flag = 0 -> evaluates to score (42), so the priority still ranks.
+    let full = crate::cmd::pg::schema_change_notes(&layer, &old_fields, false);
+    assert!(full.iter().all(|n| n.loss != Some(LossCode::DroppedLabelPriority)), "{full:?}");
+
+    // Empty reload with a plain Date priority still catches it via the type check.
+    layer.dataset = rustgis_data::Dataset::new("Events", GeometryType::Point, new_fields);
+    layer.labels.default.priority = Some("when_col".into());
+    let empty = crate::cmd::pg::schema_change_notes(&layer, &old_fields, false);
+    assert_eq!(empty.iter().filter(|n| n.loss == Some(LossCode::DroppedLabelPriority)).count(), 1, "{empty:?}");
+    let partial = crate::cmd::pg::schema_change_notes(&layer, &old_fields, true);
+    assert_eq!(partial.iter().filter(|n| n.loss == Some(LossCode::DroppedLabelPriority)).count(), 1, "{partial:?}");
+}

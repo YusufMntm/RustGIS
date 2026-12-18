@@ -319,13 +319,15 @@ fn discard_edits(s: &mut Session, p: &Value) -> CmdResult {
             .map_err(|e| format!("{label}: {e} (connect again: Home › Add Data › Database…, Load for editing)"))?;
         let t = postgis::find_table(&conn, &edit.origin.table).map_err(err)?;
         let src = postgis::PostgisSource::open(conn, t, edit.origin.family, edit.origin.crs.as_deref()).map_err(err)?;
-        let limit = if edit.limit == 0 { postgis::MAX_EDITABLE } else { edit.limit };
+        let limit = if edit.limit == 0 { postgis::MAX_EDITABLE } else { edit.limit.clamp(1, postgis::MAX_EDITABLE) };
         let editable = src.read_editable(edit.condition.as_deref(), limit).map_err(err)?;
         let read: std::collections::HashMap<u64, i64> = editable.versions.iter().copied().collect();
         let n = editable.features.len();
         let unread = rustgis_data::source::unread_dates_note(&src.info().fields, &editable.unread_dates);
         let parts = rustgis_data::source::part_kept_note(editable.part_kept);
-        let partial = (n as u64) < editable.matched;
+        // `read_editable` runs `count(*)` and `LIMIT {limit}` in one snapshot; comparing against
+        // `limit` (not `features.len()`) avoids treating skipped undecodable geometries as a cut.
+        let partial = editable.matched > limit as u64;
         let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
         let old_fields = std::mem::replace(&mut l.dataset.fields, src.info().fields.clone());
         l.dataset.features = editable.features.into();
