@@ -351,6 +351,10 @@ pub(crate) struct LabelReloadLosses {
     pub(crate) priorities: usize,
     /// Enabled label classes whose priority gave no number in the rows checked on a large layer.
     pub(crate) priorities_unchecked: usize,
+    /// Enabled label classes whose priority still weighs (or wasn't value-checked on a partial
+    /// reload) but reads a column that changed from numeric in `old_fields` to text now.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) priorities_turned_text: usize,
     /// Enabled label classes whose callout line fields are missing or no longer numeric.
     pub(crate) callout_lines: usize,
 }
@@ -358,7 +362,13 @@ pub(crate) struct LabelReloadLosses {
 /// Checks a layer's labels against its current dataset after a reload or service refresh.
 /// When `partial` is true, rows omitted by a cut or limited answer are not judged for values
 /// (missing or date-typed priority fields are still caught).
-pub(crate) fn reloaded_label_losses(layer: &rustgis_map::Layer, partial: bool) -> LabelReloadLosses {
+/// When `old_fields` is supplied (desktop builds), also counts enabled classes whose still-weighing
+/// priority reads a column that changed from numeric in `old_fields` to text now in the same pass.
+pub(crate) fn reloaded_label_losses(
+    layer: &rustgis_map::Layer,
+    old_fields: Option<&[rustgis_data::Field]>,
+    partial: bool,
+) -> LabelReloadLosses {
     let reads = |t: &Option<String>| t.as_deref().is_some_and(|t| rustgis_data::query::parse_fields(t, &layer.dataset).is_ok());
     let lost_by: usize = layer
         .labels
@@ -374,11 +384,35 @@ pub(crate) fn reloaded_label_losses(layer: &rustgis_map::Layer, partial: bool) -
         // (As the heat map's weight above, but a field left with no values isn't judged: it is
         // taken as not filled in yet, as when a priority is set.)
         use crate::cmd::effects::Weighing;
+        #[cfg(target_arch = "wasm32")]
+        let _ = old_fields;
+        #[cfg(not(target_arch = "wasm32"))]
+        let texts: Vec<usize> = old_fields
+            .map(|old| {
+                layer
+                    .dataset
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, f)| {
+                        (f.ty == rustgis_data::FieldType::Text
+                            && old.iter().find(|b| b.name.eq_ignore_ascii_case(&f.name)).is_some_and(|b| b.ty.is_numeric()))
+                        .then_some(i)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         // Values an answer cut short leaves out aren't judged; a field it leaves out is gone.
         let ranks = |by: &str| match rustgis_data::query::parse_fields(by, &layer.dataset) {
-            Ok(_) if partial => Weighing::Weighs,
-            Ok(e) => crate::cmd::effects::weighs_nothing(by, &e, &layer.dataset),
-            Err(_) => Weighing::Nothing(String::new()),
+            Ok(e) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                let turned_text = !texts.is_empty() && texts.iter().any(|&i| rustgis_data::query::reads_field(&e, i));
+                #[cfg(target_arch = "wasm32")]
+                let turned_text = false;
+                let weighing = if partial { Weighing::Weighs } else { crate::cmd::effects::weighs_nothing(by, &e, &layer.dataset) };
+                (weighing, turned_text)
+            }
+            Err(_) => (Weighing::Nothing(String::new()), false),
         };
         // (Once for each expression: a look at the values can read the whole layer.)
         let mut judged = std::collections::HashMap::new();
@@ -388,8 +422,16 @@ pub(crate) fn reloaded_label_losses(layer: &rustgis_map::Layer, partial: bool) -
                 losses.priorities += 1;
                 continue;
             }
-            match judged.entry(by).or_insert_with(|| ranks(by)) {
-                Weighing::Weighs => {}
+            let (weighing, turned_text) = judged.entry(by).or_insert_with(|| ranks(by));
+            match weighing {
+                Weighing::Weighs => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if *turned_text {
+                        losses.priorities_turned_text += 1;
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = turned_text;
+                }
                 Weighing::Nothing(_) => losses.priorities += 1,
                 Weighing::Unchecked(..) => losses.priorities_unchecked += 1,
             }
@@ -523,7 +565,7 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             // Expressions, priorities and callout lines that no longer read against the service's
             // fields are kept (a field may come back), but draw as if unset: said once for the
             // refresh.
-            let label_losses = reloaded_label_losses(layer, partial);
+            let label_losses = reloaded_label_losses(layer, None, partial);
             if label_losses.lost_by > 0 {
                 notes.push((layer.name.clone(), label_losses.lost_by));
             }

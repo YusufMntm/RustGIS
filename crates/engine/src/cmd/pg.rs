@@ -196,43 +196,6 @@ fn same_schema(was: &[rustgis_data::Field], now: &[rustgis_data::Field]) -> bool
     was.len() == now.len() && was.iter().zip(now).all(|(a, b)| a.name == b.name && a.ty == b.ty)
 }
 
-/// Enabled label classes whose priority still parses and isn't already flagged as weighing nothing
-/// or unchecked, but reads a column that changed from numeric in `old_fields` to text now.
-#[cfg(not(target_arch = "wasm32"))]
-fn priorities_turned_text(layer: &rustgis_map::Layer, old_fields: &[rustgis_data::Field], partial: bool) -> usize {
-    use crate::cmd::effects::Weighing;
-    use rustgis_data::query::{parse_fields, reads_field};
-    let texts: Vec<usize> = (0..layer.dataset.fields.len())
-        .filter(|&i| {
-            layer.dataset.fields.get(i).is_some_and(|f| {
-                f.ty == rustgis_data::FieldType::Text
-                    && old_fields.iter().find(|b| b.name.eq_ignore_ascii_case(&f.name)).is_some_and(|b| b.ty.is_numeric())
-            })
-        })
-        .collect();
-    if texts.is_empty() {
-        return 0;
-    }
-    let mut judged = std::collections::HashMap::new();
-    let mut count = 0usize;
-    for (c, unread_by_type) in layer.labels.in_order().zip(layer.labels.priority_unread(&layer.dataset)) {
-        if unread_by_type {
-            continue;
-        }
-        let Some(by) = c.priority.as_deref() else { continue };
-        let still_weighs = *judged.entry(by).or_insert_with(|| match parse_fields(by, &layer.dataset) {
-            Ok(e) if texts.iter().any(|&i| reads_field(&e, i)) => {
-                partial || matches!(crate::cmd::effects::weighs_nothing(by, &e, &layer.dataset), Weighing::Weighs)
-            }
-            _ => false,
-        });
-        if still_weighs {
-            count += 1;
-        }
-    }
-    count
-}
-
 /// Notices for label settings and filters on `layer` that no longer read after its schema changed
 /// from `old_fields` to `layer.dataset.fields` (each prefixed with `layer.name`). Returns nothing
 /// when the schema is unchanged, and never mutates the layer or fails the reload.
@@ -247,7 +210,7 @@ pub(crate) fn schema_change_notes(
         return Vec::new();
     }
     let mut notes = Vec::new();
-    let label_losses = super::service::group::reloaded_label_losses(layer, partial);
+    let label_losses = super::service::group::reloaded_label_losses(layer, Some(old_fields), partial);
     if label_losses.lost_by > 0 {
         notes.push(Note::plain(format!(
             "{} label expression(s) don't read against the reloaded fields and are kept but left out when drawing",
@@ -305,10 +268,10 @@ pub(crate) fn schema_change_notes(
                 label_losses.priorities_unchecked
             )));
         }
-        let turned_text = priorities_turned_text(layer, old_fields, partial);
-        if turned_text > 0 {
+        if label_losses.priorities_turned_text > 0 {
             notes.push(Note::plain(format!(
-                "{turned_text} label class(es) have a priority by a field that holds text now, so labels whose text is no number may lose their rank; give a numeric field or an expression of one"
+                "{} label class(es) have a priority by a field that holds text now, so labels whose text is no number may lose their rank; give a numeric field or an expression of one",
+                label_losses.priorities_turned_text
             )));
         }
     }
