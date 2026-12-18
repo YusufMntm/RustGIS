@@ -795,13 +795,6 @@ impl Table {
         self.instance_id
     }
 
-    /// Mask of rows kept by `definition_query`, or `None` when no active query compiles.
-    pub fn query_rows(&self, dataset: &Dataset) -> Option<Vec<bool>> {
-        let query = rustgis_data::rows::Query::compile(self.definition_query.as_deref(), dataset).ok().filter(|q| q.is_filtered())?;
-        let env = rustgis_data::query::Env::default();
-        Some((0..dataset.features.len()).map(|row| query.matches(dataset, row, &env)).collect())
-    }
-
     /// Resolves which rows of `dataset` a consumer reads under `policy`, mirroring
     /// [`rustgis_map::Layer::resolve_rows`]: `Policy::All` reads every row, `Policy::Query`
     /// applies `definition_query` alone, and `Policy::SelectionAndQuery` intersects `selection`
@@ -893,7 +886,7 @@ impl From<TableFile> for Table {
         } = t;
         Table {
             id,
-            definition_query,
+            definition_query: definition_query.filter(|q| !q.trim().is_empty()),
             instance_id: next_table_instance(),
             selection: Vec::new(),
             dataset: Dataset {

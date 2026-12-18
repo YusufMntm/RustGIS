@@ -440,3 +440,212 @@ fn invalid_sql_on_a_table_is_refused_with_the_layers_message() -> Result<(), Str
     assert!(both.contains("not both"), "{both}");
     Ok(())
 }
+
+#[test]
+fn unreadable_table_definition_query_reports_assumed_no_query_everywhere() -> Result<(), String> {
+    use rustgis_engine::data::loss::LossCode;
+
+    let mut s = stations()?;
+    let dir = std::env::temp_dir().join(format!("rustgis-table-dq-unreadable-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let clean_path = dir.join("clean.csv");
+    let broken_path = dir.join("broken.csv");
+    let _ = std::fs::remove_file(&clean_path);
+    let _ = std::fs::remove_file(&broken_path);
+
+    // Clean query: no AssumedNoQuery loss on select, gp.run, or exportTable.
+    s.run("layer.definitionQuery", &json!({"table": "pts_Statistics", "where": "MEAN_v > 5"}))?;
+    let mark = s.notice_mark();
+    s.run("select.byAttributes", &json!({"table": "pts_Statistics", "where": "MEAN_v > 0"}))?;
+    s.run(
+        "gp.run",
+        &json!({"tool": "summaryStatistics", "params": {
+            "input": "pts_Statistics", "statistics": [{"field": "MEAN_v", "statistic": "SUM"}], "output": "clean_out"}}),
+    )?;
+    s.run("share.exportTable", &json!({"table": "pts_Statistics", "path": clean_path}))?;
+    assert!(s.notices_since(mark).iter().all(|n| n.loss() != Some(LossCode::AssumedNoQuery)));
+
+    // Simulate a broken query (e.g. from a hand-edited project file).
+    let table = s.project.tables.iter_mut().find(|t| t.name == "pts_Statistics").ok_or("no table")?;
+    table.definition_query = Some("missing_col > 5".into());
+
+    // select.byAttributes falls back to all rows and reports AssumedNoQuery.
+    let mark = s.notice_mark();
+    let r = s.run("select.byAttributes", &json!({"table": "pts_Statistics", "where": "MEAN_v > 0"}))?;
+    assert_eq!(r["selected"], 3);
+    let losses: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::AssumedNoQuery)).collect();
+    assert_eq!(losses.len(), 1, "{losses:?}");
+    assert!(losses[0].text.contains("pts_Statistics"), "{losses:?}");
+
+    // gp.run falls back to all rows and reports AssumedNoQuery with table wording.
+    let mark = s.notice_mark();
+    s.run(
+        "gp.run",
+        &json!({"tool": "summaryStatistics", "params": {
+            "input": "pts_Statistics", "statistics": [{"field": "MEAN_v", "statistic": "SUM"}], "output": "broken_out"}}),
+    )?;
+    assert_eq!(latest_sum(&s)?, V::Float(31.0));
+    let losses: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::AssumedNoQuery)).collect();
+    assert_eq!(losses.len(), 1, "{losses:?}");
+    assert!(losses[0].text.starts_with("1 table with an unreadable definition query"), "{losses:?}");
+
+    // share.exportTable writes all rows and reports AssumedNoQuery.
+    let mark = s.notice_mark();
+    let res = s.run("share.exportTable", &json!({"table": "pts_Statistics", "path": broken_path}))?;
+    assert!(res.get("queryError").and_then(Value::as_str).is_some(), "{res}");
+    let losses: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::AssumedNoQuery)).collect();
+    assert_eq!(losses.len(), 1, "{losses:?}");
+    let (written, _) = rustgis_engine::data::io::read_path(&broken_path).map_err(|e| e.to_string())?;
+    assert_eq!(written.features.len(), 3);
+
+    let _ = std::fs::remove_file(&clean_path);
+    let _ = std::fs::remove_file(&broken_path);
+    let _ = std::fs::remove_dir(&dir);
+    Ok(())
+}
+
+#[test]
+fn table_schema_edits_protect_definition_query() -> Result<(), String> {
+    let mut s = Session::new(Project::default());
+    s.run("layer.addDataText", &json!({"fileName": "events.csv", "text": "when,note,extra\n2024-01-01,a,1\n2024-06-01,b,2\n"}))?;
+    s.run("layer.definitionQuery", &json!({"table": "events", "where": "when > '2024-02-01' AND note = 'b'"}))?;
+
+    // Deleting a field read by the query is refused; deleting an unrelated field succeeds.
+    let err = s.run("edit.deleteField", &json!({"table": "events", "field": "note"})).err().ok_or("deleted queried field")?;
+    assert!(err.contains("definition query") && err.contains("note"), "{err}");
+    s.run("edit.deleteField", &json!({"table": "events", "field": "extra"}))?;
+
+    // Converting a text field to dates is refused when the query stops reading it as dates.
+    s.run("layer.definitionQuery", &json!({"table": "events", "where": "when = 1"}))?;
+    let err =
+        s.run("edit.convertField", &json!({"table": "events", "field": "when", "type": "date"})).err().ok_or("converted queried field")?;
+    assert!(err.contains("definition query") && err.contains("when"), "{err}");
+
+    // Clearing the query allows both edits.
+    s.run("layer.definitionQuery", &json!({"table": "events", "where": ""}))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rustgis_analysis::control::Control;
+        use rustgis_engine::cmd::reads::{read_ahead, read_land};
+
+        // Background deleteField prepared before a query is set refuses to land once the query uses the field.
+        let prepared_del =
+            read_ahead(&mut s, "edit.deleteField", &json!({"table": "events", "field": "note"}))?.run(&Control::stoppable())?;
+        s.run("layer.definitionQuery", &json!({"table": "events", "where": "note = 'b'"}))?;
+        let err = read_land(&mut s, prepared_del).err().ok_or("landed deleteField over query")?;
+        assert!(err.contains("definition query") && err.contains("note"), "{err}");
+
+        // Background convertField prepared before an incompatible query is set refuses to land too.
+        s.run("layer.definitionQuery", &json!({"table": "events", "where": ""}))?;
+        let prepared_conv = read_ahead(&mut s, "edit.convertField", &json!({"table": "events", "field": "when", "type": "date"}))?
+            .run(&Control::stoppable())?;
+        s.run("layer.definitionQuery", &json!({"table": "events", "where": "when = 1"}))?;
+        let err = read_land(&mut s, prepared_conv).err().ok_or("landed convertField over query")?;
+        assert!(err.contains("definition query") && err.contains("when"), "{err}");
+
+        s.run("layer.definitionQuery", &json!({"table": "events", "where": ""}))?;
+    }
+    s.run("edit.convertField", &json!({"table": "events", "field": "when", "type": "date"}))?;
+    s.run("edit.deleteField", &json!({"table": "events", "field": "note"}))?;
+    Ok(())
+}
+
+#[test]
+fn join_field_same_named_layer_and_table_and_stray_alias() -> Result<(), String> {
+    let mut s = Session::new(Project::default());
+    let dir = std::env::temp_dir().join(format!("rustgis-table-dq-same-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let layer_path = dir.join("same.geojson");
+    std::fs::write(
+        &layer_path,
+        r#"{"type":"FeatureCollection","features":[
+            {"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{"k":2}},
+            {"type":"Feature","geometry":{"type":"Point","coordinates":[1,1]},"properties":{"k":1}}
+        ]}"#,
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Streamed layer "same" puts its dataset into `full["same"]` with keys [2, 1];
+    // standalone table "same" has keys [1, 2] and definition query `k > 1` (row 1 only).
+    s.run("layer.addData", &json!({"path": layer_path, "stream": true, "name": "same"}))?;
+    assert!(s.map().layer_by_name("same").ok_or("no layer")?.is_streamed());
+    s.run("layer.addDataText", &json!({"fileName": "same.csv", "text": "k,tag\n1,from_one\n2,from_two\n"}))?;
+    let table_id = s.project.tables.iter().find(|t| t.name == "same").map(|t| t.id).ok_or("no table")?;
+    s.run("layer.definitionQuery", &json!({"table": table_id, "where": "k > 1"}))?;
+
+    // A stray alias pointing to a table whose query hides every row must not refuse the join.
+    s.run("layer.addDataText", &json!({"fileName": "unused.csv", "text": "x\n1\n"}))?;
+    s.run("layer.definitionQuery", &json!({"table": "unused", "where": "x > 99"}))?;
+
+    s.run(
+        "gp.run",
+        &json!({"tool": "joinField", "params": {
+            "target": "same",
+            "input": "unused",
+            "joinTable": table_id,
+            "targetField": "k",
+            "joinField": "k",
+            "output": "joined_same"
+        }}),
+    )?;
+    let out = s.map().layer_by_name("joined_same").ok_or("no joined_same layer")?;
+    let tag_idx = out.dataset.field_index("tag").ok_or("tag field not joined")?;
+    // Row 0 of target has k=2 -> matched table's k=2 ("from_two"). Row 1 has k=1 -> hidden by table query -> Null.
+    assert_eq!(out.dataset.features.value(0, tag_idx), &V::Text("from_two".into()));
+    assert_eq!(out.dataset.features.value(1, tag_idx), &V::Null);
+
+    let _ = std::fs::remove_file(&layer_path);
+    let _ = std::fs::remove_dir(&dir);
+    Ok(())
+}
+
+#[test]
+fn saved_task_and_notebook_table_definition_query_require_capability() -> Result<(), String> {
+    let mut s = stations()?;
+    // A saved task using layer.definitionQuery on a layer needs no table-definition-query capability.
+    s.run(
+        "task.new",
+        &json!({"name": "LayerQuery", "steps": [
+            {"title": "Filter layer", "command": "layer.definitionQuery", "params": {"layer": "pts", "where": "v > 1"}}
+        ]}),
+    )?;
+    let (layer_only_text, _) = s.project.saved_text(None)?;
+    let layer_only_json: Value = serde_json::from_str(&layer_only_text).map_err(|e| e.to_string())?;
+    assert!(
+        layer_only_json.get("requires").and_then(Value::as_array).is_none_or(|r| !r.contains(&json!("table-definition-query"))),
+        "{layer_only_json}"
+    );
+
+    // Adding a task step with layer.definitionQuery targeting a table requires table-definition-query,
+    // even when no table currently has an active definition_query.
+    s.run(
+        "task.new",
+        &json!({"name": "TableQuery", "steps": [
+            {"title": "Filter table", "command": "layer.definitionQuery", "params": {"table": 1, "where": "MEAN_v > 5"}}
+        ]}),
+    )?;
+    let (task_text, _) = s.project.saved_text(None)?;
+    let task_json: Value = serde_json::from_str(&task_text).map_err(|e| e.to_string())?;
+    assert!(
+        task_json.get("requires").and_then(Value::as_array).is_some_and(|r| r.contains(&json!("table-definition-query"))),
+        "{task_json}"
+    );
+
+    // A notebook code cell running layer.definitionQuery with "table" requires the capability too.
+    let mut s_nb = stations()?;
+    s_nb.run("notebook.new", &json!({"name": "FilterTable"}))?;
+    s_nb.run(
+        "notebook.addCell",
+        &json!({"notebook": "FilterTable", "kind": "code", "source": r#"layer.definitionQuery {"table": 1, "where": "MEAN_v > 5"}"#}),
+    )?;
+    let (nb_text, _) = s_nb.project.saved_text(None)?;
+    let nb_json: Value = serde_json::from_str(&nb_text).map_err(|e| e.to_string())?;
+    assert!(nb_json.get("requires").and_then(Value::as_array).is_some_and(|r| r.contains(&json!("table-definition-query"))), "{nb_json}");
+
+    // A hand-edited project with whitespace-only definition_query normalizes to None on open.
+    let mut blank_val: Value = serde_json::from_str(&layer_only_text).map_err(|e| e.to_string())?;
+    blank_val["tables"][0]["definition_query"] = json!("   ");
+    let blank_project = Project::from_json(&blank_val.to_string())?;
+    assert_eq!(blank_project.tables[0].definition_query, None);
+    Ok(())
+}

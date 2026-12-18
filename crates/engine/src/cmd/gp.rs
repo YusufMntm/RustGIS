@@ -2538,33 +2538,39 @@ fn narrow_to_queries(
             named.remove(i);
         }
     }
-    // Standalone tables can also be passed by numeric id, or under parameter aliases (e.g. Join Field).
+    // Standalone tables can also be passed by numeric id (numbers in GP layer parameters always
+    // identify standalone tables, see `tools::input`), or under parameter aliases (e.g. Join Field).
     let mut table_ids = Vec::new();
     if let Some(spec) = spec {
         use rustgis_analysis::ParamKind as K;
+        let is_blank = |v: &Value| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty());
         let layers =
             spec.params.iter().filter(|p| matches!(p.kind, K::Layer | K::PolygonLayer | K::PointLayer | K::VectorLayer | K::VectorLayers));
         for p in layers {
+            if reads_whole(spec.id, p.name) || selects_in(spec.id, p.name) {
+                continue;
+            }
             let aliases = rustgis_analysis::param_aliases(spec, p.name);
             let keys: &[&str] = if aliases.is_empty() { std::slice::from_ref(&p.name) } else { aliases };
-            for k in keys {
-                let Some(v) = params.get(*k) else { continue };
-                let one = std::slice::from_ref(v);
-                for item in v.as_array().map_or(one, Vec::as_slice) {
-                    if let Some(id) = item.as_u64().and_then(|n| u32::try_from(n).ok()) {
-                        table_ids.push(id);
-                    } else if let Some(s) = item.as_str()
-                        && *k != p.name
-                        && !whole.iter().chain(&selected_in).any(|w| w.eq_ignore_ascii_case(s))
-                    {
-                        named.push(s);
-                    }
+            // Take only the first non-blank key in the alias group, matching tool normalization.
+            let Some(k) = keys.iter().find(|k| params.get(**k).is_some_and(|v| !is_blank(v))) else { continue };
+            let Some(v) = params.get(*k) else { continue };
+            let one = std::slice::from_ref(v);
+            for item in v.as_array().map_or(one, Vec::as_slice) {
+                if let Some(id) = item.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    table_ids.push(id);
+                } else if let Some(s) = item.as_str()
+                    && *k != p.name
+                    && !whole.iter().chain(&selected_in).any(|w| w.eq_ignore_ascii_case(s))
+                {
+                    named.push(s);
                 }
             }
         }
     }
     let mut seen = std::collections::HashSet::new();
     let mut query_errors = Vec::new();
+    let (mut layer_errors, mut table_errors) = (false, false);
     for name in named {
         let Some(layer) = map.layer_by_name(name) else {
             if let Some(table) = crate::project::find_table(tables, name).and_then(|i| tables.get(i)) {
@@ -2579,6 +2585,7 @@ fn narrow_to_queries(
         let dataset = full.get(&key).unwrap_or(&layer.dataset);
         let resolved = layer.resolve_rows(dataset, rustgis_map::rows::Policy::SelectionAndQuery, rows.get(&key).map(Vec::as_slice))?;
         if let Some(error) = resolved.query_error {
+            layer_errors = true;
             query_errors.push(format!("{}: {error}", layer.name));
         }
         if let rustgis_map::rows::Rows::Subset(narrowed) = resolved.rows {
@@ -2595,9 +2602,12 @@ fn narrow_to_queries(
         }
         let Some(table) = tables.iter().find(|t| t.id == id) else { continue };
         let key = table_key(table.id);
-        let dataset = full.get(&key).or_else(|| full.get(&table.name.to_ascii_lowercase())).unwrap_or(&table.dataset);
+        // Never fall back to `full.get(&table.name.to_ascii_lowercase())`: `full` stores layers by
+        // lowercase name, which would evaluate the table's query against a same-named layer.
+        let dataset = full.get(&key).unwrap_or(&table.dataset);
         let resolved = table.resolve_rows(dataset, rustgis_map::rows::Policy::SelectionAndQuery);
         if let Some(error) = resolved.query_error {
+            table_errors = true;
             query_errors.push(format!("{}: {error}", table.name));
         }
         if let rustgis_map::rows::Rows::Subset(narrowed) = resolved.rows {
@@ -2609,11 +2619,27 @@ fn narrow_to_queries(
     }
     if !query_errors.is_empty() {
         let count = query_errors.len();
-        let (layers, queries) = if count == 1 { ("layer", "that query") } else { ("layers", "those queries") };
+        let (kind, queries) = match (layer_errors, table_errors) {
+            (true, false) => {
+                if count == 1 {
+                    ("layer", "that query")
+                } else {
+                    ("layers", "those queries")
+                }
+            }
+            (false, true) => {
+                if count == 1 {
+                    ("table", "that query")
+                } else {
+                    ("tables", "those queries")
+                }
+            }
+            _ => ("inputs", "those queries"),
+        };
         // Read without the query: a loss, coded as the commands that say the same do.
         losses.push(LossMessage {
             code: LossCode::AssumedNoQuery,
-            text: format!("{count} {layers} with an unreadable definition query; reading without {queries}: {}", query_errors.join("; ")),
+            text: format!("{count} {kind} with an unreadable definition query; reading without {queries}: {}", query_errors.join("; ")),
         });
     }
     let name = spec.map_or("", |t| t.name);
