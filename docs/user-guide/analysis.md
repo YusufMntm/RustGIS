@@ -2073,12 +2073,14 @@ Pass `"method": "ground"` on `slope`, `aspect` or `hillshade` (`raster.function`
 `raster.functionChain`, or **Method › Ground** in Raster Functions and the Function Editor) to
 scale each row's x and y cell sizes by the Mercator ground scale at that row's centre latitude
 (`cos(latitude)` in Web Mercator, or `cos(latitude)` over `cos(lat_ts)` or `k_0` in custom Mercator),
-so slopes and hillshades are measured on the ground even across a wide latitude span. On a Mercator
-DEM, `"method": "ground"` replaces the `approximated.cell-scale` warning with a plain notice saying
-cells were measured on the ground row by row. On a DEM that isn't Mercator (a geographic DEM, which
-already converts at its centre latitude, or a projected non-Mercator DEM such as UTM), `"method":
-"ground"` leaves the output identical to `"planar"` and emits a plain notice saying `"ground"` only
-applies to Web Mercator DEMs.
+so slopes and hillshades are measured on the ground even across a wide latitude span. When
+switching an existing command to `"method": "ground"`, remove any Mercator scale correction from
+`zFactor` while keeping elevation unit conversions, or the scale correction is applied twice. On a
+Mercator DEM, `"method": "ground"` replaces the `approximated.cell-scale` warning with a plain
+notice saying cells were measured on the ground row by row. On a DEM that isn't Mercator (a
+geographic DEM, which already converts at its centre latitude, or a projected non-Mercator DEM such
+as UTM), `"method": "ground"` leaves the output identical to `"planar"` and emits a plain notice
+saying `"ground"` only applies to Mercator DEMs.
 
 A remap range, in Raster Functions, the Function Editor and the Suitability Modeler, takes values
 from its low end up to, but not including, its high end: `[21, 22, 1]` maps class 21 to 1, and

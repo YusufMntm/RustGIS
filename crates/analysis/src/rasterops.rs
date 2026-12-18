@@ -277,13 +277,22 @@ impl TerrainMethod {
     }
 }
 
+/// Precomputed cell sizes for a terrain traversal: one pair for the whole raster, one per row
+/// for east-first Mercator rasters, or one per column for north-first (`+axis=neu`) Mercator rasters.
+enum GroundCells {
+    Fixed((f64, f64)),
+    ByRow(Vec<(f64, f64)>),
+    ByCol(Vec<(f64, f64)>),
+}
+
 /// Draw the interior from three borrowed rows; edges and no-data keep the scalar path. On
 /// `threads` threads (none: as many as pay off). Each output row is made from the
 /// three input rows around it and written where it lies, so rows go on several threads (#1252).
 /// Its cells measured on `ground` when given ([`Raster::cell_size_m_on`]), as the whole raster of
 /// which `r` is a part measures them, else on `r`'s own. With [`TerrainMethod::Ground`] on a
-/// Mercator raster, each row's cell size is scaled by [`Crs::mercator_ground_scale`] at that
-/// row's centre latitude.
+/// Mercator raster, each row's (or column's, for north-first `+axis=neu` definitions) cell size is
+/// scaled by [`Crs::mercator_ground_scale`] at its centre latitude; any row or column whose scale
+/// cannot be computed refuses the run rather than silently falling back to planar.
 #[expect(clippy::too_many_arguments, reason = "internal traversal shared by terrain_reported and its parallel-equivalence tests")]
 fn terrain_counted_on(
     threads: Option<usize>,
@@ -298,7 +307,42 @@ fn terrain_counted_on(
     let (w, h) = (r.width as usize, r.height as usize);
     let cell = ground.map_or_else(|| r.cell_size_m(), |g| r.cell_size_m_on(g));
     let use_ground = method == TerrainMethod::Ground && r.crs.is_mercator();
-    let row_cell = |row: usize| -> (f64, f64) { if use_ground { r.mercator_row_cell_size(row).unwrap_or(cell) } else { cell } };
+    let ground_cells = if use_ground {
+        if r.mercator_north_first() {
+            let mut cols = Vec::new();
+            cols.try_reserve_exact(w).map_err(|_| format!("raster is too wide ({w} columns)"))?;
+            for col in 0..w {
+                let Some(c) = r.mercator_col_cell_size(col) else {
+                    return Err(format!(
+                        "cannot compute Mercator ground scale for column {col} (latitude out of range); use method \"planar\" or clip the DEM away from the poles"
+                    ));
+                };
+                cols.push(c);
+            }
+            GroundCells::ByCol(cols)
+        } else {
+            let mut rows = Vec::new();
+            rows.try_reserve_exact(h).map_err(|_| format!("raster is too tall ({h} rows)"))?;
+            for row in 0..h {
+                let Some(c) = r.mercator_row_cell_size(row) else {
+                    return Err(format!(
+                        "cannot compute Mercator ground scale for row {row} (latitude out of range); use method \"planar\" or clip the DEM away from the poles"
+                    ));
+                };
+                rows.push(c);
+            }
+            GroundCells::ByRow(rows)
+        }
+    } else {
+        GroundCells::Fixed(cell)
+    };
+    let cell_at = |col: usize, row: usize| -> (f64, f64) {
+        match &ground_cells {
+            GroundCells::Fixed(c) => *c,
+            GroundCells::ByRow(rows) => rows.get(row).copied().unwrap_or(cell),
+            GroundCells::ByCol(cols) => cols.get(col).copied().unwrap_or(cell),
+        }
+    };
     let counts = TerrainCounter::new(core);
     let scalar_with = |c: i64, row: i64, cell: (f64, f64)| {
         z(r, data, c, row)?;
@@ -309,7 +353,7 @@ fn terrain_counted_on(
         }
         Some(value)
     };
-    let scalar = |c: i64, row: i64| scalar_with(c, row, row_cell(row.max(0) as usize));
+    let scalar = |c: i64, row: i64| scalar_with(c, row, cell_at(c.max(0) as usize, row.max(0) as usize));
     let Some(len) = w.checked_mul(h) else { return per_cell(r, 1, scalar).map(|pixels| (pixels, counts.finish())) };
     if w < 3 || h < 3 || data.len() != len {
         return per_cell(r, 1, scalar).map(|pixels| (pixels, counts.finish()));
@@ -324,9 +368,14 @@ fn terrain_counted_on(
         threads,
         || (),
         |_, row, line: &mut [f32]| {
-            let cell = row_cell(row);
+            let row_cell = match &ground_cells {
+                GroundCells::Fixed(c) => Some(*c),
+                GroundCells::ByRow(rows) => Some(rows.get(row).copied().unwrap_or(cell)),
+                GroundCells::ByCol(_) => None,
+            };
+            let cell_for = |col: usize| -> (f64, f64) { row_cell.unwrap_or_else(|| cell_at(col, row)) };
             // The first and last rows, and each row's first and last cells, take the edge path.
-            let edge = |col: usize| value(scalar_with(col as i64, row as i64, cell));
+            let edge = |col: usize| value(scalar_with(col as i64, row as i64, cell_for(col)));
             let (Some(top), Some(mid), Some(bottom)) = (
                 row.checked_sub(1).and_then(|t| data.get(t * w..(t + 1) * w)),
                 data.get(row * w..(row + 1) * w),
@@ -347,6 +396,7 @@ fn terrain_counted_on(
                     if !r.is_valid(center) {
                         NODATA
                     } else if [a, b, c, d, f0, g, hh, i].iter().all(|v| r.is_valid(*v)) {
+                        let cell = cell_for(col);
                         let [a, b, c, d, f0, g, hh, i] = [a, b, c, d, f0, g, hh, i].map(|v| f64::from(v) * zf);
                         let x = ((c + 2.0 * f0 + i) - (a + 2.0 * d + g)) / (8.0 * cell.0) * r.transform.pixel_width.signum();
                         let y = ((a + 2.0 * b + c) - (g + 2.0 * hh + i)) / (8.0 * cell.1) * -r.transform.pixel_height.signum();
@@ -5250,6 +5300,34 @@ mod tests {
         let (_, clean) =
             terrain_counted_on(Some(1), &r, band(&r, 0).unwrap(), 1.0, None, Some([1, 1, 4, 4]), TerrainMethod::Planar, f).unwrap();
         assert_eq!(clean, TerrainEdges::default());
+    }
+
+    #[test]
+    fn ground_terrain_matches_across_threads_for_east_and_north_first_mercator() {
+        let f = |x: f64, y: f64| x.hypot(y).atan().to_degrees();
+        let (w, h) = (15u32, 17u32);
+        let values: Vec<f32> = (0..w * h).map(|i| ((i % w) as f32 * 5.0) + ((i / w) as f32 * 3.0)).collect();
+        let web_gt = GeoTransform { origin_x: 0.0, origin_y: 8_399_737.0, pixel_width: 30_000.0, pixel_height: -30_000.0 };
+        let web = Raster::new("web", w, h, vec![values.clone()], web_gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        let neu_crs = Crs::parse("+proj=merc +datum=WGS84 +axis=neu +units=m +no_defs").unwrap();
+        let neu_gt = GeoTransform { origin_x: 3_500_000.0, origin_y: 0.0, pixel_width: 300_000.0, pixel_height: -300_000.0 };
+        let neu = Raster::new("neu", w, h, vec![values], neu_gt, neu_crs, None, ColorHint::Gray, "Float32").unwrap();
+        assert!(!web.mercator_north_first());
+        assert!(neu.mercator_north_first());
+        for raster in [web, neu] {
+            let data = band(&raster, 0).unwrap();
+            let (want, want_edges) = terrain_counted_on(Some(1), &raster, data, 1.0, None, None, TerrainMethod::Ground, f).unwrap();
+            for threads in [2, 7] {
+                let (got, edges) = terrain_counted_on(Some(threads), &raster, data, 1.0, None, None, TerrainMethod::Ground, f).unwrap();
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{} threads={threads}",
+                    raster.name
+                );
+                assert_eq!(edges, want_edges);
+            }
+        }
     }
 
     #[test]

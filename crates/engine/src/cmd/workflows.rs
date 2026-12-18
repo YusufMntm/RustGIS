@@ -1190,7 +1190,7 @@ fn ground_ignored_note(steps: &[(GroundStep, usize)]) -> Option<String> {
     let items: Vec<String> =
         steps.iter().map(|(g, _)| format!("{} ({}): {} kept the default planar cell size", g.raster, g.function, g.crs)).collect();
     Some(format!(
-        "{} terrain step{} requested method \"ground\", which only applies to Web Mercator DEMs: {}",
+        "{} terrain step{} requested method \"ground\", which only applies to Mercator DEMs: {}",
         total,
         if total == 1 { "" } else { "s" },
         items.join("; ")

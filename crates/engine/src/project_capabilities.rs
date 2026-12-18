@@ -6163,6 +6163,59 @@ mod tests {
         assert!(serde_json::to_value(&project).unwrap().get("requires").is_none());
     }
 
+    /// Every saved executable container protects ground-method terrain steps, while default/explicit
+    /// planar and non-executable notebook text stay readable without the capability.
+    #[test]
+    fn terrain_method_capability_follows_saved_executables() {
+        let mut fixture = Project::from_json(include_str!("../../../schema/fixtures/terrain_method.rgis")).unwrap();
+        assert_eq!(fixture.models[0].steps[0].params["steps"][0]["method"], "ground");
+        assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["terrain-method"]));
+        fixture.models.clear();
+        let base = serde_json::to_value(&fixture).unwrap();
+        for method in [None, Some("planar"), Some("ground")] {
+            let mut step = json!({"function": "slope", "layer": "DEM"});
+            if let Some(method) = method {
+                step["method"] = json!(method);
+            }
+            for (id, params) in [("raster.function", step.clone()), ("raster.functionChain", json!({"layer": "DEM", "steps": [step]}))] {
+                let script = format!("# Slope\n{id}= {params}");
+                for (field, value) in [
+                    ("models", json!([{"name": "Steps", "steps": [{"tool": id, "params": params}]}])),
+                    ("models", json!([{"name": "Graph", "graph": {"nodes": [{"id": "s", "kind": "tool", "tool": id, "params": params}]}}])),
+                    ("tasks", json!([{"name": "Task", "steps": [{"title": "Slope", "command": id, "params": params}]}])),
+                    (
+                        "tasks",
+                        json!([{"name": "Script", "steps": [{"title": "Slope", "command": "script.run", "params": {"script": script}}]}]),
+                    ),
+                    ("notebooks", json!([{"name": "Notebook", "cells": [{"kind": "code", "source": script}]}])),
+                    (
+                        "gp_history",
+                        json!([{"tool": "Slope", "params": {}, "command": [id, params], "ok": true, "messages": [], "millis": 0}]),
+                    ),
+                ] {
+                    let mut document = base.clone();
+                    document[field] = value;
+                    let project = Project::from_json(&document.to_string()).unwrap();
+                    let saved = serde_json::to_value(&project).unwrap();
+                    if method == Some("ground") {
+                        assert_eq!(saved["requires"], json!(["terrain-method"]), "{id} {field}");
+                    } else {
+                        assert!(saved.get("requires").is_none(), "{id} {field} {method:?}");
+                    }
+                }
+            }
+        }
+        let mut document = base;
+        let script = "raster.function {\"function\":\"hillshade\",\"method\":\"ground\"}";
+        document["notebooks"] = json!([
+            {"name": "Notes", "cells": [{"kind": "markdown", "source": script}]},
+            {"name": "Foreign", "cells": [{"kind": "code", "source": script}],
+             "jupyter": {"metadata": {"kernelspec": {"language": "python"}}}}
+        ]);
+        let project = Project::from_json(&document.to_string()).unwrap();
+        assert!(serde_json::to_value(&project).unwrap().get("requires").is_none());
+    }
+
     /// A saved import of a layout requires shadows only where the read keeps one, on a rectangle
     /// or an ellipse: one on a text is dropped. An ellipse's asks for its own capability too, which
     /// a rectangle's doesn't (#3458).

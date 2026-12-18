@@ -377,8 +377,7 @@ fn ground_method_on_non_mercator_matches_planar_with_notice() {
         );
         assert_eq!(planar_px.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), ground_px.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
         assert!(cell_scale_notes(&ground_notes).is_empty(), "{name}: {ground_notes:?}");
-        let plain: Vec<_> =
-            ground_notes.iter().filter(|(t, loss)| loss.is_none() && t.contains("only applies to Web Mercator DEMs")).collect();
+        let plain: Vec<_> = ground_notes.iter().filter(|(t, loss)| loss.is_none() && t.contains("only applies to Mercator DEMs")).collect();
         assert_eq!(plain.len(), 1, "{name}: {ground_notes:?}");
     }
 }
@@ -446,4 +445,72 @@ fn function_chain_terrain_steps_honour_method() {
         two_notes.iter().filter(|(t, l)| l.is_none() && t.contains("2 terrain steps") && t.contains("on the ground row by row")).collect();
     assert_eq!(plain.len(), 1, "{two_notes:?}");
     assert!(plain[0].0.contains("(slope)") && plain[0].0.contains("(hillshade)"), "{}", plain[0].0);
+}
+
+#[test]
+fn ground_method_handles_world_mercator_north_first_axes_and_refuses_pole_rows() {
+    // World Mercator (EPSG:3395) at 60° N: ground method recovers true slope.
+    let to_3395 = Crs::LonLat.to(Crs::Epsg(3395)).unwrap();
+    let centre = to_3395.point(rustgis_data::Coord::new(0.0, 60.0)).unwrap();
+    let (w, h) = (15u32, 15u32);
+    let cell = 30.0f64;
+    let dz_per_col = cell * Crs::Epsg(3395).mercator_ground_scale(60.0).unwrap();
+    let gt = GeoTransform {
+        origin_x: centre.x - f64::from(w) * cell * 0.5,
+        origin_y: centre.y + f64::from(h) * cell * 0.5,
+        pixel_width: cell,
+        pixel_height: -cell,
+    };
+    let cells: Vec<f32> = (0..w * h).map(|i| ((i % w) as f64 * dz_per_col) as f32).collect();
+    let world_merc = Raster::new("dem3395", w, h, vec![cells], gt, Crs::Epsg(3395), None, ColorHint::Gray, "Float32").unwrap();
+    let (wm_px, wm_notes) = run_pixels_and_notes(
+        world_merc,
+        "raster.function",
+        json!({"layer": "dem3395", "function": "slope", "method": "ground", "name": "out"}),
+        "out",
+    );
+    let mid = (7 * w + 7) as usize;
+    assert!((wm_px[mid] - 45.0).abs() < 0.05, "EPSG:3395 ground={}", wm_px[mid]);
+    assert!(cell_scale_notes(&wm_notes).is_empty(), "{wm_notes:?}");
+
+    // Custom north-first Mercator (`+axis=neu`): native x is northing, so columns span 30° N..60° N.
+    let neu_crs = Crs::parse("+proj=merc +datum=WGS84 +axis=neu +units=m +no_defs").unwrap();
+    let to_neu = Crs::LonLat.to(neu_crs).unwrap();
+    let south = to_neu.point(rustgis_data::Coord::new(0.0, 30.0)).unwrap();
+    let north = to_neu.point(rustgis_data::Coord::new(0.0, 60.0)).unwrap();
+    let (nw, nh) = (31u32, 9u32);
+    let cell_x = (north.x - south.x) / f64::from(nw);
+    let cell_y = cell_x;
+    let neu_gt = GeoTransform { origin_x: south.x, origin_y: cell_y * 4.5, pixel_width: cell_x, pixel_height: -cell_y };
+    let stored_grad = 0.2f64;
+    // Uniform stored gradient along rows (easting) so each column's slope depends on that column's latitude.
+    let neu_cells: Vec<f32> = (0..nw * nh).map(|i| ((i / nw) as f64 * cell_y * stored_grad) as f32).collect();
+    let neu_raster = Raster::new("dem_neu", nw, nh, vec![neu_cells], neu_gt, neu_crs, None, ColorHint::Gray, "Float32").unwrap();
+    let (neu_px, _) = run_pixels_and_notes(
+        neu_raster.clone(),
+        "raster.function",
+        json!({"layer": "dem_neu", "function": "slope", "method": "ground", "name": "out"}),
+        "out",
+    );
+    let row = 4usize;
+    let s_south = neu_px[row * nw as usize + 2];
+    let s_mid = neu_px[row * nw as usize + 15];
+    let s_north = neu_px[row * nw as usize + 28];
+    assert!(s_north > s_mid && s_mid > s_south, "neu north={s_north} mid={s_mid} south={s_south}");
+    for col in [2usize, 15, 28] {
+        let world = neu_raster.transform.to_world(col as f64 + 0.5, f64::from(nh) * 0.5);
+        let lat = neu_raster.transformer().to_lonlat(world).unwrap().y;
+        let expected = (stored_grad / lat.to_radians().cos()).atan().to_degrees() as f32;
+        let got = neu_px[row * nw as usize + col];
+        assert!((got - expected).abs() < 0.05, "neu col {col} (lat {lat:.1}°): got={got} expected={expected}");
+    }
+
+    // Extreme Web Mercator northing where a row's inverse projection rounds to 90°: ground refuses
+    // rather than silently falling back to planar while claiming row-by-row ground scaling.
+    let extreme_gt = GeoTransform { origin_x: 0.0, origin_y: 1.0e9, pixel_width: 1000.0, pixel_height: -2.0e8 };
+    let extreme = Raster::new("pole", 5, 6, vec![vec![10.0; 30]], extreme_gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_raster("pole", rustgis_map::raster::RasterLayer::from_path(extreme, "pole.tif"));
+    let err = s.run("raster.function", &json!({"layer": "pole", "function": "slope", "method": "ground", "name": "out"})).unwrap_err();
+    assert!(err.contains("Mercator ground scale") && err.contains("planar"), "extreme northing error: {err}");
 }
