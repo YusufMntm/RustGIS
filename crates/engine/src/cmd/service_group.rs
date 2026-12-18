@@ -405,6 +405,12 @@ pub(crate) fn reloaded_label_losses(
         // Values an answer cut short leaves out aren't judged; a field it leaves out is gone.
         let ranks = |by: &str| match rustgis_data::query::parse_fields(by, &layer.dataset) {
             Ok(e) => {
+                // A bare temporal field can never yield a number, even when all loaded rows are null.
+                if let rustgis_data::query::Expr::Field(i) = e
+                    && layer.dataset.fields.get(i).is_some_and(|f| f.ty.is_temporal())
+                {
+                    return (Weighing::Nothing(String::new()), false);
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 let turned_text = !texts.is_empty() && texts.iter().any(|&i| rustgis_data::query::reads_field(&e, i));
                 #[cfg(target_arch = "wasm32")]

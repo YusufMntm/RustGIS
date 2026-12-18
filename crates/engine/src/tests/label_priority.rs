@@ -579,6 +579,14 @@ fn pg_discard_schema_change_conditional_date_priority_judges_real_rows() {
     let full = crate::cmd::pg::schema_change_notes(&layer, &old_fields, false);
     assert!(full.iter().all(|n| n.loss != Some(LossCode::DroppedLabelPriority)), "{full:?}");
 
+    // Bare Date field whose loaded rows are all null still reports DroppedLabelPriority.
+    let mut null_dates = rustgis_data::Dataset::new("Events", GeometryType::Point, new_fields.clone());
+    null_dates.push(None, vec![Data::Int(0), Data::Null, Data::Int(42)]);
+    layer.dataset = null_dates;
+    layer.labels.default.priority = Some("when_col".into());
+    let all_null = crate::cmd::pg::schema_change_notes(&layer, &old_fields, false);
+    assert_eq!(all_null.iter().filter(|n| n.loss == Some(LossCode::DroppedLabelPriority)).count(), 1, "{all_null:?}");
+
     // Empty reload with a plain Date priority still catches it via the type check.
     layer.dataset = rustgis_data::Dataset::new("Events", GeometryType::Point, new_fields);
     layer.labels.default.priority = Some("when_col".into());
