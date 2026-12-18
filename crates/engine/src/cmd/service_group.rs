@@ -342,6 +342,63 @@ fn import(s: &mut Session, p: &Value) -> CmdResult {
     Ok(json!({"group":id,"layers":ids}))
 }
 
+/// Per-layer label losses after a layer's fields are replaced by a reload or service refresh.
+#[derive(Default)]
+pub(crate) struct LabelReloadLosses {
+    /// Label `by` expressions (text, size, color, angle) that no longer parse on the new fields.
+    pub(crate) lost_by: usize,
+    /// Enabled label classes whose priority no longer parses, gives dates, or gives no number.
+    pub(crate) priorities: usize,
+    /// Enabled label classes whose priority gave no number in the rows checked on a large layer.
+    pub(crate) priorities_unchecked: usize,
+    /// Enabled label classes whose callout line fields are missing or no longer numeric.
+    pub(crate) callout_lines: usize,
+}
+
+/// Checks a layer's labels against its current dataset after a reload or service refresh.
+/// When `partial` is true, rows omitted by a cut or limited answer are not judged for values
+/// (missing or date-typed priority fields are still caught).
+pub(crate) fn reloaded_label_losses(layer: &rustgis_map::Layer, partial: bool) -> LabelReloadLosses {
+    let reads = |t: &Option<String>| t.as_deref().is_some_and(|t| rustgis_data::query::parse_fields(t, &layer.dataset).is_ok());
+    let lost_by: usize = layer
+        .labels
+        .in_order()
+        .map(|c| [&c.by.text, &c.by.size, &c.by.color, &c.by.angle].into_iter().filter(|t| t.is_some() && !reads(t)).count())
+        .sum();
+    let mut losses = LabelReloadLosses { lost_by, ..LabelReloadLosses::default() };
+    // (Labels that are off draw nothing, so there is no line or priority to lose.)
+    if !layer.labels.enabled {
+        return losses;
+    }
+    if layer.labels.in_order().any(|c| c.priority.is_some()) {
+        // (As the heat map's weight above, but a field left with no values isn't judged: it is
+        // taken as not filled in yet, as when a priority is set.)
+        use crate::cmd::effects::Weighing;
+        // Values an answer cut short leaves out aren't judged; a field it leaves out is gone.
+        let ranks = |by: &str| match rustgis_data::query::parse_fields(by, &layer.dataset) {
+            Ok(_) if partial => Weighing::Weighs,
+            Ok(e) => crate::cmd::effects::weighs_nothing(by, &e, &layer.dataset),
+            Err(_) => Weighing::Nothing(String::new()),
+        };
+        // (Once for each expression: a look at the values can read the whole layer.)
+        let mut judged = std::collections::HashMap::new();
+        for (c, unread_by_type) in layer.labels.in_order().zip(layer.labels.priority_unread(&layer.dataset)) {
+            let Some(by) = c.priority.as_deref() else { continue };
+            if unread_by_type {
+                losses.priorities += 1;
+                continue;
+            }
+            match judged.entry(by).or_insert_with(|| ranks(by)) {
+                Weighing::Weighs => {}
+                Weighing::Nothing(_) => losses.priorities += 1,
+                Weighing::Unchecked(..) => losses.priorities_unchecked += 1,
+            }
+        }
+    }
+    losses.callout_lines = layer.labels.callout_lines_unread(&layer.dataset).len();
+    losses
+}
+
 fn refresh(s: &mut Session, p: &Value) -> CmdResult {
     let (old, child_id) = target(s, p)?.ok_or("group or layer is required")?;
     let hidden = old.children.iter().any(|c| s.map().layer(c.layer).is_some())
@@ -462,46 +519,18 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
                     layer.labels.enabled = false;
                 }
             }
-            // Expressions that no longer read against the service's fields are kept (a field may
-            // come back), but draw as if unset: said once for the refresh.
-            let lost: usize = layer
-                .labels
-                .in_order()
-                .map(|c| {
-                    [&c.by.text, &c.by.size, &c.by.color, &c.by.angle]
-                        .into_iter()
-                        .filter(|t| t.is_some() && !reads(t, &layer.dataset))
-                        .count()
-                })
-                .sum();
-            if lost > 0 {
-                notes.push((layer.name.clone(), lost));
-            }
             let moved_classes = layer.labels.repoint_missing_fields(&layer.dataset);
-            // Kept, as the expressions above are: a field may come back, and with it the lines.
-            let name = crate::clip(&layer.name, 60);
-            // (Labels that are off draw nothing, so there is no line or priority to lose.)
-            if layer.labels.enabled {
-                // (As the heat map's weight above, but a field left with no values isn't judged: it is
-                // taken as not filled in yet, as when a priority is set.)
-                use crate::cmd::effects::Weighing;
-                // Values an answer cut short leaves out aren't judged; a field it leaves out is gone.
-                let ranks = |by: &str| match rustgis_data::query::parse_fields(by, &layer.dataset) {
-                    Ok(_) if partial => Weighing::Weighs,
-                    Ok(e) => crate::cmd::effects::weighs_nothing(by, &e, &layer.dataset),
-                    Err(_) => Weighing::Nothing(String::new()),
-                };
-                // (Once for each expression: a look at the values can read the whole layer.)
-                let mut judged = std::collections::HashMap::new();
-                for by in layer.labels.in_order().filter_map(|c| c.priority.as_deref()) {
-                    match judged.entry(by).or_insert_with(|| ranks(by)) {
-                        Weighing::Weighs => {}
-                        Weighing::Nothing(_) => priorities += 1,
-                        Weighing::Unchecked(..) => priorities_unchecked += 1,
-                    }
-                }
-                line_classes += layer.labels.callout_lines_unread(&layer.dataset).len();
+            // Expressions, priorities and callout lines that no longer read against the service's
+            // fields are kept (a field may come back), but draw as if unset: said once for the
+            // refresh.
+            let label_losses = reloaded_label_losses(layer, partial);
+            if label_losses.lost_by > 0 {
+                notes.push((layer.name.clone(), label_losses.lost_by));
             }
+            priorities += label_losses.priorities;
+            priorities_unchecked += label_losses.priorities_unchecked;
+            line_classes += label_losses.callout_lines;
+            let name = crate::clip(&layer.name, 60);
             if !moved_classes.is_empty() {
                 // Named with its layer, for one notice for the refresh.
                 relabelled.extend(moved_classes.into_iter().map(|(class, named, now)| (format!("{name} \u{203a} {class}"), named, now)));
