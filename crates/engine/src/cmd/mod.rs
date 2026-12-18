@@ -39,6 +39,7 @@ pub(crate) mod in_blocks;
 mod info_chart;
 pub mod items;
 pub(crate) mod kept_read;
+pub(crate) mod label_report;
 pub mod labels;
 pub mod layer;
 pub mod layer_copy;
@@ -648,17 +649,16 @@ pub(crate) fn holds_tile_data(m: &rustgis_map::Map) -> bool {
     })
 }
 
+/// The condition a command that needs a selection gives without one, coded as such when it fails.
+pub(crate) const NOTHING_SELECTED: &str = "nothing is selected";
+
 pub(crate) fn need_selection(s: &Session) -> Option<&'static str> {
-    if s.map().selection_count() == 0 { Some("nothing is selected") } else { None }
+    if s.map().selection_count() == 0 { Some(NOTHING_SELECTED) } else { None }
 }
 
 /// Something is selected: features of a layer, or rows of a standalone table.
 pub(crate) fn need_any_selection(s: &Session) -> Option<&'static str> {
-    if s.map().selection_count() == 0 && s.project.tables.iter().all(|t| t.selection.is_empty()) {
-        Some("nothing is selected")
-    } else {
-        None
-    }
+    if s.map().selection_count() == 0 && s.project.tables.iter().all(|t| t.selection.is_empty()) { Some(NOTHING_SELECTED) } else { None }
 }
 
 /// Borrowed executor selectors for a known ordered map activation. Project data is never cloned.
