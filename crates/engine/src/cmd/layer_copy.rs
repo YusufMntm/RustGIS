@@ -319,7 +319,9 @@ pub(crate) fn place(s: &mut Session, mi: usize, clip: LayerClip, p: &Value) -> R
             g.before = Some(target);
         }
     }
-    rustgis_map::break_group_anchor_cycles(&mut m.groups);
+    // Group files already reported cycles via `tidy_group_file_anchors`, and live maps stay
+    // acyclic, so this break is defensive.
+    let _ = rustgis_map::break_group_anchor_cycles(&mut m.groups);
     let map = m.name.clone();
     if mi == s.project.active_map
         && let Some(first) = pasted.first()
@@ -368,6 +370,19 @@ pub(crate) fn copy_selection(input: &impl super::InputSource, p: &Value) -> Resu
     let m = s.map();
     ids.sort_by_key(|id| m.layer_index(*id));
     ids.dedup();
+    // Preserve source outline order among equal-depth groups so pasted siblings sharing a `before`
+    // anchor keep their source order regardless of selection order (#4065).
+    let mut outline_pos: HashMap<(Option<u32>, u32), usize> = HashMap::new();
+    for g in &groups {
+        if !outline_pos.contains_key(&(g.parent, g.id)) {
+            for (pos, item) in m.outline(g.parent).into_iter().enumerate() {
+                if let rustgis_map::Outline::Group(id) = item {
+                    outline_pos.insert((g.parent, id), pos);
+                }
+            }
+        }
+    }
+    groups.sort_by_key(|g| (m.group_depth(g.id), outline_pos.get(&(g.parent, g.id)).copied().unwrap_or(usize::MAX)));
     Ok((ids, groups))
 }
 

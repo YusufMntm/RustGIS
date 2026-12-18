@@ -1827,15 +1827,19 @@ impl Project {
 
     /// The same repairs with deferred translation for session-owned interface notices.
     pub(crate) fn normalize_text(&mut self) -> Vec<ReadNotice> {
-        self.normalize_after("while checking the project", false)
+        let mut notices: Vec<ReadNotice> =
+            self.repair(false, "while checking the project", false, false, true).into_iter().map(|(_, n)| n).collect();
+        notices.extend(std::mem::take(&mut self.unread_rasters).raster_read_warning());
+        notices
     }
 
     /// [`Project::normalize_text`] after something was added to the project, its notices saying
-    /// `when` the repairs were made ("while importing the map").
+    /// `when` the repairs were made ("while importing the map"). Existing offline snapshots are
+    /// left untouched so an item import does not report repairs on unrelated snapshots.
     /// With `defer_databases`, its saved database layers are left for a window to open off the
     /// frame (`connection_logins::resolve_project`).
     pub(crate) fn normalize_after(&mut self, when: &'static str, defer_databases: bool) -> Vec<ReadNotice> {
-        let mut notices: Vec<ReadNotice> = self.repair(false, when, false, defer_databases, true).into_iter().map(|(_, n)| n).collect();
+        let mut notices: Vec<ReadNotice> = self.repair(false, when, false, defer_databases, false).into_iter().map(|(_, n)| n).collect();
         // Only an open counts these with reads of its own; here they are said with the rest.
         notices.extend(std::mem::take(&mut self.unread_rasters).raster_read_warning());
         notices

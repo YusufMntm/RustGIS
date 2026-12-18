@@ -357,4 +357,38 @@ fn offline_snapshot_invalid_anchor_repaired_on_open_only() {
         "map-only import should not report offline snapshot notices: {:?}",
         import_notices.iter().map(|n| (n.loss, n.english())).collect::<Vec<_>>()
     );
+
+    // Single-item normalization (`normalize_after`) also leaves existing offline snapshots untouched.
+    let mut untouched: Project = serde_json::from_str(&text).unwrap();
+    let after_notices = untouched.normalize_after("while importing the map", false);
+    assert!(
+        !after_notices.iter().any(|n| n.loss == Some(LossCode::DroppedReference)),
+        "normalize_after should not report offline snapshot notices: {:?}",
+        after_notices.iter().map(|n| (n.loss, n.english())).collect::<Vec<_>>()
+    );
+    assert_eq!(untouched.offline_areas[0].data.group(2).unwrap().before, Some(999_999));
+
+    // Copying groups `[B, A]` that share an anchor `T` preserves source outline order `[A, B, T]`.
+    let mut s = world();
+    let cities = layer_id(&s, "Cities");
+    s.run("group.add", &json!({"name": "A"})).unwrap();
+    s.run("group.add", &json!({"name": "B"})).unwrap();
+    let a = group_named(&s, "A");
+    let b = group_named(&s, "B");
+    for g in &mut s.map_mut().groups {
+        if g.id == a || g.id == b {
+            g.before = Some(cities);
+        }
+    }
+    s.run("layer.copy", &json!({"group": ["B", "A"], "layer": ["Cities"]})).unwrap();
+    let pasted = s.run("layer.paste", &Value::Null).unwrap();
+    let pg: Vec<u32> = pasted["groups"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let cities_copy = layer_id(&s, "Cities copy");
+    let a_copy = group_named(&s, "A copy");
+    let b_copy = group_named(&s, "B copy");
+    assert_eq!(pg, vec![a_copy, b_copy]);
+    let top = s.map().outline(None);
+    let pos = |item: Outline| top.iter().position(|x| *x == item).unwrap();
+    assert!(pos(Outline::Group(a_copy)) < pos(Outline::Group(b_copy)));
+    assert!(pos(Outline::Group(b_copy)) < pos(Outline::Layer(cities_copy)));
 }
