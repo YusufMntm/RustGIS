@@ -5337,9 +5337,23 @@ fn parse_point_location(p: &Json) -> Result<PointLocation, String> {
 /// The point Feature To Point gives for a geometry: inside a polygon, else its label point.
 fn interior_point(g: &Geometry) -> Option<Geometry> {
     match g {
-        Geometry::Polygon(_) => to_multipolygon(g).and_then(|m| m.interior_point()).map(|p| from_point(&p)),
-        g => g.label_point().map(Geometry::Point),
+        Geometry::Polygon(_) => {
+            if polygon_not_finite(g) {
+                return None;
+            }
+            to_multipolygon(g).and_then(|m| m.interior_point()).and_then(|p| finite_from_point(&p))
+        }
+        g => g.label_point().filter(|c| c.is_finite()).map(Geometry::Point),
     }
+}
+
+/// Converts a `geo::Point` in the run's plane back to a RustGIS point, rejecting non-finite outputs.
+fn finite_from_point(p: &geo::Point<f64>) -> Option<Geometry> {
+    if !p.x().is_finite() || !p.y().is_finite() {
+        return None;
+    }
+    let g = from_point(p);
+    matches!(g, Geometry::Point(c) if c.is_finite()).then_some(g)
 }
 
 /// The centroid Feature To Point gives for a geometry, and whether it is a polygon whose centroid
@@ -5351,26 +5365,29 @@ fn centroid_point(g: &Geometry) -> (Option<Geometry>, bool) {
             if pts.iter().any(crate::convert::not_finite) {
                 return (None, false);
             }
-            let pt = to_multipoint(g).and_then(|m| m.centroid()).filter(|p| p.x().is_finite() && p.y().is_finite());
-            (pt.map(|p| from_point(&p)), false)
+            let pt = to_multipoint(g).and_then(|m| m.centroid()).and_then(|p| finite_from_point(&p));
+            (pt, false)
         }
         Geometry::Line(parts) => {
             if parts.iter().flatten().any(crate::convert::not_finite) {
                 return (None, false);
             }
-            let pt = to_multiline(g).and_then(|m| m.centroid()).filter(|p| p.x().is_finite() && p.y().is_finite());
-            (pt.map(|p| from_point(&p)), false)
+            let pt = to_multiline(g).and_then(|m| m.centroid()).and_then(|p| finite_from_point(&p));
+            (pt, false)
         }
         Geometry::Polygon(_) => {
             if polygon_not_finite(g) {
                 return (None, false);
             }
             let Some(mp) = to_multipolygon(g) else { return (None, false) };
-            let Some(pt) = mp.centroid().filter(|p| p.x().is_finite() && p.y().is_finite()) else {
+            let Some(pt) = mp.centroid() else {
+                return (None, false);
+            };
+            let Some(out) = finite_from_point(&pt) else {
                 return (None, false);
             };
             let outside = !mp.intersects(&pt);
-            (Some(from_point(&pt)), outside)
+            (Some(out), outside)
         }
     }
 }
@@ -5385,30 +5402,54 @@ fn feature_to_point(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let features: Vec<rustgis_data::RowRef<'_>> = picked.into_iter().filter_map(|r| ds.features.row(r)).collect();
     // Each feature's point made on several cores for many (#1252), placed in their order.
     crate::control::begin(features.len());
-    let (points, outside) = match location {
+    let (points, outside, dropped) = match location {
         PointLocation::Inside => {
-            let points = crate::parallel::try_map(
+            let mapped = crate::parallel::try_map(
                 &features,
                 PARALLEL_FEATURES,
                 || (),
-                |_, _, f| Ok::<_, String>(f.geometry().and_then(interior_point)),
+                |_, _, f| {
+                    Ok::<_, String>(match f.geometry() {
+                        Some(g) => {
+                            let pt = interior_point(g);
+                            (pt.is_none(), pt)
+                        }
+                        None => (false, None),
+                    })
+                },
             )?;
-            (points, 0)
+            let mut points = Vec::with_capacity(mapped.len());
+            let mut dropped = 0usize;
+            for (was_dropped, pt) in mapped {
+                points.push(pt);
+                dropped += usize::from(was_dropped);
+            }
+            (points, 0, dropped)
         }
         PointLocation::Centroid => {
             let mapped = crate::parallel::try_map(
                 &features,
                 PARALLEL_FEATURES,
                 || (),
-                |_, _, f| Ok::<_, String>(f.geometry().map_or((None, false), centroid_point)),
+                |_, _, f| {
+                    Ok::<_, String>(match f.geometry() {
+                        Some(g) => {
+                            let (pt, is_outside) = centroid_point(g);
+                            (pt.is_none(), is_outside, pt)
+                        }
+                        None => (false, false, None),
+                    })
+                },
             )?;
             let mut points = Vec::with_capacity(mapped.len());
             let mut outside = 0usize;
-            for (pt, is_outside) in mapped {
+            let mut dropped = 0usize;
+            for (was_dropped, is_outside, pt) in mapped {
                 points.push(pt);
                 outside += usize::from(is_outside);
+                dropped += usize::from(was_dropped);
             }
-            (points, outside)
+            (points, outside, dropped)
         }
     };
     let remaining = if every_row {
@@ -5436,6 +5477,18 @@ fn feature_to_point(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         0 => {}
         1 => r.messages.push("1 centroid falls outside its polygon; `location: inside` keeps every point inside".into()),
         k => r.messages.push(format!("{k} centroids fall outside their polygons; `location: inside` keeps every point inside")),
+    }
+    if dropped > 0 {
+        let what = match location {
+            PointLocation::Inside => "interior point",
+            PointLocation::Centroid => "centroid",
+        };
+        r.losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedGeometry,
+            text: format!(
+                "Feature To Point: {dropped} feature(s) written without geometry: no finite {what} could be computed (empty geometry or non-finite coordinates)"
+            ),
+        });
     }
     Ok(r)
 }
@@ -14337,6 +14390,83 @@ mod tests {
         }
         let err = parse_point_location(&serde_json::json!({"location": "bogus"})).unwrap_err();
         assert!(err.contains("inside") && err.contains("centroid"), "{err}");
+    }
+
+    #[test]
+    fn feature_to_point_reports_dropped_geometry_and_handles_lonlat_and_degenerate() {
+        use rustgis_data::loss::LossCode;
+        let c = Coord::new;
+
+        // 1. Lon/lat input takes the analysis plane (Web Mercator metres): a [0, 10] x [0, 60]
+        // box has its centroid at lon 5, and at the Mercator midpoint latitude (~34.12 deg, not 30).
+        let mut lonlat = Dataset::new("lonlat", GeometryType::Polygon, vec![]);
+        lonlat.push(Some(Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), c(10.0, 0.0), c(10.0, 60.0), c(0.0, 60.0), c(0.0, 0.0)]]])), vec![]);
+        // Zero-area degenerate polygon (collinear vertices): geo::Centroid falls back to the line
+        // centroid rather than dropping the geometry.
+        let mut degen = Dataset::new("degen", GeometryType::Polygon, vec![]);
+        degen.crs = Some(Crs::Epsg(5070));
+        degen.push(Some(Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), c(10.0, 0.0), c(20.0, 0.0), c(0.0, 0.0)]]])), vec![]);
+
+        // 2. Lossy input: one valid polygon, one empty polygon, one polygon with NaN, and one
+        // feature whose input geometry is already None (not a loss).
+        let mut lossy = Dataset::new("lossy", GeometryType::Polygon, vec![Field::new("id", FieldType::Integer)]);
+        lossy.crs = Some(Crs::Epsg(5070));
+        lossy.push(
+            Some(Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), c(10.0, 0.0), c(10.0, 10.0), c(0.0, 10.0), c(0.0, 0.0)]]])),
+            vec![Value::Int(0)],
+        );
+        lossy.push(Some(Geometry::Polygon(vec![])), vec![Value::Int(1)]);
+        lossy.push(
+            Some(Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), c(f64::NAN, 0.0), c(10.0, 10.0), c(0.0, 0.0)]]])),
+            vec![Value::Int(2)],
+        );
+        lossy.push(None, vec![Value::Int(3)]);
+
+        let m_lonlat = Map(HashMap::from([("lonlat".to_string(), lonlat)]));
+        let r_ll = crate::run("featureToPoint", &m_lonlat, &serde_json::json!({"input": "lonlat", "location": "centroid"})).unwrap();
+        assert!(r_ll.losses.is_empty());
+        let ll_pt = point_coord(&layer(r_ll), 0);
+        let expected_y = rustgis_geom::plane_to_lonlat(Coord::new(
+            0.0,
+            0.5 * (rustgis_geom::lonlat_to_plane(c(0.0, 0.0)).y + rustgis_geom::lonlat_to_plane(c(0.0, 60.0)).y),
+        ))
+        .y;
+        assert!((ll_pt.x - 5.0).abs() < 1e-6 && (ll_pt.y - expected_y).abs() < 1e-6, "lonlat centroid: {ll_pt:?} vs y={expected_y}");
+        assert!(ll_pt.y > 33.0, "expected Web Mercator centroid north of 30 deg, got {ll_pt:?}");
+
+        let m_proj = ProjectedMap {
+            layers: HashMap::from([("degen".to_string(), degen), ("lossy".to_string(), lossy)]),
+            selections: HashMap::new(),
+            crs: Crs::Epsg(5070),
+        };
+        let r_degen = crate::run("featureToPoint", &m_proj, &serde_json::json!({"input": "degen", "location": "centroid"})).unwrap();
+        assert!(r_degen.losses.is_empty(), "zero-area polygon should yield line centroid without loss: {:?}", r_degen.losses);
+        let dp = point_coord(&layer(r_degen), 0);
+        assert!((dp.x - 10.0).abs() < 1e-9 && dp.y.abs() < 1e-9, "degenerate centroid: {dp:?}");
+
+        let r_lossy = crate::run("featureToPoint", &m_proj, &serde_json::json!({"input": "lossy", "location": "centroid"})).unwrap();
+        assert_eq!(r_lossy.losses.len(), 1, "losses: {:?}", r_lossy.losses);
+        assert_eq!(r_lossy.losses[0].code, LossCode::DroppedGeometry);
+        assert!(r_lossy.losses[0].text.contains("2 feature(s)"), "loss text: {}", r_lossy.losses[0].text);
+        let ds_lossy = layer(r_lossy);
+        assert!(ds_lossy.features[0].geometry.is_some());
+        assert!(ds_lossy.features[1].geometry.is_none());
+        assert!(ds_lossy.features[2].geometry.is_none());
+        assert!(ds_lossy.features[3].geometry.is_none());
+
+        // Inside mode also reports DroppedGeometry for an empty polygon, and emits no loss on clean input.
+        let mut empty_only = Dataset::new("empty_only", GeometryType::Polygon, vec![]);
+        empty_only.crs = Some(Crs::Epsg(5070));
+        empty_only.push(Some(Geometry::Polygon(vec![])), vec![]);
+        let m_empty = ProjectedMap {
+            layers: HashMap::from([("empty_only".to_string(), empty_only)]),
+            selections: HashMap::new(),
+            crs: Crs::Epsg(5070),
+        };
+        let r_in_lossy = crate::run("featureToPoint", &m_empty, &serde_json::json!({"input": "empty_only", "location": "inside"})).unwrap();
+        assert_eq!(r_in_lossy.losses.len(), 1);
+        assert_eq!(r_in_lossy.losses[0].code, LossCode::DroppedGeometry);
+        assert!(r_in_lossy.losses[0].text.contains("1 feature(s)"), "loss text: {}", r_in_lossy.losses[0].text);
     }
 
     /// What `union` returns, failing the test after 15 s: a contour loop would hang CI.
