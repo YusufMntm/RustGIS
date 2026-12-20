@@ -175,6 +175,19 @@ fn add_sql_in_task_and_script_prepares_and_lands_in_step_order() {
     read_land(&mut s_route, read).unwrap();
     assert!(s_route.map().layer_by_name("Roads").is_some(), "SQL roads layer must land");
     assert!(s_route.map().layer_by_name("Path").is_some(), "analysis.route after layer.addSql must land");
+
+    // Same script starting from a nonempty Engineering map: geographic `layer.addSql` creates a
+    // new map on both worker and live replay, and map binding lets `analysis.route` land there.
+    let mut s_eng = Session::new(Project::default());
+    let mut eng = rustgis_data::Dataset::new("Drawing", rustgis_data::GeometryType::Point, vec![]);
+    eng.held_in = rustgis_data::raster::Crs::Engineering;
+    eng.crs = Some(rustgis_data::raster::Crs::Engineering);
+    eng.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(10.0, 20.0))), vec![]);
+    s_eng.map_mut().add_dataset(eng);
+    let read = read_ahead(&mut s_eng, "script.run", &json!({"script": route_script})).unwrap().run(&Control::stoppable()).unwrap();
+    read_land(&mut s_eng, read).unwrap();
+    assert!(s_eng.map().layer_by_name("Roads").is_some(), "SQL roads layer must land on new geographic map");
+    assert!(s_eng.map().layer_by_name("Path").is_some(), "analysis.route must land on bound geographic map");
 }
 
 /// Offline test (runs even without the `duckdb` binary installed) verifying that a prepared
@@ -278,13 +291,18 @@ fn add_sql_prepared_result_is_used_only_for_matching_sql_and_database() {
         )
         .unwrap();
     let depth_before = s_task.undo_depth();
+    let original_steps: Vec<(usize, crate::project::TaskStep)> = s_task.project.tasks[0].steps.iter().cloned().enumerate().collect();
     let prepared = crate::cmd::layer::PreparedSql::from_output_for_test(SAMPLE_SQL, None, None, output.clone());
     let mut task_steps = std::collections::VecDeque::new();
     task_steps.push_back((1usize, prepared));
     crate::cmd::reads::taking(
         &mut s_task,
         "task.run",
-        crate::cmd::items::PreparedTaskSql { task_name: "OfflineSqlTask".into(), steps: task_steps },
+        crate::cmd::items::PreparedTaskSql {
+            task_name: "OfflineSqlTask".into(),
+            selected_steps: original_steps.clone(),
+            steps: task_steps,
+        },
         |s| s.run("task.run", &json!({"task": "OfflineSqlTask"})),
     )
     .unwrap();
@@ -295,6 +313,39 @@ fn add_sql_prepared_result_is_used_only_for_matching_sql_and_database() {
     assert_eq!(renamed.dataset.features.geometry(0), Some(&Geometry::Point(Coord::new(1.0, 2.0))));
     assert!(s_task.undo());
     assert!(s_task.map().layers.is_empty());
+
+    // Task mismatch (different non-SQL step with same name and same SQL step index): must refuse
+    // before running any step so `WrongSeed` never executes.
+    s_task.run("task.remove", &json!({"task": "OfflineSqlTask"})).unwrap();
+    s_task
+        .run(
+            "task.new",
+            &json!({
+                "name": "OfflineSqlTask",
+                "steps": [
+                    {"title": "Seed", "command": "layer.template", "params": {"template": "points", "name": "WrongSeed"}},
+                    {"title": "Query", "command": "layer.addSql", "params": {"sql": SAMPLE_SQL, "name": "SqlPts", "stream": false}},
+                    {"title": "Rename", "command": "layer.rename", "params": {"layer": "SqlPts", "name": "RenamedSql"}}
+                ]
+            }),
+        )
+        .unwrap();
+    let prepared = crate::cmd::layer::PreparedSql::from_output_for_test(SAMPLE_SQL, None, None, output.clone());
+    let mut task_steps = std::collections::VecDeque::new();
+    task_steps.push_back((1usize, prepared));
+    let err = crate::cmd::reads::taking(
+        &mut s_task,
+        "task.run",
+        crate::cmd::items::PreparedTaskSql {
+            task_name: "OfflineSqlTask".into(),
+            selected_steps: original_steps.clone(),
+            steps: task_steps,
+        },
+        |s| s.run("task.run", &json!({"task": "OfflineSqlTask"})),
+    )
+    .unwrap_err();
+    assert!(err.contains("changed since it was prepared"), "mutated non-SQL step must refuse: {err}");
+    assert!(s_task.map().layers.is_empty(), "WrongSeed must never run");
 
     // Task mismatch: prepared SQL for SAMPLE_SQL is refused when step 1 asks for OTHER_SQL, and
     // the transaction rolls back the earlier Seed step too.
@@ -318,7 +369,7 @@ fn add_sql_prepared_result_is_used_only_for_matching_sql_and_database() {
     let err = crate::cmd::reads::taking(
         &mut s_task,
         "task.run",
-        crate::cmd::items::PreparedTaskSql { task_name: "OfflineSqlTask".into(), steps: task_steps },
+        crate::cmd::items::PreparedTaskSql { task_name: "OfflineSqlTask".into(), selected_steps: original_steps, steps: task_steps },
         |s| s.run("task.run", &json!({"task": "OfflineSqlTask"})),
     )
     .unwrap_err();

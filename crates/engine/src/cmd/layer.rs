@@ -6349,6 +6349,7 @@ pub(crate) fn gdal_parts(mut converted: Vec<rustgis_data::source::gdal::Converte
                 family: c.family,
                 crs: crs.map(str::to_string),
             }),
+            replayed_dataset: None,
         })
         .collect()
 }
@@ -7433,10 +7434,13 @@ pub(crate) struct PreparedSql {
     database: Option<String>,
     crs: Option<String>,
     result: Result<rustgis_data::source::duckdb::Output, String>,
-    /// Worker-created layers from copy-ahead recording: `(map_instance, layer_id, layer_instance, features)`,
-    /// so live replay binds each layer and shares the exact `Features` allocation with later
-    /// copy-ahead steps (`analysis.route`, `gp.run`, etc.).
-    created_layers: Vec<(u64, u32, u64, rustgis_data::Features)>,
+    /// Worker-created layers from copy-ahead recording:
+    /// `(map_instance, layer_id, layer_instance, features, materialized_dataset)`.
+    /// Both `features` and `materialized_dataset` share the worker's `Arc`-backed row storage
+    /// (0x extra row copy), letting live script replay reuse the materialized dataset without
+    /// re-reading GeoParquet on the window thread and preserving `Features::shares` for later
+    /// copy-ahead steps (`analysis.route`, `gp.run`, etc.). Empty for direct/task/trailing SQL.
+    created_layers: Vec<(u64, u32, u64, rustgis_data::Features, Option<rustgis_data::Dataset>)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -7568,7 +7572,7 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
         };
         let full = database.as_ref().map(|d| d.label());
         let ran = p.get("ran").and_then(Value::as_u64);
-        let mut worker_created: Vec<(u64, u32, u64, rustgis_data::Features)> = Vec::new();
+        let mut worker_created: Vec<(u64, u32, u64, rustgis_data::Features, Option<rustgis_data::Dataset>)> = Vec::new();
         let out = match ran {
             Some(id) => {
                 let (_, ran_sql, ran_db, out) =
@@ -7637,7 +7641,12 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
             crs: crs.map(str::to_string),
             family,
         };
-        let parts = duckdb_parts(s, name, out, origin);
+        let mut parts = duckdb_parts(s, name, out, origin);
+        if parts.len() == worker_created.len() {
+            for (part, (_, _, _, _, replayed_ds)) in parts.iter_mut().zip(&mut worker_created) {
+                part.replayed_dataset = replayed_ds.take();
+            }
+        }
         // The name given names the layer, or the layers by geometry type.
         let mut q = p.clone();
         if let Some(o) = q.as_object_mut() {
@@ -7647,21 +7656,27 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
         let landed_map = s.map().instance_id();
         let live_ids: Vec<u32> =
             added["layers"].as_array().into_iter().flatten().filter_map(Value::as_u64).filter_map(|i| u32::try_from(i).ok()).collect();
-        for ((worker_map, worker_id, worker_instance, worker_features), live_id) in worker_created.into_iter().zip(&live_ids) {
+        for ((worker_map, worker_id, worker_instance, worker_features, _), live_id) in worker_created.into_iter().zip(&live_ids) {
             if let Some(layer) = s.map_mut().layer_mut(*live_id) {
                 if layer.dataset.features.len() == worker_features.len() {
                     layer.dataset.features = worker_features;
                 }
                 let live_instance = layer.instance_id();
+                super::gp::bind_replayed_map(s, worker_map, landed_map);
                 super::gp::bind_replayed_layer(s, worker_map, worker_id, worker_instance, *live_id, live_instance);
             }
         }
         if let Some(out) = recorded_out {
-            let live_layers: Vec<(u64, u32, u64, rustgis_data::Features)> = live_ids
+            let live_layers: Vec<(u64, u32, u64, rustgis_data::Features, Option<rustgis_data::Dataset>)> = live_ids
                 .iter()
-                .filter_map(|&id| s.map().layer(id).map(|l| (landed_map, id, l.instance_id(), l.dataset.features.clone())))
+                .filter_map(|&id| {
+                    s.map().layer(id).map(|l| {
+                        let ds = (!l.is_streamed()).then(|| l.dataset.clone());
+                        (landed_map, id, l.instance_id(), l.dataset.features.clone(), ds)
+                    })
+                })
                 .collect();
-            let created: Vec<(u64, u32, u64)> = live_layers.iter().map(|&(m, lid, inst, _)| (m, lid, inst)).collect();
+            let created: Vec<(u64, u32, u64)> = live_layers.iter().map(|&(m, lid, inst, _, _)| (m, lid, inst)).collect();
             super::gp::record_read_with_layers(
                 s,
                 "layer.addSql",
@@ -7718,6 +7733,7 @@ pub(crate) fn duckdb_parts(
             in_lonlat: false,
             zm_dropped: part.zm_dropped > 0,
             origin: ConvertedOrigin::Duckdb(origin(part.family)),
+            replayed_dataset: None,
         })
         .collect()
 }
@@ -7735,6 +7751,9 @@ pub(crate) struct Converted {
     /// says so too.
     zm_dropped: bool,
     origin: ConvertedOrigin,
+    /// Pre-materialized dataset from a script copy-ahead recording, reused during live replay so
+    /// rows are shared via `Arc` without a second Parquet read or allocation (#4846).
+    replayed_dataset: Option<rustgis_data::Dataset>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -7780,9 +7799,16 @@ pub(crate) fn add_converted(s: &mut Session, p: &Value, label: &str, original: &
                     Some(Database::File(path)) => Some(path.as_path()),
                     _ => None,
                 };
-                ParquetSource::open_converted_path(&c.path, &c.name, original, None)
-                    .map_err(|e| e.with_context(&file))
-                    .and_then(|opened| add_source_with(s, &q, Origin::Path(&file), Some(Box::new(opened)), None))
+                ParquetSource::open_converted_path(&c.path, &c.name, original, None).map_err(|e| e.with_context(&file)).and_then(|opened| {
+                    add_source_read(
+                        s,
+                        &q,
+                        Origin::Path(&file),
+                        Some(Box::new(opened)),
+                        c.replayed_dataset.map(|ds| Ok((ds, rustgis_data::ReadReport::default()))),
+                        None,
+                    )
+                })
             }
         };
         let r = match added {

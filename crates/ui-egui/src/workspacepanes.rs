@@ -16,6 +16,10 @@ pub struct WorkspaceState {
     /// starts a new step run, so a late background step completion never updates another task (#4846).
     #[cfg(not(target_arch = "wasm32"))]
     pub task_run_gen: u64,
+    /// Whether `ws.message` currently holds the pending "Running…" status for the active background
+    /// task step, so invalidating ownership clears it instead of leaving it stuck (#4846).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub task_run_pending: bool,
     /// The steps recorded so far while Record Task is on.
     pub recording: Option<Vec<rustgis_engine::project::TaskStep>>,
     /// Monotonic generation bumped each time a new recording starts, so background exports from
@@ -148,9 +152,14 @@ fn message(app: &RustGisApp, ui: &mut Ui) {
 }
 
 /// Bumps the Tasks pane's step-run ownership generation so earlier background completions do not
-/// overwrite a newly selected task or step (#4846).
+/// overwrite a newly selected task or step, and clears any pending "Running…" status owned by the
+/// invalidated run (#4846).
 #[cfg(not(target_arch = "wasm32"))]
 fn bump_task_run(ws: &mut WorkspaceState) -> u64 {
+    if ws.task_run_pending {
+        ws.message = None;
+        ws.task_run_pending = false;
+    }
     ws.task_run_gen = ws.task_run_gen.wrapping_add(1);
     ws.task_run_gen
 }
@@ -163,6 +172,7 @@ pub(crate) fn task_step_ran(app: &mut RustGisApp, task: &str, step: usize, reque
     if app.ws.task != task || app.ws.task_run_gen != request {
         return;
     }
+    app.ws.task_run_pending = false;
     match landed {
         crate::Landed::Ran(Ok(_)) => {
             app.ws.task_step = step + 1;
@@ -331,6 +341,8 @@ pub fn tasks(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                             run(app, "task.moveStep", json!({"task": name, "step": i, "to": i + 1}));
                         }
                         if ui.small_button(tl!("Edit")).on_hover_text(tl!("Edit the title and instructions")).clicked() {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let _ = bump_task_run(&mut app.ws);
                             app.ws.task_edit = Some((i, st.title.clone(), st.instructions.clone()));
                             app.ws.task_step = i;
                         }
@@ -344,6 +356,8 @@ pub fn tasks(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                             .on_hover_text(tl!("Show where this step's command is, to do it yourself"))
                             .clicked()
                         {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let _ = bump_task_run(&mut app.ws);
                             app.ws.task_step = i;
                             let said = crate::showme::start(app, st);
                             app.ws.message = Some((said, false));
@@ -360,10 +374,12 @@ pub fn tasks(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                                 {
                                     let request = bump_task_run(&mut app.ws);
                                     app.ws.message = Some((tl!("Running…").to_string(), false));
+                                    app.ws.task_run_pending = true;
                                     if let Err(e) = crate::readjob::run_task_step(app, step_params, name.clone(), i, request)
                                         && app.ws.task == name
                                         && app.ws.task_run_gen == request
                                     {
+                                        app.ws.task_run_pending = false;
                                         app.ws.message = Some((e, true));
                                     }
                                 }

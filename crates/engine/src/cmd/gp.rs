@@ -1085,7 +1085,7 @@ pub(crate) fn record_read_with_layers<T: Send + 'static>(
 /// A replayed read must consume its recorded result, never recompute after a mismatch.
 /// Past the recorded prefix, return no result so the caller's normal execution guard applies.
 pub(crate) fn take_read<T: 'static>(s: &mut Session, command: &str, params: &Value) -> Result<Option<T>, String> {
-    let Some(Ahead::Taking(ran, _, _)) = &mut s.tools_ahead else { return Ok(None) };
+    let Some(Ahead::Taking(ran, _, _, _)) = &mut s.tools_ahead else { return Ok(None) };
     let mismatch = || "the script's prepared read changed: run the script again".to_string();
     let Some(next) = ran.pop_front() else { return Ok(None) };
     let RanAhead::Read(next) = next else { return Err(mismatch()) };
@@ -1099,14 +1099,33 @@ pub(crate) fn take_read<T: 'static>(s: &mut Session, command: &str, params: &Val
 /// Whether this typed replay created the worker's layer identity. Callers must still compare
 /// map, row storage and metadata with the live output; this never authorizes an existing layer.
 pub(super) fn replay_created_layer(s: &Session, map: u64, layer: u32, instance: u64) -> bool {
-    matches!(&s.tools_ahead, Some(Ahead::Taking(_, created, _)) if created.contains(&(map, layer, instance)))
+    matches!(&s.tools_ahead, Some(Ahead::Taking(_, created, _, _)) if created.contains(&(map, layer, instance)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Records the live map identity created when a replayed read creates a new map (such as a
+/// geographic SQL result added from an Engineering map), so follow-up script steps match it (#4846).
+pub(super) fn bind_replayed_map(s: &mut Session, worker_map: u64, live_map: u64) {
+    if worker_map != live_map
+        && let Some(Ahead::Taking(_, _, _, map_bindings)) = &mut s.tools_ahead
+    {
+        map_bindings.insert(worker_map, live_map);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Whether `live_map` matches `worker_map` during script replay: the same map, or a live map
+/// bound when a replayed read created a new map for it (#4846).
+pub(super) fn replayed_map_matches(s: &Session, worker_map: u64, live_map: u64) -> bool {
+    worker_map == live_map
+        || matches!(&s.tools_ahead, Some(Ahead::Taking(_, _, _, map_bindings)) if map_bindings.get(&worker_map) == Some(&live_map))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Records the live `(layer_id, instance)` allocated when a replayed read installs a layer created
 /// on the worker copy, so follow-up script steps match even when unrelated layers shifted IDs.
 pub(super) fn bind_replayed_layer(s: &mut Session, map: u64, worker_layer: u32, worker_instance: u64, live_layer: u32, live_instance: u64) {
-    if let Some(Ahead::Taking(_, _, bindings)) = &mut s.tools_ahead {
+    if let Some(Ahead::Taking(_, _, bindings, _)) = &mut s.tools_ahead {
         bindings.insert((map, worker_layer, worker_instance), (live_layer, live_instance));
     }
 }
@@ -1123,7 +1142,7 @@ pub(super) fn replayed_layer_matches(
     live_layer: u32,
     live_instance: u64,
 ) -> bool {
-    let Some(Ahead::Taking(_, created, bindings)) = &s.tools_ahead else { return false };
+    let Some(Ahead::Taking(_, created, bindings, _)) = &s.tools_ahead else { return false };
     if let Some(&(bound_layer, bound_instance)) = bindings.get(&(map, worker_layer, worker_instance)) {
         return bound_layer == live_layer && bound_instance == live_instance;
     }
@@ -1139,6 +1158,7 @@ pub(crate) enum Ahead {
         std::collections::VecDeque<RanAhead>,
         std::collections::HashSet<(u64, u32, u64)>,
         std::collections::HashMap<(u64, u32, u64), (u32, u64)>,
+        std::collections::HashMap<u64, u64>,
     ),
 }
 
@@ -1234,7 +1254,8 @@ pub(crate) fn taking<T>(s: &mut Session, ran: RanAheads, run: impl FnOnce(&mut S
     if ran.selection_admission.is_some() {
         s.selection_admission = ran.selection_admission;
     }
-    s.tools_ahead = Some(Ahead::Taking(ran.tools.into(), ran.created_layers, std::collections::HashMap::new()));
+    s.tools_ahead =
+        Some(Ahead::Taking(ran.tools.into(), ran.created_layers, std::collections::HashMap::new(), std::collections::HashMap::new()));
     s.files_ahead = Some(FilesAhead::Taking(ran.files.into()));
     s.grids_ahead = Some(crate::image_grid::Ahead::taking(ran.grids));
     s.zones_ahead = Some(super::imagery::ZonesAhead::Taking(ran.zones.into()));
@@ -1324,7 +1345,7 @@ fn read_batch_file(s: &mut Session, path: &std::path::Path) -> Result<(Dataset, 
 /// The next tool run ahead, if it is this one on the same inputs: its result, the streamed rows
 /// it read whole and how long it took. Any other drops the rest, which came after it.
 fn take_ahead(s: &mut Session, pin: &crate::policy::ToolPin, params: &Value) -> Option<Box<ToolAhead>> {
-    let Some(Ahead::Taking(ran, _, _)) = &mut s.tools_ahead else {
+    let Some(Ahead::Taking(ran, _, _, _)) = &mut s.tools_ahead else {
         crate::image_grid::invalidate_script_grids(s);
         return None;
     };

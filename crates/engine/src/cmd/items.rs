@@ -1439,10 +1439,11 @@ fn task_mut<'a>(s: &'a mut Session, p: &Value) -> Result<&'a mut Task, String> {
 const TASK_AHEAD: &str = "task.run";
 
 /// Prepared `layer.addSql` step results carried from `prepare_task` to `run_task_steps`,
-/// bound to the task name and ordered by task step index (#4846).
+/// bound to the task name and selected step definitions, ordered by task step index (#4846).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct PreparedTaskSql {
     pub(crate) task_name: String,
+    pub(crate) selected_steps: Vec<(usize, TaskStep)>,
     pub(crate) steps: std::collections::VecDeque<(usize, super::layer::PreparedSql)>,
 }
 
@@ -1460,17 +1461,17 @@ fn selected_task_steps(s: &Session, p: &Value) -> Result<(Task, Vec<(usize, Task
     Ok((t, steps))
 }
 
-/// Collects the task name and preparable `layer.addSql` steps for a trusted native `task.run`,
-/// stopping before any non-`layer.addSql` step that reaches outside the project (e.g. writing a
-/// file a later query might read), or an invalid/nested task step (#4846).
+/// Collects the task name, selected steps snapshot, and preparable `layer.addSql` steps for a
+/// trusted native `task.run`, stopping before any non-`layer.addSql` step that reaches outside
+/// the project (e.g. writing a file a later query might read), or an invalid/nested task step (#4846).
 #[cfg(not(target_arch = "wasm32"))]
-fn preparable_task_sql(s: &Session, p: &Value) -> Option<(String, Vec<(usize, super::layer::SqlSpec)>)> {
+fn preparable_task_sql(s: &Session, p: &Value) -> Option<(String, Vec<(usize, TaskStep)>, Vec<(usize, super::layer::SqlSpec)>)> {
     let (t, steps) = selected_task_steps(s, p).ok()?;
     if !s.item_trusted("task", &t.name) {
         return None;
     }
     let mut specs = Vec::new();
-    for (i, st) in steps {
+    for &(i, ref st) in &steps {
         if st.command.starts_with("task.") || s.registry.get(&st.command).is_none() {
             break;
         }
@@ -1484,7 +1485,7 @@ fn preparable_task_sql(s: &Session, p: &Value) -> Option<(String, Vec<(usize, su
             break;
         }
     }
-    (!specs.is_empty()).then_some((t.name, specs))
+    (!specs.is_empty()).then_some((t.name, steps, specs))
 }
 
 /// Whether `task.run` with `p` prepares background `layer.addSql` work on the desktop (#4846).
@@ -1501,11 +1502,12 @@ fn prepare_task(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> R
     if !ctx.native {
         return Ok(super::reads::Preparation::default());
     }
-    let Some((task_name, specs)) = preparable_task_sql(s, p) else {
+    let Some((task_name, selected_steps, specs)) = preparable_task_sql(s, p) else {
         return Ok(super::reads::Preparation::default());
     };
     let work = super::reads::ahead("Run Task", TASK_AHEAD.into(), move || PreparedTaskSql {
         task_name,
+        selected_steps,
         steps: super::workflows::prepare_sql_steps(specs),
     });
     Ok(Some(work).into())
@@ -1545,7 +1547,7 @@ fn run_task_steps(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     let (had_prepared, mut prepared_sql) = match super::reads::take::<PreparedTaskSql>(s, TASK_AHEAD) {
         Some(ready) => {
-            if !ready.task_name.eq_ignore_ascii_case(&t.name) {
+            if !ready.task_name.eq_ignore_ascii_case(&t.name) || ready.selected_steps != steps {
                 return Err("the task changed since it was prepared: run it again".into());
             }
             (true, ready.steps)

@@ -4662,10 +4662,14 @@ impl RouteInput {
         #[cfg(not(target_arch = "wasm32"))]
         let layer_identity =
             layer_identity || super::gp::replayed_layer_matches(s, self.map, self.layer_id, self.instance, now.layer_id, now.instance);
+        #[cfg(not(target_arch = "wasm32"))]
+        let map_identity = super::gp::replayed_map_matches(s, self.map, now.map);
+        #[cfg(target_arch = "wasm32")]
+        let map_identity = self.map == now.map;
         #[cfg(target_arch = "wasm32")]
         let _ = s;
         self.opened == now.opened
-            && self.map == now.map
+            && map_identity
             && layer_identity
             && self.source_name == now.source_name
             && self.out_name == now.out_name
