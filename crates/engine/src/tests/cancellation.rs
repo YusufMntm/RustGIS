@@ -854,6 +854,29 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         run_case(&session, "lidarGrid", &json!({"input":"Cloud","cellSize":1,"radius":1}), Kind::Tool);
     }
 
+    // SQL queries run DuckDB off the window thread directly, in tasks, and in scripts (#4846).
+    // First-check coverage always runs (Cancel stops before launching duckdb); the boundary sweep
+    // runs whenever DuckDB is installed.
+    if !boundaries || rustgis_data::source::duckdb::test_runs().unwrap() {
+        let sql_p = json!({"sql": "SELECT ST_Point(1, 2) AS geom, 1 AS id", "name": "SqlPoint", "stream": false});
+        read(&s, "layer.addSql", &sql_p);
+        let mut sql_task = Session::new(s.project.clone());
+        sql_task
+            .run(
+                "task.new",
+                &json!({
+                    "name": "SqlCancelTask",
+                    "steps": [
+                        {"title": "Query", "command": "layer.addSql", "params": sql_p},
+                        {"title": "Rename", "command": "layer.rename", "params": {"layer": "SqlPoint", "name": "SqlRenamed"}}
+                    ]
+                }),
+            )
+            .unwrap();
+        read(&sql_task, "task.run", &json!({"task": "SqlCancelTask"}));
+        read(&s, "script.run", &json!({"script": format!("layer.addSql {sql_p}")}));
+    }
+
     // Reads made ahead that aren't run here, and why.
     let exempt = [(
         "layer.addDatabase",
@@ -1036,6 +1059,7 @@ fn session(fixture: &Session) -> Session {
     s.symbology_clipboard = fixture.symbology_clipboard.clone();
     s.set_packages_folder(fixture.packages_folder.clone());
     s.active_layer = fixture.active_layer;
+    s.trusted_tasks = fixture.trusted_tasks.clone();
     for name in ["Cities before", "Cities", "Cities redo"] {
         let id = s.map().layers.iter().find(|l| l.name.starts_with("Cities")).unwrap().id;
         s.run("layer.rename", &json!({"layer": id, "name": name})).unwrap();

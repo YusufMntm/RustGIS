@@ -203,6 +203,18 @@ pub fn with_isolated_passwords<T>(read: impl FnOnce() -> T) -> T {
     read()
 }
 
+/// Runs `work` on this thread with `password` supplied for `dsn`, without adding it to the
+/// session's global password cache: a background `layer.addSql` read uses the command's password
+/// while leaving global session state unchanged until the command lands (#4846).
+pub fn with_given_password<T>(dsn: &str, password: &str, work: impl FnOnce() -> T) -> T {
+    let mut scoped: Passwords = with_passwords(|all| {
+        all.iter().map(|(k, e)| (k.clone(), Entry { password: e.password.clone(), connection_id: e.connection_id.clone() })).collect()
+    });
+    scoped.insert(dsn.to_string(), Entry { password: Secret::new(password), connection_id: None });
+    let _restore = PasswordScope(Some(std::sync::Arc::new(std::sync::Mutex::new(scoped)))).enter();
+    work()
+}
+
 fn with_passwords<T>(use_cache: impl FnOnce(&mut Passwords) -> T) -> T {
     match ISOLATED_PASSWORDS.with(|cache| cache.borrow().clone()) {
         Some(isolated) => use_cache(&mut isolated.lock().unwrap_or_else(|e| e.into_inner())),
@@ -1003,8 +1015,10 @@ fn run_kept_in(dir: &Path, q: &Query<'_>, confined: bool, selected: Option<Famil
     let from = format!("query({})", literal(sql));
 
     // The result's columns, from DuckDB binding the query (not running it).
+    crate::progress::check()?;
     let described =
         fetch(dir, &prelude, q.database, &format!("SELECT column_name, column_type FROM (DESCRIBE FROM {from})"), QUERY_TIMEOUT)?;
+    crate::progress::check()?;
     let columns: Vec<Column> = described
         .as_array()
         .into_iter()
@@ -1115,7 +1129,8 @@ fn run_kept_in(dir: &Path, q: &Query<'_>, confined: bool, selected: Option<Famil
         }
     }
     // The parts take their final names; the families not in the result are removed with their
-    // guards.
+    // guards. Check Cancel before publishing so a cancelled run leaves no files behind (#4846).
+    crate::progress::check()?;
     for p in &out.parts {
         let from = tmp(p.family);
         std::fs::rename(&from, &p.path)?;

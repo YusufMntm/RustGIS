@@ -207,7 +207,7 @@ impl Session {
         // Zooms without params (the ribbon's Full Extent and Zoom To Layer), label commands, and
         // Paste Symbology with null params read as `{}`; other reads still need an object.
         let null_as_empty = crate::cmd::shown::COMMANDS.contains(&command)
-            || matches!(command, "labels.convert" | "labels.report" | "layer.pasteSymbology");
+            || matches!(command, "labels.convert" | "labels.report" | "layer.pasteSymbology" | "task.run");
         let mut params = if null_as_empty && params.is_null() {
             Default::default()
         } else {

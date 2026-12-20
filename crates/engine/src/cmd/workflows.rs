@@ -1943,6 +1943,18 @@ const SCRIPT_AHEAD: &str = "script.run";
 /// line that may reach outside the session ([`runs_on_a_copy`]): from there the run here runs
 /// them as it always has. What it says and how it ends are the run here's to say.
 pub(crate) fn ahead_on_copy(s: &Session, command: &'static str, p: &Value) -> super::reads::ReadWork {
+    ahead_on_copy_with_sql(s, command, p, Vec::new())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Like [`ahead_on_copy`], also preparing `trailing_sql` (`layer.addSql` lines appearing past the
+/// script's copy-ahead prefix and before any external-file step, #4846).
+fn ahead_on_copy_with_sql(
+    s: &Session,
+    command: &'static str,
+    p: &Value,
+    trailing_sql: Vec<(usize, super::layer::SqlSpec)>,
+) -> super::reads::ReadWork {
     let name = if command == SCRIPT_AHEAD { "Run Script" } else { "Run Model" };
     let (project, trusted) = (s.project.clone(), s.trusted_models.clone());
     let readers = s.undo_memory.readers();
@@ -1992,14 +2004,57 @@ pub(crate) fn ahead_on_copy(s: &Session, command: &'static str, p: &Value) -> su
         let _ = copy.run(command, &p);
         let mut ran = super::gp::ran_ahead(&mut copy);
         ran.retained = Some(retained);
+        if !trailing_sql.is_empty() {
+            ran.sql_steps = prepare_sql_steps(trailing_sql);
+        }
         ran
     })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Prepares a native script's replayable prefix. Grid queries and table writes must fit within it;
-/// otherwise refuse before any line runs, so neither header reads nor table edits reach the UI thread.
-/// Restricted callers keep their existing authority and dispatch those operations individually.
+/// Runs prepared `layer.addSql` steps sequentially on a worker thread, checking Cancel between
+/// steps and advancing progress when multiple queries are queued (#4846).
+pub(crate) fn prepare_sql_steps(
+    specs: Vec<(usize, super::layer::SqlSpec)>,
+) -> std::collections::VecDeque<(usize, super::layer::PreparedSql)> {
+    let total = if specs.len() > 1 { specs.len() } else { 0 };
+    rustgis_data::progress::begin(total);
+    let mut done = std::collections::VecDeque::with_capacity(specs.len());
+    for (idx, spec) in specs {
+        if rustgis_data::progress::check().is_err() {
+            break;
+        }
+        done.push_back((idx, super::layer::run_sql_spec(spec)));
+        if total > 0 && rustgis_data::progress::step(1).is_err() {
+            break;
+        }
+    }
+    done
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Collects `layer.addSql` lines past the script's copy-ahead prefix (`lines[from..]`), stopping
+/// before any non-`layer.addSql` command that reaches outside the project (e.g. an export that a
+/// later query could read from, #4846).
+fn trailing_script_sql(s: &Session, lines: &[(usize, String, Value)], from: usize) -> Vec<(usize, super::layer::SqlSpec)> {
+    let mut specs = Vec::new();
+    for (line, id, params) in lines.iter().skip(from) {
+        if id == "layer.addSql" {
+            if let Some(spec) = super::layer::sql_spec_from_params(params) {
+                specs.push((*line, spec));
+            }
+        } else if super::items::touches_files(s, id, params) {
+            break;
+        }
+    }
+    specs
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Prepares a native script's replayable prefix and any trailing `layer.addSql` queries. Grid
+/// queries and table writes must fit within the copy-ahead prefix; otherwise refuse before any
+/// line runs, so neither header reads nor table edits reach the UI thread. Restricted callers keep
+/// their existing authority and dispatch those operations individually (#4846).
 pub(crate) fn script_ahead(s: &Session, p: &Value, native: bool) -> Result<Option<super::reads::ReadWork>, String> {
     let Some(script) = ps(p, "script") else { return Ok(None) };
     let Ok(lines) = script_commands(script) else { return Ok(None) };
@@ -2012,8 +2067,20 @@ pub(crate) fn script_ahead(s: &Session, p: &Value, native: bool) -> Result<Optio
         }
         check_prepared_prefix(s, &lines)?;
     }
-    let Some((_, id, params)) = lines.first() else { return Ok(None) };
-    Ok((native && runs_on_a_copy(s, id, params)).then(|| ahead_on_copy(s, SCRIPT_AHEAD, p)))
+    if !native || lines.is_empty() {
+        return Ok(None);
+    }
+    let prefix_end = lines.iter().position(|(_, id, params)| !runs_on_a_copy(s, id, params)).unwrap_or(lines.len());
+    let trailing = trailing_script_sql(s, &lines, prefix_end);
+    if prefix_end > 0 {
+        Ok(Some(ahead_on_copy_with_sql(s, SCRIPT_AHEAD, p, trailing)))
+    } else if !trailing.is_empty() {
+        Ok(Some(super::reads::ahead("Run Script", SCRIPT_AHEAD.into(), move || {
+            super::gp::RanAheads::from_sql_steps(prepare_sql_steps(trailing))
+        })))
+    } else {
+        Ok(None)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2057,6 +2124,10 @@ fn check_prepared_prefix(s: &Session, lines: &[(usize, String, Value)]) -> Resul
 fn runs_on_a_copy(s: &Session, id: &str, params: &Value) -> bool {
     if super::edit::table_edit_in_background(id).is_some() {
         return params.get("table").is_some_and(|t| !t.is_null()) && params.get("layer").is_none_or(Value::is_null);
+    }
+    // SQL pane results (`"ran"`) live on the live session, not on a copy (#4846).
+    if id == "layer.addSql" && params.get("ran").is_some_and(|v| !v.is_null()) {
+        return false;
     }
     match super::spec(id).map(|spec| spec.on_a_copy).unwrap_or(OnACopy::No) {
         OnACopy::No => false,
@@ -2326,6 +2397,11 @@ fn run_script_here(s: &mut Session, p: &Value, prepared: bool, asked: bool) -> C
         #[cfg(not(target_arch = "wasm32"))]
         let r = if super::edit::table_edit_in_background(&id).is_some() && params.get("table").is_some_and(|t| !t.is_null()) {
             super::edit::script_table(s, &id, &params, prepared, invoke)
+        } else if id == "layer.addSql"
+            && let Some(sql_ready) = super::gp::take_script_sql(s, n)
+        {
+            let key = sql_ready.key();
+            super::reads::taking(s, &key, sql_ready, invoke)
         } else {
             invoke(s)
         };

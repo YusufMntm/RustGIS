@@ -143,6 +143,21 @@ fn message(app: &RustGisApp, ui: &mut Ui) {
     }
 }
 
+/// Updates the Tasks pane after a background single-step `task.run` lands or is cancelled (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn task_step_ran(app: &mut RustGisApp, step: usize, landed: crate::Landed) {
+    app.map.invalidate();
+    match landed {
+        crate::Landed::Ran(Ok(_)) => {
+            app.ws.task_step = step + 1;
+            app.ws.message = Some((crate::i18n::fmt("Step {n} done", &[("n", &(step + 1).to_string())]), false));
+        }
+        crate::Landed::Ran(Err(e)) | crate::Landed::NotRun(e) => {
+            app.ws.message = Some((e, true));
+        }
+    }
+}
+
 fn run(app: &mut RustGisApp, id: &str, p: Value) -> Option<Value> {
     match app.run(id, p) {
         Ok(v) => {
@@ -307,12 +322,24 @@ pub fn tasks(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                             let said = crate::showme::start(app, st);
                             app.ws.message = Some((said, false));
                         }
-                        if ui.small_button(tl!("Run")).on_hover_text(tl!("Do the step for me")).clicked()
-                            && run(app, "task.run", json!({"task": name, "step": i})).is_some()
-                        {
-                            app.ws.task_step = i + 1;
-                            app.ws.message = Some((crate::i18n::fmt("Step {n} done", &[("n", &(i + 1).to_string())]), false));
-                            app.map.invalidate();
+                        if ui.small_button(tl!("Run")).on_hover_text(tl!("Do the step for me")).clicked() {
+                            let step_params = json!({"task": name, "step": i});
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let background =
+                                app.reads_off_frame && rustgis_engine::cmd::items::task_reads_ahead(&app.session, &step_params);
+                            #[cfg(target_arch = "wasm32")]
+                            let background = false;
+                            if background {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                {
+                                    app.ws.message = Some((tl!("Running…").to_string(), false));
+                                    let _ = crate::readjob::run_task_step(app, step_params, i);
+                                }
+                            } else if run(app, "task.run", step_params).is_some() {
+                                app.ws.task_step = i + 1;
+                                app.ws.message = Some((crate::i18n::fmt("Step {n} done", &[("n", &(i + 1).to_string())]), false));
+                                app.map.invalidate();
+                            }
                         }
                     }
                 });

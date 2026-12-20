@@ -1194,6 +1194,33 @@ pub(crate) struct RanAheads {
     /// Selection effects and inner reads keep the parent admission through live replay.
     pub(crate) selection_admission: Option<(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)>,
     grids: Vec<crate::image_grid::Prepared>,
+    /// Trailing `layer.addSql` queries prepared past the script's copy-ahead prefix (#4846).
+    pub(crate) sql_steps: std::collections::VecDeque<(usize, super::layer::PreparedSql)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RanAheads {
+    /// Builds a script-ahead payload holding only prepared `layer.addSql` queries (when no
+    /// copy-ahead prefix ran before them, #4846).
+    pub(crate) fn from_sql_steps(sql_steps: std::collections::VecDeque<(usize, super::layer::PreparedSql)>) -> Self {
+        Self {
+            tools: Vec::new(),
+            created_layers: std::collections::HashSet::new(),
+            files: Vec::new(),
+            zones: Vec::new(),
+            points: Vec::new(),
+            retained: None,
+            selection_admission: None,
+            grids: Vec::new(),
+            sql_steps,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Pops the prepared `layer.addSql` result recorded for script `line`, if it is next (#4846).
+pub(crate) fn take_script_sql(s: &mut Session, line: usize) -> Option<super::layer::PreparedSql> {
+    s.sql_ahead.front().is_some_and(|(n, _)| *n == line).then(|| s.sql_ahead.pop_front().map(|(_, p)| p)).flatten()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1212,11 +1239,13 @@ pub(crate) fn taking<T>(s: &mut Session, ran: RanAheads, run: impl FnOnce(&mut S
     s.grids_ahead = Some(crate::image_grid::Ahead::taking(ran.grids));
     s.zones_ahead = Some(super::imagery::ZonesAhead::Taking(ran.zones.into()));
     s.points_ahead = Some(super::imagery::PointsAhead::Taking(ran.points.into()));
+    s.sql_ahead = ran.sql_steps;
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(s)));
     s.tools_ahead = None;
     s.files_ahead = None;
     s.zones_ahead = None;
     s.points_ahead = None;
+    s.sql_ahead.clear();
     s.selection_admission = previous_admission;
     s.grids_ahead = None;
     r.unwrap_or_else(|p| std::panic::resume_unwind(p))
@@ -1257,7 +1286,17 @@ pub(crate) fn ran_ahead(s: &mut Session) -> RanAheads {
         Some(crate::image_grid::Ahead::Recording(read)) => read,
         _ => Vec::new(),
     };
-    RanAheads { tools, created_layers, files, zones, points, grids, retained: None, selection_admission: s.selection_admission.clone() }
+    RanAheads {
+        tools,
+        created_layers,
+        files,
+        zones,
+        points,
+        grids,
+        retained: None,
+        selection_admission: s.selection_admission.clone(),
+        sql_steps: std::collections::VecDeque::new(),
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
