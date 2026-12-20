@@ -375,28 +375,101 @@ fn a_named_hidden_layer_emits_a_notice() {
 }
 
 #[test]
-fn render_notices_keep_obstacles_repel_and_grid_step_but_drop_other_styling() {
+fn render_notices_keep_layout_losses_but_drop_glyphs_time_and_styling() {
     use rustgis_data::loss::{LossCode, Note};
     let said = rustgis_render::ShadowsSaid {
         notices: vec![
             Note::loss(LossCode::ApproximatedLabelRepel, "crowded labels fell back"),
-            Note::plain("Roads: 5 points, lines or polygons in view aren't kept off by labels"),
+            Note::loss(LossCode::ApproximatedGrouping, "points were left ungrouped"),
+            Note::loss(LossCode::DroppedGlyph, "a label character was left out"),
+            Note::loss(LossCode::ApproximatedLabelObstacles, "Roads: 5 points, lines or polygons in view aren't kept off by labels"),
+            Note::loss(LossCode::ApproximatedLabelObstacles, "1 more kind(s) of approximated.label-obstacles loss"),
             Note::loss(LossCode::ChangedGridStep, "grid step widened"),
+            Note::loss(LossCode::AssumedTimeZone, "graphic text used UTC"),
+            Note::loss(LossCode::ApproximatedLevels, "symbol levels were approximated"),
+            Note::loss(LossCode::ApproximatedPolygonsInverted, "polygons were drawn filled"),
+            Note::loss(LossCode::ApproximatedMergedFeatures, "features were drawn apart"),
+            Note::loss(LossCode::ApproximatedTextHatch, "hatched text was drawn filled"),
+            Note::loss(LossCode::DroppedEffect, "a shadow was left out"),
+            Note::loss(LossCode::DroppedCopyright, "some attribution was left out"),
             Note::plain("Roads: dashed lines drawn solid"),
         ],
-        keys: vec![
-            "approximated\0repel_bounded".into(),
-            "approximated\0Roads\0obstacles".into(),
-            "approximated\0\0graticule step widened false ".into(),
-            "approximated\0Roads\0dashes".into(),
-        ],
+        keys: [
+            "repel_bounded",
+            "Roads\0grouping",
+            "\0layer\0Roads\0missing-glyphs",
+            "Roads\0obstacles",
+            "\0more-losses\0approximated.label-obstacles",
+            "\0graticule step widened false ",
+            "\0clock in UTC",
+            "Roads\0levels memory",
+            "Roads\0inverted past memory",
+            "Roads\0merged past memory",
+            "\0text hatch filled",
+            "Roads\0shadow",
+            "\0credits left out of a frame",
+            "Roads\0dashes",
+        ]
+        .into_iter()
+        .map(rustgis_render::notice_key)
+        .collect(),
         ..Default::default()
     };
     let kept = crate::cmd::label_report::label_notices(said);
-    assert_eq!(kept.len(), 3, "{kept:?}");
-    assert!(kept[0].loss == Some(LossCode::ApproximatedLabelRepel) && kept[0].text.starts_with("The labels: "));
-    assert!(kept[1].loss.is_none() && kept[1].text.contains("aren't kept off by labels") && kept[1].text.starts_with("The labels: "));
-    assert!(kept[2].loss == Some(LossCode::ChangedGridStep) && kept[2].text.starts_with("The labels: "));
+    let codes: Vec<_> = kept.iter().map(|note| note.loss).collect();
+    assert_eq!(
+        codes,
+        [
+            Some(LossCode::ApproximatedLabelRepel),
+            Some(LossCode::ApproximatedGrouping),
+            Some(LossCode::ApproximatedLabelObstacles),
+            Some(LossCode::ApproximatedLabelObstacles),
+            Some(LossCode::ChangedGridStep),
+        ],
+        "{kept:?}"
+    );
+    assert!(kept.iter().all(|note| note.text.starts_with("The labels: ")), "{kept:?}");
+    assert!(kept[2].text.contains("aren't kept off by labels"), "{kept:?}");
+    assert!(kept[3].text.contains("approximated.label-obstacles"), "{kept:?}");
+}
+
+#[test]
+fn label_report_emits_label_dropped_glyph_on_view_and_frame_without_marker_false_positives() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_map::symbology::{Glyph, Marker, Renderer, Symbol};
+
+    let mut s = towns();
+    // Give the layer a character marker with an unavailable glyph, while its label text is clean.
+    let id = s.map().layers[0].id;
+    let mut sym = Symbol::default_for(rustgis_data::GeometryType::Point, 0);
+    sym.marker = Marker::Char(Glyph::new('\u{10fffe}', ""));
+    s.map_mut().layer_mut(id).unwrap().renderer = Renderer::Single(sym);
+    let frame = framed(&mut s, 500_000.0);
+
+    // Clean labels emit no DroppedGlyph in either view or frame target despite missing marker glyph.
+    let mark = s.notice_mark();
+    s.run("labels.report", &json!({})).unwrap();
+    assert!(s.notices_since(mark).iter().all(|n| n.loss() != Some(LossCode::DroppedGlyph)), "{:?}", s.notices_since(mark));
+    let mark = s.notice_mark();
+    s.run("labels.report", &json!({"layout": "Page", "frame": frame})).unwrap();
+    assert!(s.notices_since(mark).iter().all(|n| n.loss() != Some(LossCode::DroppedGlyph)), "{:?}", s.notices_since(mark));
+
+    // A missing glyph in the label text emits DroppedGlyph in BOTH view and frame targets (#4992).
+    s.map_mut().layer_mut(id).unwrap().dataset.features.set_value(0, 0, rustgis_data::Value::Text("A\u{10fffe}".into()));
+    let mark = s.notice_mark();
+    s.run("labels.report", &json!({})).unwrap();
+    let view_said = s.notices_since(mark);
+    assert!(
+        view_said.iter().any(|n| n.loss() == Some(LossCode::DroppedGlyph) && n.text.contains("U+10FFFE")),
+        "view target must emit DroppedGlyph for missing label glyph: {view_said:?}"
+    );
+    let mark = s.notice_mark();
+    s.run("labels.report", &json!({"layout": "Page", "frame": frame})).unwrap();
+    let frame_said = s.notices_since(mark);
+    assert!(
+        frame_said.iter().any(|n| n.loss() == Some(LossCode::DroppedGlyph) && n.text.contains("U+10FFFE")),
+        "frame target must emit DroppedGlyph for missing label glyph: {frame_said:?}"
+    );
 }
 
 #[test]

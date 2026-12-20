@@ -1337,6 +1337,7 @@
           "graticule-mgrs",
           "graticule-on-top",
           "graticule-color",
+          "snapping-modes",
           "raster-shared-files",
           "ascii-grid-crs",
           "geotiff-crs",
@@ -1436,6 +1437,7 @@
           "fill-levels",
           "line-arrows",
           "tile-resampling",
+          "tile-mask",
           "layout-page-color",
           "layout-day-first-date",
           "layout-publication-language",
@@ -1460,6 +1462,7 @@
           "heat-map",
           "raster-relief-preset",
           "raster-scaled",
+          "scan-exif",
           "point-clusters",
           "features-merged",
           "polygons-inverted",
@@ -1474,7 +1477,8 @@
           "keyframe-turn",
           "shaded-relief-z-scaling",
           "empty-group-order",
-          "table-definition-query"
+          "table-definition-query",
+          "shaded-relief-tones"
         ],
         "type": "string"
       },
@@ -1565,6 +1569,7 @@
     "graticule-mgrs",
     "graticule-on-top",
     "graticule-color",
+    "snapping-modes",
     "raster-shared-files",
     "ascii-grid-crs",
     "geotiff-crs",
@@ -1664,6 +1669,7 @@
     "fill-levels",
     "line-arrows",
     "tile-resampling",
+    "tile-mask",
     "layout-page-color",
     "layout-day-first-date",
     "layout-publication-language",
@@ -1688,6 +1694,7 @@
     "heat-map",
     "raster-relief-preset",
     "raster-scaled",
+    "scan-exif",
     "point-clusters",
     "features-merged",
     "polygons-inverted",
@@ -1702,7 +1709,8 @@
     "keyframe-turn",
     "shaded-relief-z-scaling",
     "empty-group-order",
-    "table-definition-query"
+    "table-definition-query",
+    "shaded-relief-tones"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

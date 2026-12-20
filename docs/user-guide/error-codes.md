@@ -169,11 +169,29 @@ The operation works on the selected features or rows, and none are selected.
 
 **What to do:** Select the features or rows to work on, for example with Select by Attributes or by clicking them on the map, then run it again.
 
+### `error.network-timeout` { #error.network-timeout }
+
+A network request reached its time limit before it finished.
+
+**What to do:** Check the connection and that the service is available, then retry. If the request is large, ask for less data.
+
+### `error.network-unreachable` { #error.network-unreachable }
+
+The request could not connect to or communicate with the remote service.
+
+**What to do:** Check the address, the connection and that the service is available, then retry. If a secure connection was refused because of its certificate, retrying won't help: check the certificate and the computer's date and time.
+
 ### `error.field-not-found` { #error.field-not-found }
 
 The requested field is not in the resolved layer or standalone table.
 
 **What to do:** Check the field name in the target data. Choose an existing field or add it before retrying.
+
+### `error.row-not-found` { #error.row-not-found }
+
+The requested row number is not present in the resolved layer or standalone table.
+
+**What to do:** Open the target's current rows and choose an existing row. Command row numbers start at 0 and can change after deletion or reload.
 
 ### `error.unsupported-package` { #error.unsupported-package }
 
@@ -205,6 +223,12 @@ A required external program or its launch dependency could not be found when sta
 
 **What to do:** Check that the external program used by this operation and its runtime dependencies are installed. Check its configured program folder and PATH, then retry.
 
+### `error.program-launch-denied` { #error.program-launch-denied }
+
+The operating system refused to start a required external program.
+
+**What to do:** Check execution permissions and security settings for the program, its folder and runtime dependencies. Check the configured program folder and PATH, or reinstall the program, then retry.
+
 ### `error.approval-required` { #error.approval-required }
 
 This operation needs your approval, but this call cannot ask for or use it.
@@ -216,3 +240,9 @@ This operation needs your approval, but this call cannot ask for or use it.
 This caller or imported item is not permitted to perform this operation.
 
 **What to do:** Follow the diagnostic's guidance for the caller or imported item. Use a permitted caller or recreate the imported steps as instructed; approval does not remove every restriction.
+
+### `error.operation-cancelled` { #error.operation-cancelled }
+
+The operation was stopped at the caller's request.
+
+**What to do:** Run the operation again when you are ready.

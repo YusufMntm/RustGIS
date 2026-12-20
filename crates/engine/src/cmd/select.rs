@@ -15,6 +15,12 @@ use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 #[path = "select_info.rs"]
 mod info;
 
+/// Whether an Identify WMS Layer call reads a polygon layer, its tile layer's mask (#2530), so
+/// its inputs name a layer.
+pub(crate) fn feature_info_reads_mask(map: &rustgis_map::Map, p: &Value) -> bool {
+    info::mask_read(map, p).is_some()
+}
+
 pub fn commands() -> Vec<C> {
     let mut commands = vec![
         C::new("select.byAttributes", "Select By Attributes", "Home › Selection", by_attributes).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -96,7 +102,7 @@ pub fn commands() -> Vec<C> {
             ds.crs_block = l.dataset.crs_block.clone();
             for r in &l.selection {
                 if let Some(f) = l.dataset.features.row(*r) {
-                    ds.push(f.geometry().cloned(), f.values().cloned().collect());
+                    ds.push(f.geometry().cloned(), f.values().map(|v| v.to_value()).collect());
                 }
             }
             let nid = super::layer::add_dataset(s, ds);
@@ -632,7 +638,7 @@ fn say_streamed_searched(s: &mut Session) {
 
 /// A layer read in place that holds only part of its features: its name, how many it holds and,
 /// when known, how many it has. `None` for a layer read whole or in full for the view.
-fn partly_read(l: &rustgis_map::Layer) -> Option<(String, u64, Option<u64>)> {
+pub(super) fn partly_read(l: &rustgis_map::Layer) -> Option<(String, u64, Option<u64>)> {
     let src = l.source.as_ref()?;
     let read = l.dataset.features.len() as u64;
     let total = src.exact_count();
@@ -674,6 +680,51 @@ fn say_streamed_covered(s: &mut Session, id: u32, what: Covered) {
         ),
         (Covered::Switched, None) => NoticeText::format(
             "{layer}: {read} features read for the view were switched; its total isn't known, so there may be more: Load All Features (layer.loadAll) to switch them all",
+            [("layer", layer), ("read", read)],
+        ),
+    };
+    s.notify_text(text, false);
+}
+
+/// What looked at the features of a layer read in place ([`say_streamed_checked`]).
+#[derive(Clone, Copy)]
+pub(super) enum Checked {
+    /// A domain's count of the values outside it.
+    Domain,
+    /// Data Engineering, or Exploratory Analysis without a definition query.
+    Analysis,
+    /// Exploratory Analysis when a definition query filters the layer.
+    FilteredAnalysis,
+}
+
+/// Says that a check or an analysis of layer `id`'s values looked only at the features read for the
+/// view (#4940); nothing for a layer read whole or in full.
+pub(super) fn say_streamed_checked(s: &mut Session, id: u32, what: Checked) {
+    let Some((layer, read, total)) = s.map().layer(id).and_then(partly_read) else { return };
+    let (layer, read) = (layer.into(), read.to_string().into());
+    let text = match (what, total) {
+        (Checked::Domain, Some(total)) => NoticeText::format(
+            "{layer}: only {read} of its {total} features read for the view were checked: Load All Features (layer.loadAll) to check them all",
+            [("layer", layer), ("read", read), ("total", total.to_string().into())],
+        ),
+        (Checked::Domain, None) => NoticeText::format(
+            "{layer}: {read} features read for the view were checked; its total isn't known, so there may be more: Load All Features (layer.loadAll) to check them all",
+            [("layer", layer), ("read", read)],
+        ),
+        (Checked::Analysis, Some(total)) => NoticeText::format(
+            "{layer}: only {read} of its {total} features read for the view were analyzed: Load All Features (layer.loadAll) to analyze them all",
+            [("layer", layer), ("read", read), ("total", total.to_string().into())],
+        ),
+        (Checked::Analysis, None) => NoticeText::format(
+            "{layer}: {read} features read for the view were analyzed; its total isn't known, so there may be more: Load All Features (layer.loadAll) to analyze them all",
+            [("layer", layer), ("read", read)],
+        ),
+        (Checked::FilteredAnalysis, Some(total)) => NoticeText::format(
+            "{layer}: only {read} of its {total} features read for the view were considered: Load All Features (layer.loadAll) to analyze all features the definition query keeps",
+            [("layer", layer), ("read", read), ("total", total.to_string().into())],
+        ),
+        (Checked::FilteredAnalysis, None) => NoticeText::format(
+            "{layer}: {read} features read for the view were considered; its total isn't known, so there may be more: Load All Features (layer.loadAll) to analyze all features the definition query keeps",
             [("layer", layer), ("read", read)],
         ),
     };
@@ -729,17 +780,31 @@ fn at_point(s: &mut Session, p: &Value) -> CmdResult {
 const MAX_IDENTIFIED: usize = 100;
 
 fn identify_inputs(s: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
-    if ps(p, "mode").and_then(PopupMode::from_code).unwrap_or(s.map().popup_mode) == PopupMode::None {
+    let mode = ps(p, "mode").and_then(PopupMode::from_code).unwrap_or(s.map().popup_mode);
+    if mode == PopupMode::None {
         return Ok(super::Inputs::layers(std::iter::empty()));
     }
     let point = Coord::new(f(p, "lon").ok_or("lon is required")?, f(p, "lat").ok_or("lat is required")?);
     let map = s.map();
-    Ok(super::Inputs::layers(
-        map.layers
+    let mut read: Vec<&rustgis_map::Layer> =
+        map.layers.iter().filter(|l| map.draws_at(l, s.scale()) && (!l.is_raster() || super::raster::covers_point(l, point))).collect();
+    // And the polygon layers masking the askable WMS tile layers, read for whether the point is
+    // inside their masks, so a WMS layer outside its mask isn't asked (#2530).
+    if mode != PopupMode::Selectable {
+        let picked = mode == PopupMode::SelectedInContents;
+        let masks = map
+            .tiles
             .iter()
-            .filter(|l| map.draws_at(l, s.scale()) && (!l.is_raster() || super::raster::covers_point(l, point)))
-            .map(|l| (map, l)),
-    ))
+            .filter(|t| info::askable(t, picked))
+            .filter_map(|t| map.mask_polygon_layer(t.mask.as_deref()?))
+            .filter_map(|i| map.layers.get(i));
+        for mask in masks {
+            if !read.iter().any(|l| l.id == mask.id) {
+                read.push(mask);
+            }
+        }
+    }
+    Ok(super::Inputs::layers(read.into_iter().map(|l| (map, l))))
 }
 
 fn identify(s: &mut Session, p: &Value) -> CmdResult {
@@ -820,6 +885,12 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
         Some(pt) => s.map_mut().hits_at(pt, tol, scale, keep, first_layer, MAX_IDENTIFIED),
         None => Vec::new(),
     };
+    // A tile layer picked in the Layers pane is the one Selected in Layers asks (no map layer is
+    // active then, so none of theirs was found).
+    let picked = if mode == PopupMode::SelectedInContents { s.selected_tile() } else { None };
+    let web = matches!(mode, PopupMode::Topmost | PopupMode::Visible) || picked.is_some();
+    // A WMS layer whose mask leaves the point out draws nothing there: it isn't asked (#2530).
+    let outside = if web { info::outside_masks(s, lon, lat, picked) } else { Vec::new() };
     let map = s.map();
     // Features and the vector tile layers' features (tiles are never selectable), in the drawing
     // order of all the map's layers (#808), a higher depth priority on top as drawn: topmost takes
@@ -838,10 +909,6 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
         let pixels = super::raster::pixels_at(s, lon, lat, keep, first_layer);
         ranked.extend(pixels.into_iter().map(|(i, v)| (place(rustgis_map::Drawn::Layer(i)), v)));
     }
-    // A tile layer picked in the Layers pane is the one Selected in Layers asks (no map layer is
-    // active then, so none of theirs was found).
-    let picked = if mode == PopupMode::SelectedInContents { s.selected_tile() } else { None };
-    let web = matches!(mode, PopupMode::Topmost | PopupMode::Visible) || picked.is_some();
     let mut tile_notices = Vec::new();
     if web {
         // Topmost reads only those drawn over the feature found, up to the first with any.
@@ -863,13 +930,21 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
     // all the map's layers, as all were before #808, isn't asked over what they found).
     let over_top =
         |i: usize| map.tiles.get(i).is_some_and(|t| t.over.is_some()) && top.is_some_and(|top| place(rustgis_map::Drawn::Tile(i)) < top);
-    let asks = if web && (!first_layer || results.is_empty() || info::topmost(s, lon, lat).is_some_and(over_top)) {
-        info::requests(s, lon, lat, first_layer, picked)
+    let asks = if web && (!first_layer || results.is_empty() || info::topmost(s, lon, lat, &outside).is_some_and(over_top)) {
+        info::requests(s, lon, lat, first_layer, picked, &outside)
     } else {
         Vec::new()
     };
     // Said whichever layer is reported: a WMS layer whose request reaches past it is never asked.
-    let refused = if web { info::refused(s, lon, lat, picked) } else { None };
+    let refused = if web { info::refused(s, lon, lat, picked, &outside) } else { None };
+    // Topmost tries the WMS layers drawn there from the top down to the one asked, each when it
+    // is drawn over what was found or nothing was: only those were left out by their masks.
+    let mut told = outside.clone();
+    if first_layer {
+        let asked = if asks.is_empty() { None } else { info::topmost(s, lon, lat, &outside) };
+        let under = asked.map_or(usize::MAX, |i| place(rustgis_map::Drawn::Tile(i)));
+        told.retain(|(i, ..)| (results.is_empty() || over_top(*i)) && place(rustgis_map::Drawn::Tile(*i)) < under);
+    }
     let mut raster_notices = if matches!(mode, PopupMode::Topmost | PopupMode::Visible) {
         super::raster::extent_unknown_notices(s, keep, |i| !first_layer || place(rustgis_map::Drawn::Layer(i)) < top.unwrap_or(usize::MAX))
     } else {
@@ -917,6 +992,10 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
     })();
     // A WMS layer whose request reaches past it isn't asked, and says so.
     if let Some(notice) = refused {
+        s.notify(notice, false);
+    }
+    // Nor is one whose mask leaves the point out.
+    if let Some(notice) = info::outside_notice(&told) {
         s.notify(notice, false);
     }
     for notice in raster_notices {

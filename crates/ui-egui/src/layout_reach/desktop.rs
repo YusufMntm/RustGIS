@@ -153,6 +153,27 @@ fn surfaces() -> Vec<Surface> {
         let context = "original workspace details ".repeat(100);
         app.session.notify(format!("[error.memory-budget-exceeded] {TOAST}\n\n{context}"), true);
     }));
+    // A command's own failure: what it left, and its fix (Select By Attributes…) beside Show in Messages.
+    all.push(
+        Surface::new("failed command toast with its fix", vec![], |a, _| a.map.toasts.iter().any(|toast| toast.failed.is_some())).then(
+            |app, _| {
+                let _ = app.run("select.zoomTo", json!({}));
+            },
+        ),
+    );
+    all.push(
+        Surface::new("Messages, History with a failed command's entry open", vec![("ui.pane.diagnosticLog", Value::Null)], |a, _| {
+            a.ui.right == Some(RightPane::DiagnosticLog)
+                && a.ui.messages_tab == Some(crate::diagnosticlog::Tab::History)
+                && a.session.diagnostics.records().iter().any(|r| r.failed.is_some())
+        })
+        .then(|app, _| {
+            let _ = app.run("select.zoomTo", json!({}));
+            app.map.toasts.clear();
+            app.ui.messages_tab = Some(crate::diagnosticlog::Tab::History);
+            app.ui.history_focus = app.session.notices.iter().rev().find(|n| n.failed().is_some()).and_then(|n| n.record());
+        }),
+    );
     all.push(
         Surface::new("Messages, History tab", vec![("ui.pane.diagnosticLog", Value::Null)], |a, _| {
             a.ui.right == Some(RightPane::DiagnosticLog) && a.ui.messages_tab == Some(crate::diagnosticlog::Tab::History)
@@ -172,6 +193,19 @@ fn surfaces() -> Vec<Surface> {
             source.path = Some("missing.geojson".into());
             source.error = Some("File is missing".into());
             layer.source = Some(source);
+        }),
+    );
+    // A layer Check Geometry flagged, its features listed with their own buttons and pager.
+    all.push(
+        Surface::new("Messages, Needs attention tab with invalid geometry listed", vec![("ui.pane.diagnosticLog", Value::Null)], |a, _| {
+            a.ui.right == Some(RightPane::DiagnosticLog)
+                && a.ui.messages_tab == Some(crate::diagnosticlog::Tab::NeedsAttention)
+                && rustgis_engine::attention::geometry::rows(&a.session.project, &a.session.geometry_checks, a.session.opened).count() == 1
+        })
+        .then(|app, _| {
+            app.ui.messages_tab = Some(crate::diagnosticlog::Tab::NeedsAttention);
+            let layer = crate::diagnosticlog::flag_invalid_parcels(app, 25);
+            app.ui.resolved_attention.geometry_open.insert(layer);
         }),
     );
     for tab in ["general", "source", "display", "query", "time"] {
@@ -335,6 +369,24 @@ fn surfaces() -> Vec<Surface> {
     all.push(Surface::new("recovery result", vec![], |app, _| app.autosave.replay_summary.is_some()).then(|app, _| {
         app.autosave.replay_summary = Some("Changes before “Add Feature” are back. Do that step and any after it again.".into());
     }));
+    all.push(Surface::new("confirm georeference", vec![], |app, _| app.workflow.georef_asking()).then(|app, _| {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let mut add = |name: &str| {
+            let Ok(r) = Raster::new(name, 2, 2, vec![vec![0.0; 4]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32") else {
+                return None;
+            };
+            Some(app.session.map_mut().add_raster(name, rustgis_engine::map::RasterLayer::from_path(r, "x.tif")))
+        };
+        let (Some(a), Some(b)) = (add("scan A"), add("scan B")) else { return };
+        let _ = app.run_ui("ui.georeference", &json!({"layer": a}));
+        app.workflow.georef.push((true, ["1".into(), "2".into(), "3".into(), "4".into()]));
+        let _ = app.run_ui("ui.georeference", &json!({"layer": b}));
+        // Switch away from Contents and close Workflows behind the modal so layout_reach checks
+        // the modal itself without trying to right-click layer rows blocked by the modal backdrop.
+        app.ui.left = Some(LeftPane::Sources);
+        app.ui.right = None;
+    }));
     all.push(Surface::new("assistant offer", vec![("ui.pane.assistant", Value::Null)], |a, _| {
         a.ui.right == Some(RightPane::Assistant) && a.connect.detected.as_ref().is_some_and(|names| !names.is_empty())
     }));
@@ -406,7 +458,7 @@ fn harness() -> Harness<'static> {
     let mut h: Harness = egui_kittest::Harness::builder().with_size(SIZES[0]).with_step_dt(0.25).build_ui_state(
         |ui, app: &mut RustGisApp| {
             let ctx = ui.ctx().clone();
-            for toast in app.map.toasts.iter_mut().filter(|toast| toast.text == TOAST) {
+            for toast in app.map.toasts.iter_mut().filter(|toast| toast.text == TOAST || toast.failed.is_some()) {
                 toast.at = ctx.input(|i| i.time);
             }
             app.logic(&ctx);

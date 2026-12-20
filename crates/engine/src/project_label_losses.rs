@@ -394,7 +394,7 @@ struct Offline {
 }
 
 #[derive(Deserialize)]
-struct File {
+pub(super) struct File {
     maps: Vec<Map>,
     #[serde(default)]
     offline_areas: Vec<Offline>,
@@ -721,6 +721,10 @@ fn count<'a>(
         }
     }
     let dropped = moves.saturating_sub(retained_moves);
+    // What reading changed or cleared, said as `changed.repaired` (#4599): settings adjusted or
+    // that didn't read, and entries and classes it couldn't use (invalid or repeated, counted with
+    // moved labels past the cap, as `dropped` doesn't tell them apart). What it cuts, or leaves out
+    // past a limit on its own, goes in `coded` with its own code.
     let mut messages = Vec::new();
     if dropped > 0 {
         messages.push(format!("{name}: {dropped} invalid, duplicate or excess moved-label entry/setting(s) ignored while opening {what}"));
@@ -768,8 +772,10 @@ fn count<'a>(
     if guides > 0 {
         messages.push(format!("{name}: {guides} label guide setting(s) that didn't read dropped while opening {what}"));
     }
+    // Not a loss: settings left unchecked, said as a plain notice.
+    let mut unchecked = Vec::new();
     if listed > 0 {
-        messages.push(format!(
+        unchecked.push(format!(
             "{name}: {listed} label class(es) written as a list, their settings past the name not checked for what reading them changed while opening {what}"
         ));
     }
@@ -860,18 +866,20 @@ fn count<'a>(
         ));
     }
     if classes.cut > 0 {
-        messages.push(format!(
+        let text = format!(
             "{name}: {} label class name(s) longer than {} characters cut to that length while opening {what}",
             classes.cut,
             rustgis_map::symbology::MAX_LABEL_CLASS_NAME
-        ));
+        );
+        coded.push((ReadPart::Labels, ReadNotice::loss(LossCode::ChangedCut, text.into())));
     }
     if classes.excess > 0 {
-        messages.push(format!(
+        let text = format!(
             "{name}: {} label class(es) past the {} a layer holds dropped while opening {what}",
             classes.excess,
             rustgis_map::symbology::MAX_LABEL_CLASSES
-        ));
+        );
+        coded.push((ReadPart::Labels, ReadNotice::loss(LossCode::DroppedOverLimit, text.into())));
     }
     if classes.unnamed_or_repeated > 0 {
         messages.push(format!(
@@ -879,8 +887,10 @@ fn count<'a>(
             classes.unnamed_or_repeated
         ));
     }
-    let mut messages: Vec<(ReadPart, ReadNotice)> = messages.into_iter().map(|m| (ReadPart::Labels, ReadNotice::from(m))).collect();
+    let mut messages: Vec<(ReadPart, ReadNotice)> =
+        messages.into_iter().map(|m| (ReadPart::Labels, ReadNotice::loss(LossCode::ChangedRepaired, m.into()))).collect();
     messages.extend(coded);
+    messages.extend(unchecked.into_iter().map(|m| (ReadPart::Labels, ReadNotice::from(m))));
     let mut found = Vec::new();
     diagram_messages(diagrams, &name, what, &mut found);
     messages.extend(found.into_iter().map(|m| (ReadPart::Diagrams, ReadNotice::from(m))));
@@ -1155,14 +1165,9 @@ fn diagram_messages(d: rustgis_map::diagram::DiagramAudit, name: &str, what: &st
     }
 }
 
-/// Compare raw record counts with retained state, including offline snapshots; one notice per kind.
-pub(super) fn notices_for_maps(
-    text: &str,
-    project: &Project,
-    maps_only: bool,
-    styles_only: bool,
-) -> Result<Vec<(ReadPart, ReadNotice)>, String> {
-    let file: File = serde_json::from_str(text).map_err(|e| format!("could not read project label settings: {e}"))?;
+/// Compare the raw label records of `file` (the maps as the project file holds them) with retained
+/// state, including offline snapshots; one notice per kind.
+pub(super) fn notices_for_file(file: File, project: &Project, maps_only: bool, styles_only: bool) -> Vec<(ReadPart, ReadNotice)> {
     if styles_only {
         // Import Styles takes the feature layers' labels alone, not `styles` or offline snapshots;
         // it does take their guides, so a guide the map can't follow is still said.
@@ -1181,7 +1186,7 @@ pub(super) fn notices_for_maps(
                 .map(move |l| (m.layers.as_slice(), l))
         });
         notices.extend(as_notices(unfollowed_guides_of(labelled)));
-        return Ok(notices);
+        return notices;
     }
     if maps_only {
         let pairs = file
@@ -1194,7 +1199,7 @@ pub(super) fn notices_for_maps(
         notices.extend(as_notices(refused_reference_scales(file.maps.iter().take(project.maps.len()).flat_map(|m| &m.layers))));
         notices.extend(as_notices(hidden(project.maps.iter().flat_map(|m| &m.layers))));
         notices.extend(as_notices(unfollowed_guides(project.maps.iter())));
-        return Ok(notices);
+        return notices;
     }
     let pairs = file
         .maps
@@ -1210,7 +1215,7 @@ pub(super) fn notices_for_maps(
     // Offline snapshots say so when `offline.open` opens them as maps.
     notices.extend(as_notices(hidden(project.maps.iter().flat_map(|m| &m.layers))));
     notices.extend(as_notices(unfollowed_guides(project.maps.iter())));
-    Ok(notices)
+    notices
 }
 
 /// The same audit for a map file read on its own; unreadable label settings give no notice

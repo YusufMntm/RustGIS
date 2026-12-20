@@ -1281,6 +1281,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         None => (0.3 * fw.min(fh)).clamp(18.0, 45.0),
     };
     let mut locator_cut = None;
+    let mut locator_losses: Vec<rustgis_data::loss::Note> = Vec::new();
     let globe_locator = match locators.contains(&Locator::Globe) {
         false => None,
         true => {
@@ -1315,12 +1316,13 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             // so the project keeps a sketch of the layers for it, not a second full copy of them.
             let tolerance_m = globe * 1e-4;
             // What Simplify left alone or changed beyond simplifying in what the sketch keeps (a
-            // latitude past a pole taken as the pole, a polygon left as it was): said in the
-            // warnings, one per kind (#1811).
+            // latitude past a pole taken as the pole, a polygon left as it was, a valid polygon made
+            // invalid, #4520): said in the warnings, one per kind (#1811).
             let notes = std::cell::Cell::new(rustgis_analysis::SimplifyNotes::default());
             // On the locator, sub-tolerance rings keep their outline rather than becoming triangles.
             let sketch = |g: &rustgis_data::Geometry| {
                 let (mut simple, mut said) = rustgis_analysis::simplify_geometry(g, tolerance_m);
+                let mut restored = false;
                 if let (rustgis_data::Geometry::Polygon(original), rustgis_data::Geometry::Polygon(reduced)) = (g, &mut simple) {
                     for (original, reduced) in original.iter().flatten().zip(reduced.iter_mut().flatten()) {
                         let mut extent = Extent::EMPTY;
@@ -1337,8 +1339,14 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                             // The ring as it was: its vertices past a pole stay where they were.
                             said.past_pole = said.past_pole.saturating_sub(rustgis_analysis::past_pole(original.iter()));
                             *reduced = original.clone();
+                            restored = true;
                         }
                     }
+                }
+                // What it keeps is counted again for validity (#4520): a ring put back may undo a
+                // problem, or meet a simplified one.
+                if restored {
+                    said.recount_invalid(g, &simple);
                 }
                 match &simple {
                     rustgis_data::Geometry::Polygon(polys) if polys.iter().flatten().all(|ring| ring.len() >= 4) => {
@@ -1379,7 +1387,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     // Sized once: the layer keeps these rows, so no spare capacity is left behind.
                     let mut features = rustgis_data::Features::from(Vec::with_capacity(lonlat.features.len()));
                     for f in lonlat.features.rows() {
-                        features.push_parts(f.id(), f.geometry().map(sketch), f.values().cloned().collect());
+                        features.push_parts(f.id(), f.geometry().map(sketch), f.values().map(|v| v.to_value()).collect());
                     }
                     layer.dataset.features = features;
                     layer.touch_geometry();
@@ -1389,7 +1397,15 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 })
                 .collect::<Result<_, String>>()?;
             // All but reaching beyond 85.05°, which any world map does (`without_polar`).
-            warnings.extend(notes.get().without_polar().messages("the globe locator, simplifying its polygons"));
+            // Route coded losses through `Session::say` alone (not `warnings` too) so `--strict`,
+            // Python, MCP and desktop see each loss once with its code (#4520).
+            for note in notes.get().without_polar().notes("the globe locator, simplifying its polygons") {
+                if note.loss.is_some() {
+                    locator_losses.push(note);
+                } else {
+                    warnings.push(note.text);
+                }
+            }
             let name = m.name.clone();
             match orphan.and_then(|i| s.project.maps.get_mut(i)) {
                 Some(old) => {
@@ -1595,7 +1611,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     if let Some(known) = sizes.filter(|_| column.is_none() && content_h > 0.0) {
         let need = |room: (f64, f64)| known.iter().position(|size| whole(*size).0 <= room.0 && whole(*size).1 <= room.1);
         let flat = s.map().flat();
-        let at = flat.forward_checked(center).filter(|_| !plane.is_empty());
+        let at = flat.forward_checked_unnoted(center).filter(|_| !plane.is_empty());
         if let Some(at) = at.filter(|_| coverage.as_ref().is_some_and(|c| need(free_room(c)).is_none())) {
             let (centred, asked_scale) = (center, scale);
             let ground_at = s.map().plane_ground_per_unit(at);
@@ -1732,7 +1748,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                         continue;
                     }
                     let (cx, cy) = (at.x - dx / mm, at.y + dy / mm);
-                    let there = if still { Some(centred) } else { flat.inverse(Coord::new(cx, cy)) };
+                    let there = if still { Some(centred) } else { flat.inverse_unnoted(Coord::new(cx, cy)) };
                     let Some(there) = there else { continue };
                     // A frame is drawn at its own centre's ground scale, which a move changes where
                     // the projection stretches (Web Mercator's, with the latitude; a conic's, a
@@ -2431,6 +2447,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     for cut in [name_cut, locator_cut].into_iter().flatten() {
         s.notify(cut, false);
     }
+    for note in locator_losses {
+        s.say(note);
+    }
     if mosaic {
         for said in panel_ignored_keys(p) {
             s.warn(said);
@@ -2654,14 +2673,16 @@ pub(in crate::cmd::layout) fn graticule_crosses(
 ) -> bool {
     const N: usize = 8;
     let flat = s.map().flat();
-    let Some(at) = flat.forward_checked(center) else { return true };
+    let Some(at) = flat.forward_checked_unnoted(center) else { return true };
     let paper_mm_per_unit = 1000.0 * s.map().plane_ground_per_unit(at) * s.map().body().ratio() / scale;
     let (mut lon, mut lat) = ((f64::INFINITY, f64::NEG_INFINITY), (f64::INFINITY, f64::NEG_INFINITY));
     for i in 0..=N {
         for j in 0..=N {
             let x = under.0 + under.2 * i as f64 / N as f64 - fw / 2.0;
             let y = under.1 + under.3 * j as f64 / N as f64 - fh / 2.0;
-            let Some(ll) = flat.inverse(Coord::new(at.x + x / paper_mm_per_unit, at.y - y / paper_mm_per_unit)) else { return true };
+            let Some(ll) = flat.inverse_unnoted(Coord::new(at.x + x / paper_mm_per_unit, at.y - y / paper_mm_per_unit)) else {
+                return true;
+            };
             (lon, lat) = ((lon.0.min(ll.x), lon.1.max(ll.x)), (lat.0.min(ll.y), lat.1.max(ll.y)));
         }
     }

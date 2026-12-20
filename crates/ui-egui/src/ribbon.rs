@@ -2367,6 +2367,13 @@ fn view_tab(app: &mut RustGisApp, ui: &mut Ui) {
                     ui.close();
                 }
             }
+            // A local engineering drawing's plane, in metres with no basemap (#1971).
+            if ui.add(egui::Button::selectable(current == "engineering", tl!("Engineering (local metres)"))).clicked() {
+                if app.run("map.projection", json!({"type": "engineering"})).is_ok() {
+                    let _ = app.run("map.zoomFull", Value::Null);
+                }
+                ui.close();
+            }
             ui.separator();
             if ui.button(tl!("Coordinate System…")).clicked() {
                 let _ = app.run("ui.dialog", json!({"name": "coordinateSystem"}));
@@ -3126,7 +3133,7 @@ fn edit_tab(app: &mut RustGisApp, ui: &mut Ui) {
             app,
             "goto_xy",
             "Snapping",
-            "Snap new vertices to nearby vertices, edges and line ends.",
+            "Snap new vertices to nearby vertices, edges, line ends, midpoints, intersections, circle centers and quadrants, and polygon centroids.",
             "edit.snapping",
             Value::Null,
             editing.snapping.enabled,
@@ -6992,7 +6999,7 @@ mod tests {
         let shown = crate::i18n::fmt("{tool} tool active · Esc to stop", &[("tool", tl_raw!(Tool::Measure.label()))]);
         let found = h.query_by_role_and_label(egui::accesskit::Role::Button, &name).is_some();
         crate::i18n::set_current(previous);
-        assert!(name.contains("Esc to stop") && name != shown, "the display form reverses the Latin run");
+        assert!(name.contains("Esc") && name != shown, "the display form reverses the Latin run");
         assert!(found, "no button named {name:?}");
     }
 

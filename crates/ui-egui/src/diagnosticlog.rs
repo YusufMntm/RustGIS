@@ -4,11 +4,17 @@ use std::collections::HashMap;
 
 use egui::{RichText, Ui};
 use rustgis_engine::Session;
+use rustgis_engine::analysis::findings::Scope;
+use rustgis_engine::attention::geometry::{FeatureAction, GeometryAction, GeometryAttention, Now, Status};
 use rustgis_engine::attention::{self, SourceAction};
+use rustgis_engine::data::cmd_error::{Failed, Outcome};
 use rustgis_engine::data::diagnostics::{Filter, NetworkKind, Record, Severity};
 use rustgis_engine::data::error::ErrorCode;
 use rustgis_engine::data::loss::LossKind;
-use serde_json::json;
+use rustgis_engine::data::subject::Subject;
+use rustgis_engine::map::graphics::count as thousands;
+use rustgis_engine::render::rustgis_tiles::cache::LARGE_FILE_HINT;
+use serde_json::{Value, json};
 
 use crate::{RustGisApp, theme::Tokens};
 
@@ -30,7 +36,28 @@ enum SourceState {
 pub(crate) struct Resolved {
     project: u64,
     by_layer: HashMap<u64, SourceState>,
+    /// The geometry rows whose features are listed, by their layer's live identity.
+    pub(crate) geometry_open: std::collections::HashSet<u64>,
+    /// The page of flagged features each geometry row shows, by its layer's live identity.
+    geometry_offset: HashMap<u64, usize>,
+    /// The page last listed, kept while its row and layer are as they were: listing remakes each
+    /// feature's detail by checking its geometry again, too much to do every frame.
+    geometry_pages: HashMap<u64, ListedPage>,
 }
+
+/// A page of a geometry row's features, as listed for a check of a layer's geometry.
+struct ListedPage {
+    generation: u64,
+    offset: usize,
+    replacement: u64,
+    /// The layer's rows as listed: any change to a row, its id or its geometry gives them another
+    /// identity (saving to a database gives new features their ids without touching geometry).
+    rows: std::sync::Weak<rustgis_engine::data::Table>,
+    page: attention::geometry::FeaturePage,
+}
+
+/// The flagged features a geometry row lists at a time.
+const GEOMETRY_PAGE: usize = 20;
 
 impl Resolved {
     /// Called by the status bar even with the pane closed. The count comes from current state,
@@ -40,6 +67,9 @@ impl Resolved {
         if self.project != session.opened {
             self.project = session.opened;
             self.by_layer.clear();
+            self.geometry_open.clear();
+            self.geometry_offset.clear();
+            self.geometry_pages.clear();
         }
         let mut open = 0;
         for layer in session.project.maps.iter().flat_map(|map| &map.layers) {
@@ -65,7 +95,8 @@ impl Resolved {
                 };
             }
         }
-        open
+        // Geometry rows count whether open or needing a recheck (decision 18).
+        open + attention::geometry::rows(&session.project, &session.geometry_checks, session.opened).count()
     }
 }
 
@@ -73,7 +104,7 @@ fn tab_label(count: usize) -> String {
     crate::i18n::fmt("Needs attention ({count})", &[("count", &count.to_string())])
 }
 
-/// The status-bar badge's words for `count` rows.
+/// The status-bar badge's words for `count` rows, and the phone's.
 pub(crate) fn badge_label(count: usize) -> String {
     if count == 1 {
         tl!("1 needs attention").to_string()
@@ -83,7 +114,7 @@ pub(crate) fn badge_label(count: usize) -> String {
 }
 
 pub(crate) fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
-    let count = attention::sources(&app.session.project).count();
+    let count = attention::count(&app.session);
     // First opened with nothing to attend to, the pane shows what it has: History.
     let tab = app.ui.messages_tab.get_or_insert(if count > 0 { Tab::NeedsAttention } else { Tab::History });
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 4)).show(ui, |ui| {
@@ -95,16 +126,72 @@ pub(crate) fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let tab = *tab;
     ui.separator();
     match tab {
-        Tab::NeedsAttention => needs_attention(app, ui, t, count),
+        Tab::NeedsAttention => needs_attention(app, ui, t, count, None),
         Tab::History => history(app, ui, t),
     }
 }
 
-fn needs_attention(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, count: usize) {
+/// The Needs attention list for a shell's own sheet (the phone's), every control at least
+/// `finger` points on a side: the same rows and actions as the pane's, less what opens a pane
+/// the shell doesn't have (Repair Geometry's form is in the Tools pane).
+pub(crate) fn sheet(app: &mut RustGisApp, ui: &mut Ui, finger: f32) {
+    let t = Tokens::get(ui.ctx());
+    let count = app.ui.resolved_attention.observe(&app.session);
+    needs_attention(app, ui, &t, count, Some(finger));
+}
+
+/// A row's button at the pane's size (`small`, as a listed feature's are), or at least `finger`
+/// on a side in a shell for fingers, where nothing is small.
+fn row_button(label: &'static str, small: bool, finger: Option<f32>) -> egui::Button<'static> {
+    match finger {
+        Some(finger) => egui::Button::new(label).min_size(egui::vec2(finger, finger)),
+        None if small => egui::Button::new(label).small(),
+        None => egui::Button::new(label),
+    }
+}
+
+/// What to do, leading into the row's buttons, with Learn more opening `guide` beside it in the
+/// pane. For a finger the words stand alone, and Learn more goes with the row's buttons.
+fn advice(ui: &mut Ui, t: &Tokens, action: &str, guide: &str, finger: Option<f32>, open_url: &mut Option<String>) {
+    let words = RichText::new(crate::i18n::t(action)).color(t.text_dim);
+    if finger.is_some() {
+        ui.label(words);
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(words);
+        // Kept whole: it moves to the next line rather than breaking in two.
+        ui.scope(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            if learn_more(ui, guide, None) {
+                *open_url = Some(guide.to_string());
+            }
+        });
+    });
+}
+
+/// Learn more: a link in the pane, a button for a finger.
+fn learn_more(ui: &mut Ui, guide: &str, finger: Option<f32>) -> bool {
+    let response = match finger {
+        Some(_) => ui.add(row_button(tl!("Learn more"), false, finger)),
+        None => ui.link(tl!("Learn more")),
+    };
+    response.on_hover_text(guide).clicked()
+}
+
+/// The rows, with `finger` the size of a finger's target when a shell for fingers draws them.
+fn needs_attention(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, count: usize, finger: Option<f32>) {
     use crate::i18n::fmt;
+    if let Some(finger) = finger {
+        // Collapsing headers (Details, Show features) take a finger's height from this, and
+        // targets stand apart.
+        ui.spacing_mut().interact_size.y = finger;
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+    }
 
     let project = &app.session.project;
     let mut selected = None;
+    let mut geometry_clicked = None;
     let mut open_url = None;
     egui::ScrollArea::vertical().id_salt("attention_rows").auto_shrink([false, false]).show(ui, |ui| {
         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
@@ -126,27 +213,21 @@ fn needs_attention(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, count: usize) 
                     }
                     // What to do leads into the buttons: the cause's code says it more specifically
                     // than the kind does. Learn more opens the guide entry for that advice.
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(crate::i18n::t(diagnostic.action)).color(t.text_dim));
-                        // Kept whole: it moves to the next line rather than breaking in two.
-                        ui.scope(|ui| {
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                            if ui.link(tl!("Learn more")).on_hover_text(&diagnostic.guide).clicked() {
-                                open_url = Some(diagnostic.guide.clone());
-                            }
-                        });
-                    });
+                    advice(ui, t, diagnostic.action, &diagnostic.guide, finger, &mut open_url);
                     ui.horizontal_wrapped(|ui| {
                         for action in row.actions() {
                             let response = match action {
                                 SourceAction::Locate(_) => ui
-                                    .add_enabled(!cfg!(target_arch = "wasm32"), egui::Button::new(tl!("Repair Data Source…")))
+                                    .add_enabled(!cfg!(target_arch = "wasm32"), row_button(tl!("Repair Data Source…"), false, finger))
                                     .on_disabled_hover_text(tl!("Add the file again with Add Data in the browser.")),
-                                SourceAction::Select(_) => ui.button(tl!("Select layer")),
+                                SourceAction::Select(_) => ui.add(row_button(tl!("Select layer"), false, finger)),
                             };
                             if response.clicked() {
                                 selected = Some((row.map.instance_id(), row.map.name.clone(), action));
                             }
+                        }
+                        if finger.is_some() && learn_more(ui, &diagnostic.guide, finger) {
+                            open_url = Some(diagnostic.guide.clone());
                         }
                     });
                     // Details holds only exact text: the code, the full path and the system's words.
@@ -164,11 +245,23 @@ fn needs_attention(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, count: usize) 
                 });
                 ui.separator();
             }
+            for row in attention::geometry::rows(project, &app.session.geometry_checks, app.session.opened) {
+                ui.push_id(("geometry", row.map.instance_id(), row.layer.instance_id()), |ui| {
+                    if let Some(clicked) = geometry_row(ui, t, project, &row, &mut app.ui.resolved_attention, &mut open_url, finger) {
+                        geometry_clicked = Some((row.map.instance_id(), row.map.name.clone(), row.layer.instance_id(), clicked));
+                    }
+                });
+                ui.separator();
+            }
+            let checks = &app.session.geometry_checks;
             let resolved: Vec<_> = project
                 .maps
                 .iter()
                 .flat_map(|map| &map.layers)
                 .filter_map(|layer| {
+                    if checks.fixed(layer, app.session.opened) {
+                        return Some((&layer.name, tl!("Check Geometry found no invalid geometry this time.")));
+                    }
                     let cause = match app.ui.resolved_attention.by_layer.get(&layer.instance_id())? {
                         SourceState::LocationUpdated => tl!("Fixed by updating the source location."),
                         SourceState::ReadableAgain => tl!("A later read succeeded."),
@@ -191,19 +284,15 @@ fn needs_attention(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, count: usize) 
     if open_url.is_some() {
         app.ui.open_url = open_url;
     }
+    if let Some((map, name, layer, clicked)) = geometry_clicked {
+        if activate_map(app, map, &name) {
+            run_geometry_action(app, ui.ctx(), layer, clicked);
+        }
+        return;
+    }
     if let Some((map, name, action)) = selected {
-        if app.session.map().instance_id() != map {
-            // `map.activate` takes the first map of a name, and a project file can hold two: say so
-            // rather than bring the other one into view.
-            let first = app.session.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(&name)).map(|m| m.instance_id());
-            if first != Some(map) {
-                let text = crate::i18n::fmt("Two maps are named {map}. Rename one of them, then try again.", &[("map", &name)]);
-                app.session.notify(text, true);
-                return;
-            }
-            if app.run("map.activate", json!({"name": name})).is_err() {
-                return;
-            }
+        if !activate_map(app, map, &name) {
+            return;
         }
         let mut params = action.params();
         match action {
@@ -217,6 +306,402 @@ fn needs_attention(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, count: usize) 
                 let _ = app.run(action.command(), params);
             }
         }
+    }
+}
+
+/// Brings the map with live identity `map` (named `name`) into view for a row's action. False when
+/// it can't: `map.activate` takes the first map of a name, and a project file can hold two, so that
+/// is said rather than the other one brought into view.
+fn activate_map(app: &mut RustGisApp, map: u64, name: &str) -> bool {
+    if app.session.map().instance_id() == map {
+        return true;
+    }
+    let first = app.session.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(name)).map(|m| m.instance_id());
+    if first != Some(map) {
+        let text = crate::i18n::fmt("Two maps are named {map}. Rename one of them, then try again.", &[("map", name)]);
+        app.session.notify(text, true);
+        return false;
+    }
+    app.run("map.activate", json!({"name": name})).is_ok()
+}
+
+/// What was clicked on a geometry row: one of the row's actions or one of a listed feature's.
+#[derive(Clone, Debug, PartialEq)]
+enum GeometryClick {
+    Row(GeometryAction),
+    Feature(FeatureAction),
+}
+
+/// A geometry row of Needs attention: the layer, how many of its features Check Geometry
+/// flagged and of what kinds, whether it needs rechecking, its actions, and its features a page
+/// at a time. What was clicked, if anything.
+fn geometry_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    project: &rustgis_engine::Project,
+    row: &GeometryAttention,
+    state: &mut Resolved,
+    open_url: &mut Option<String>,
+    finger: Option<f32>,
+) -> Option<GeometryClick> {
+    use crate::i18n::fmt;
+    let mut clicked = None;
+    let name = &row.layer.name;
+    let heading = if project.maps.len() > 1 {
+        fmt("Invalid geometry in {layer} in {map}.", &[("layer", name), ("map", &row.map.name)])
+    } else {
+        fmt("Invalid geometry in {layer}.", &[("layer", name)])
+    };
+    // The chip keeps to one line beside the heading, which wraps in what is left.
+    let chip = (row.status == Status::NeedsRechecking).then(|| tl!("Needs rechecking"));
+    ui.horizontal_top(|ui| {
+        let chip_width = chip.map_or(0.0, |chip| {
+            let font = egui::TextStyle::Small.resolve(ui.style());
+            ui.painter().layout_no_wrap(chip.to_string(), font, t.text).size().x + 10.0 + ui.spacing().item_spacing.x
+        });
+        let width = (ui.available_width() - chip_width).max(80.0);
+        ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.add(egui::Label::new(RichText::new(heading).strong()).wrap());
+        });
+        if let Some(chip) = chip {
+            egui::Frame::NONE
+                .fill(t.amber.gamma_multiply(0.15))
+                .stroke(egui::Stroke::new(1.0, t.amber))
+                .corner_radius(3.0)
+                .inner_margin(egui::Margin::symmetric(4, 0))
+                .show(ui, |ui| ui.add(egui::Label::new(RichText::new(chip).small().strong()).extend()));
+        }
+    });
+    let count = thousands(row.count());
+    let cause = match row.partial() {
+        None if row.count() == 1 => tl!("1 feature has invalid geometry.").to_string(),
+        None => fmt("{count} features have invalid geometry.", &[("count", &count)]),
+        Some((checked, of)) => {
+            let (checked, of) = (thousands(checked), thousands(of));
+            let args = [("count", count.as_str()), ("checked", checked.as_str()), ("of", of.as_str())];
+            // The same words as the engine's cause (`GeometryAttention::cause`), for scripts.
+            let one = row.count() == 1;
+            match (row.scope(), one) {
+                (Scope::Selection, false) => fmt(
+                    "Checked only the {checked} selected of its {of} features: {count} have invalid geometry. The rest weren't checked.",
+                    &args,
+                ),
+                (Scope::Selection, true) => fmt(
+                    "Checked only the {checked} selected of its {of} features: 1 has invalid geometry. The rest weren't checked.",
+                    &args,
+                ),
+                (Scope::Query, false) => fmt(
+                    "Checked only the {checked} of its {of} features its definition query keeps: {count} have invalid geometry. The rest weren't checked.",
+                    &args,
+                ),
+                (Scope::Query, true) => fmt(
+                    "Checked only the {checked} of its {of} features its definition query keeps: 1 has invalid geometry. The rest weren't checked.",
+                    &args,
+                ),
+                (Scope::Several, false) => {
+                    fmt("Checked only {checked} of its {of} features: {count} have invalid geometry. The rest weren't checked.", &args)
+                }
+                (Scope::Several, true) => {
+                    fmt("Checked only {checked} of its {of} features: 1 has invalid geometry. The rest weren't checked.", &args)
+                }
+            }
+        }
+    };
+    ui.label(cause);
+    let problems: Vec<String> = row
+        .problems()
+        .into_iter()
+        .map(|(_, words, n)| fmt("{problem}: {count}", &[("problem", crate::i18n::t(words)), ("count", &thousands(n))]))
+        .collect();
+    ui.label(RichText::new(problems.join(" · ")).color(t.text_dim));
+    if row.status == Status::NeedsRechecking {
+        ui.label(fmt("{layer} changed after the check. Run Check Geometry again to update this.", &[("layer", name)]));
+    }
+    let guide = row.kind().doc_url();
+    advice(ui, t, row.kind().spec().action, &guide, finger, open_url);
+    ui.horizontal_wrapped(|ui| {
+        for action in row.actions() {
+            let label = match action {
+                GeometryAction::Select { .. } => tl!("Select flagged"),
+                // Its form is in the Tools pane, which a shell for fingers doesn't have.
+                GeometryAction::Repair { .. } if finger.is_some() => continue,
+                GeometryAction::Repair { .. } => tl!("Repair Geometry…"),
+                GeometryAction::CheckAgain { .. } => tl!("Check again"),
+            };
+            if ui.add(row_button(label, false, finger)).clicked() {
+                clicked = Some(GeometryClick::Row(action));
+            }
+        }
+        if finger.is_some() && learn_more(ui, &guide, finger) {
+            *open_url = Some(guide.clone());
+        }
+    });
+    let instance = row.layer.instance_id();
+    let header = fmt("Show features ({count})", &[("count", &count)]);
+    let open = state.geometry_open.contains(&instance);
+    let shown = egui::CollapsingHeader::new(header).id_salt("features").open(Some(open)).show(ui, |ui| {
+        let offset = state.geometry_offset.get(&instance).copied().unwrap_or(0).min(row.count().saturating_sub(1));
+        let (replacement, rows) = (row.layer.replacement_revision(), row.layer.dataset.features.allocation_key());
+        let fresh = state.geometry_pages.get(&instance).is_some_and(|listed| {
+            listed.generation == row.generation()
+                && listed.offset == offset
+                && listed.replacement == replacement
+                && listed.rows.ptr_eq(&rows)
+        });
+        if !fresh {
+            let page = row.features(offset, GEOMETRY_PAGE);
+            state.geometry_pages.insert(instance, ListedPage { generation: row.generation(), offset, replacement, rows, page });
+        }
+        let Some(listed) = state.geometry_pages.get(&instance) else { return };
+        let page = &listed.page;
+        // A problem's name is said by its row only when the features have more than one kind.
+        let kinds = row.problems().len();
+        // The buttons go on the feature's row while they leave its text room for a few words.
+        let buttons_width: f32 = [tl!("Zoom to"), tl!("Select")]
+            .iter()
+            .map(|label| {
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                ui.painter().layout_no_wrap(label.to_string(), font, t.text).size().x
+                    + 2.0 * ui.spacing().button_padding.x
+                    + ui.spacing().item_spacing.x
+            })
+            .sum();
+        // A finger's buttons go under the text.
+        let narrow = finger.is_some() || ui.available_width() - buttons_width < 140.0;
+        for (i, feature) in page.features.iter().enumerate() {
+            // By its place in the list: feature ids needn't be unique.
+            ui.push_id(page.offset + i, |ui| {
+                let text = feature_text(ui, t, feature, kinds > 1);
+                let mut buttons = |ui: &mut Ui| {
+                    for action in row.feature_actions(feature) {
+                        let label = match action {
+                            FeatureAction::ZoomTo { .. } => tl!("Zoom to"),
+                            FeatureAction::Select { .. } => tl!("Select"),
+                        };
+                        if ui.add(row_button(label, true, finger)).clicked() {
+                            clicked = Some(GeometryClick::Feature(action));
+                        }
+                    }
+                };
+                if narrow {
+                    ui.add(egui::Label::new(text).wrap());
+                    ui.horizontal(|ui| buttons(ui));
+                } else {
+                    // One row: the feature and what is wrong on the left, wrapping in the room the
+                    // buttons on the right leave it.
+                    ui.horizontal_top(|ui| {
+                        let width = (ui.available_width() - buttons_width - 1.0).max(0.0);
+                        ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.set_min_width(width);
+                            ui.add(egui::Label::new(text).wrap());
+                        });
+                        buttons(ui);
+                    });
+                }
+            });
+        }
+        let shown = page.features.len();
+        if row.count() > shown {
+            ui.horizontal_wrapped(|ui| {
+                let (from, to) = (thousands(offset + 1), thousands(offset + shown));
+                ui.label(fmt("{from}–{to} of {count}", &[("from", &from), ("to", &to), ("count", &count)]));
+                if ui.add_enabled(offset > 0, row_button(tl!("Previous page"), true, finger)).clicked() {
+                    state.geometry_offset.insert(instance, offset.saturating_sub(GEOMETRY_PAGE));
+                }
+                if ui.add_enabled(offset + shown < row.count(), row_button(tl!("Next page"), true, finger)).clicked() {
+                    state.geometry_offset.insert(instance, offset + GEOMETRY_PAGE);
+                }
+            });
+        }
+    });
+    if shown.header_response.clicked() {
+        if open {
+            state.geometry_open.remove(&instance);
+        } else {
+            state.geometry_open.insert(instance);
+        }
+    }
+    clicked
+}
+
+/// A listed feature's line: "Feature 11 · exterior ring of part 1 crosses itself", what is wrong
+/// with it as the check found it, and, after an edit, that it wasn't compared since. Without that
+/// description, the names of its problems: for a feature too large to describe here or not
+/// compared, and for one not at its row as checked when `kinds` (the row's
+/// features have more than one kind, so the row's summary doesn't say which this one has).
+fn feature_text(ui: &Ui, t: &Tokens, feature: &rustgis_engine::attention::geometry::FeatureRow, kinds: bool) -> egui::text::LayoutJob {
+    use crate::i18n::fmt;
+    let mut job = egui::text::LayoutJob::default();
+    let mut add = |text: RichText| text.append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::Min);
+    add(RichText::new(fmt("Feature {id}", &[("id", &feature.flagged.id.to_string())])).strong());
+    let words: Vec<&str> = feature.flagged.problems.words().map(crate::i18n::t).collect();
+    match &feature.detail {
+        Some(detail) => add(RichText::new(format!(" · {}", crate::i18n::shaped(detail)))),
+        // As checked but not described (too large to check again here, or past the page's
+        // budget): its problems' names.
+        None if kinds || feature.now != Now::NotFound => add(RichText::new(format!(" · {}", words.join("; ")))),
+        None => {}
+    }
+    let now = match feature.now {
+        Now::AsChecked => None,
+        Now::NotCompared => Some(tl!("not compared since the edit")),
+        Now::NotFound => Some(tl!("isn't at its row as checked: moved, deleted, or its id changed")),
+    };
+    if let Some(now) = now {
+        add(RichText::new(format!(" · {now}")).italics().color(t.text_dim));
+    }
+    job
+}
+
+/// Adds a layer "Parcels" of `n` polygons whose rings cross themselves and one valid square, and
+/// runs Check Geometry on it, for tests of geometry rows. Its live identity.
+#[cfg(test)]
+pub(crate) fn flag_invalid_parcels(app: &mut RustGisApp, n: usize) -> u64 {
+    use rustgis_engine::data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    use rustgis_engine::geom::Coord;
+    let ring = |points: &[(f64, f64)]| Geometry::Polygon(vec![vec![points.iter().map(|&(x, y)| Coord::new(x, y)).collect()]]);
+    let mut ds = Dataset::new("Parcels", GeometryType::Polygon, vec![Field::new("n", FieldType::Integer)]);
+    for i in 0..n {
+        let (x, y) = (-90.0 + (i % 10) as f64 * 0.01, 35.0 + (i / 10) as f64 * 0.01);
+        let bowtie = ring(&[(x, y), (x + 0.005, y + 0.005), (x + 0.005, y), (x, y + 0.005), (x, y)]);
+        ds.push(Some(bowtie), vec![V::Int(i as i64)]);
+    }
+    ds.push(Some(ring(&[(-90.2, 35.0), (-90.19, 35.0), (-90.19, 35.01), (-90.2, 35.01), (-90.2, 35.0)])), vec![V::Int(-1)]);
+    let id = rustgis_engine::cmd::layer::add_dataset(&mut app.session, ds);
+    let _ = app.run("gp.run", json!({"tool": "checkGeometry", "params": {"input": "Parcels"}}));
+    app.session.map().layer(id).map_or(0, |layer| layer.instance_id())
+}
+
+/// Runs what was clicked on a geometry row, while its layer is still the one the row was of, in
+/// the map now in view: a click lands a frame after the row was drawn.
+fn run_geometry_action(app: &mut RustGisApp, ctx: &egui::Context, layer: u64, clicked: GeometryClick) {
+    let Some(id) = app.session.map().layers.iter().find(|l| l.instance_id() == layer).map(|l| l.id) else { return };
+    match clicked {
+        GeometryClick::Row(action) => match &action {
+            GeometryAction::Select { layer } if *layer == id => {
+                crate::panes::reveal_in_filter(app, id);
+                let _ = app.run(action.command(), action.params());
+            }
+            // Its form, to choose the rule and the output before it runs.
+            GeometryAction::Repair { name } => {
+                let _ = app.run("ui.gp.open", json!({"tool": "repairGeometry", "values": {"input": name}}));
+            }
+            GeometryAction::CheckAgain { name } => {
+                // The whole layer, as the row's action says ([`GeometryAction::params`]).
+                crate::panes::run_tool_now(app, "checkGeometry", json!({"input": name, "selectedOnly": false}), ctx);
+            }
+            GeometryAction::Select { .. } => {}
+        },
+        GeometryClick::Feature(action) => {
+            let (FeatureAction::ZoomTo { layer, .. } | FeatureAction::Select { layer, .. }) = action;
+            if layer != id {
+                return;
+            }
+            if matches!(action, FeatureAction::Select { .. }) {
+                crate::panes::reveal_in_filter(app, id);
+            }
+            let _ = app.run(action.command(), action.params());
+        }
+    }
+    app.map.invalidate();
+}
+
+/// The one command that fixes a failed command in one click, as its error code says to, bound to
+/// what failed (a layer, by its id in its map): run through the ordinary dispatch, undone as that
+/// command is. A `ui.*` command opens the dialog it needs.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Fix {
+    pub(crate) label: &'static str,
+    pub(crate) command: &'static str,
+    pub(crate) params: Value,
+    /// Why it can't run here (the browser has no file to repair from), shown on the disabled button.
+    pub(crate) unavailable: Option<&'static str>,
+}
+
+/// The layer `failed` names, only while that same layer incarnation is still in `map`.
+fn failed_layer<'a>(map: &'a rustgis_engine::map::Map, failed: &Failed) -> Option<&'a rustgis_engine::map::Layer> {
+    let (Some(Subject::Layer { id }), Some(at)) = (&failed.subject, failed.map) else { return None };
+    if at != map.instance_id() {
+        return None;
+    }
+    map.layer(*id).filter(|layer| failed.layer_instance.is_none_or(|instance| layer.instance_id() == instance))
+}
+
+/// The fix for a failure with `code`, while it still applies: its layer is still in the map in view,
+/// in the state the fix is for. Only fixes that are obviously right; most codes have none (their fix
+/// is where the command was asked, or outside RustGIS).
+pub(crate) fn fix(session: &Session, code: Option<ErrorCode>, failed: &Failed) -> Option<Fix> {
+    let map = session.map();
+    let same_map = failed.map == Some(map.instance_id());
+    let layer = failed_layer(map, failed);
+    let runs = |label, command, params| Some(Fix { label, command, params, unavailable: None });
+    match code? {
+        ErrorCode::FileNotFound => {
+            let layer = layer.filter(|layer| attention::has_source_error(layer))?;
+            Some(Fix {
+                label: tl!("Repair Data Source…"),
+                command: "ui.dialog",
+                params: json!({"name": "repairSource", "layer": layer.id}),
+                unavailable: cfg!(target_arch = "wasm32").then(|| tl!("Add the file again with Add Data in the browser.")),
+            })
+        }
+        ErrorCode::LayerReadInPlace => {
+            let layer = layer.filter(|layer| layer.is_streamed())?;
+            runs(tl!("Load All Features"), "layer.loadAll", json!({"layer": layer.id}))
+        }
+        ErrorCode::FieldNotFound | ErrorCode::RowNotFound => runs(tl!("Open Attribute Table"), "table.open", json!({"layer": layer?.id})),
+        ErrorCode::NothingSelected => match &failed.subject {
+            Some(_) => {
+                // Select By Attributes identifies its input layer by name (case-insensitively), so
+                // withhold the layer-bound fix if the layer already has a selection or shares its name.
+                let layer = layer.filter(|layer| {
+                    layer.selection.is_empty()
+                        && map.layers.iter().filter(|other| other.name.eq_ignore_ascii_case(&layer.name)).count() == 1
+                })?;
+                runs(tl!("Select By Attributes…"), "ui.dialog", json!({"name": "selectByAttributes", "layer": layer.id}))
+            }
+            None if same_map && !map.layers.is_empty() && map.layers.iter().all(|layer| layer.selection.is_empty()) => {
+                runs(tl!("Select By Attributes…"), "ui.dialog", json!({"name": "selectByAttributes"}))
+            }
+            None => None,
+        },
+        ErrorCode::EditingDisabled if !map.editing.settings.enabled && same_map => {
+            runs(tl!("Turn On Editing"), "edit.enable", json!({"on": true}))
+        }
+        ErrorCode::ProjectPathRequired
+            if session.path.is_none() && failed.map.is_none_or(|at| session.project.maps.iter().any(|m| m.instance_id() == at)) =>
+        {
+            runs(tl!("Save As…"), "ui.saveAs", Value::Null)
+        }
+        _ => None,
+    }
+}
+
+/// What a failed command left, said only when it is known (Q29's third line).
+pub(crate) fn outcome_line(outcome: Outcome) -> Option<&'static str> {
+    match outcome {
+        Outcome::Unchanged => Some(tl!("Nothing was changed.")),
+        Outcome::ProjectUnchanged => Some(tl!("The project wasn't changed.")),
+        _ => None,
+    }
+}
+
+/// The first line of a failed command's message, in logical order: "Couldn't run {command} on
+/// {layer}." with the layer it was run on while that is in the map in view, else without it.
+pub(crate) fn failure_heading(session: &Session, command: &str, failed: &Failed) -> String {
+    let name = session.registry.get(command).map_or(command, |spec| crate::i18n::t_raw(spec.label));
+    match failed_layer(session.map(), failed) {
+        Some(layer) => crate::i18n::fmt_raw("Couldn't run {command} on {layer}.", &[("command", name), ("layer", &layer.name)]),
+        None => crate::i18n::fmt_raw("Couldn't run {command}.", &[("command", name)]),
+    }
+}
+
+/// The fix's button, small as the pane's other buttons are. True when it was clicked.
+pub(crate) fn fix_button(ui: &mut Ui, fix: &Fix) -> bool {
+    let button = ui.add_enabled(fix.unavailable.is_none(), egui::Button::new(fix.label).small());
+    match fix.unavailable {
+        Some(why) => button.on_disabled_hover_text(why).clicked(),
+        None => button.clicked(),
     }
 }
 
@@ -307,6 +792,7 @@ fn history(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         });
     });
     ui.separator();
+    let mut chosen = None;
     egui::ScrollArea::vertical().id_salt("diagnostic_log_entries").auto_shrink([false, false]).show(ui, |ui| {
         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
             let filter = app.ui.diagnostic_filter;
@@ -337,9 +823,15 @@ fn history(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         run_heading(ui, app, first, t);
                     }
                     for record in group {
-                        ui.push_id(record.id, |ui| {
-                            entry(ui, record, t, first.run.is_none(), &mut app.ui.open_url, &mut app.ui.history_focus);
+                        let fix =
+                            record.failed.as_ref().and_then(|failed| fix(&app.session, ErrorCode::from_message(&record.message), failed));
+                        let standalone = first.run.is_none();
+                        let ran = ui.push_id(record.id, |ui| {
+                            entry(ui, record, t, standalone, fix.as_ref(), &mut app.ui.open_url, &mut app.ui.history_focus)
                         });
+                        if ran.inner {
+                            chosen = fix;
+                        }
                     }
                 });
                 ui.add_space(4.0);
@@ -350,6 +842,10 @@ fn history(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         });
     });
     app.ui.diagnostic_snapshot = Some((generation, records));
+    if let Some(fix) = chosen {
+        // A failure of its own is said as any command's is.
+        let _ = app.run(fix.command, fix.params);
+    }
 }
 
 /// A command run's heading over the messages it said, on one line: when, the command by name and
@@ -417,9 +913,18 @@ fn severity_mark(ui: &mut Ui, severity: Severity, t: &Tokens) {
 }
 
 /// One history entry, on one line: its severity and the message's cause in plain words. The line
-/// opens to what its code means and what to do, the codes, and the message exactly as it was said
-/// with its technical details. A message no command said shows its own time (`standalone`).
-fn entry(ui: &mut Ui, record: &Record, t: &Tokens, standalone: bool, open_url: &mut Option<String>, focus: &mut Option<u64>) {
+/// opens to what a failed command left, what its code means and what to do, the button that fixes
+/// it (`fix`), the codes, and the message exactly as it was said with its technical details. A
+/// message no command said shows its own time (`standalone`). True when the fix was clicked.
+fn entry(
+    ui: &mut Ui,
+    record: &Record,
+    t: &Tokens,
+    standalone: bool,
+    fix: Option<&Fix>,
+    open_url: &mut Option<String>,
+    focus: &mut Option<u64>,
+) -> bool {
     let error_code = ErrorCode::from_message(&record.message);
     let summary = plain_cause(&record.message).map_or_else(
         || crate::i18n::shaped(record.message.split_once("\n\n").map_or(record.message.as_str(), |(first, _)| first).trim()),
@@ -445,7 +950,11 @@ fn entry(ui: &mut Ui, record: &Record, t: &Tokens, standalone: bool, open_url: &
     if clicked {
         header.toggle();
     }
+    let mut ran = false;
     header.body(|ui| {
+        if let Some(outcome) = record.failed.as_ref().and_then(|failed| outcome_line(failed.outcome)) {
+            ui.label(RichText::new(outcome).small().color(t.text_dim));
+        }
         let explanation = record
             .loss
             .map(|code| {
@@ -472,6 +981,10 @@ fn entry(ui: &mut Ui, record: &Record, t: &Tokens, standalone: bool, open_url: &
             if ui.link(RichText::new(tl!("Learn more")).small()).on_hover_text(&url).clicked() {
                 *open_url = Some(url);
             }
+            ui.add_space(4.0);
+        }
+        if let Some(fix) = fix {
+            ran = fix_button(ui, fix);
             ui.add_space(4.0);
         }
         // A loss code and what it did to the data, and where the message came from. The codes are
@@ -536,14 +1049,17 @@ fn entry(ui: &mut Ui, record: &Record, t: &Tokens, standalone: bool, open_url: &
         ui.scroll_to_rect(line.rect.expand2(egui::vec2(0.0, 28.0)), Some(egui::Align::TOP));
         *focus = None;
     }
+    ran
 }
 
 /// A message's cause in plain words, as a toast, the status bar and a History line say it: the
 /// first paragraph without its leading error code. Where that paragraph is the operating system's
 /// (`path: i/o: … (os error N)`) and the code already says it ([`ErrorCode::says_system_message`]),
 /// the code's own words and the file's name, or a context that names no file (a layer, a step)
-/// as it was said. `None` for a message without a leading code or with nothing after it, which is
-/// shown as it is. History, its Copy diagnostics and Report a Problem keep the whole message.
+/// as it was said. A network code does the same with the transport's words (`io: …`,
+/// `timeout: …`, `host not found`, …), keeping the address before them. `None` for a message
+/// without a leading code or with nothing after it, which is shown as it is. History, its Copy
+/// diagnostics and Report a Problem keep the whole message.
 /// In logical order: the caller puts it, or the message around it, in display form once.
 pub(crate) fn plain_cause(message: &str) -> Option<String> {
     let code = ErrorCode::from_message(message)?;
@@ -555,19 +1071,62 @@ pub(crate) fn plain_cause(message: &str) -> Option<String> {
     if paragraph.is_empty() {
         return None;
     }
-    let system = paragraph.find(": i/o: ").or_else(|| paragraph.starts_with("i/o: ").then_some(0));
-    let Some(at) = system.filter(|_| code.says_system_message()) else {
+    let network = matches!(code, ErrorCode::NetworkTimeout | ErrorCode::NetworkUnreachable);
+    // Where a large file goes instead isn't the transport's words: it stays, after the meaning.
+    let (said, hint) = match paragraph.strip_suffix(LARGE_FILE_HINT).and_then(|said| said.strip_suffix(' ')) {
+        Some(said) if network => (said, Some(LARGE_FILE_HINT)),
+        _ => (paragraph, None),
+    };
+    let system = if code.says_system_message() {
+        said.find(": i/o: ").or_else(|| said.starts_with("i/o: ").then_some(0))
+    } else if network {
+        transport_words(said)
+    } else {
+        None
+    };
+    let Some(at) = system else {
         return Some(paragraph.to_string());
     };
     // What the system's words are about: the last path before them, by its file name.
-    let context = paragraph.get(..at).map(str::trim).filter(|context| !context.is_empty());
+    let context = said.get(..at).map(str::trim).filter(|context| !context.is_empty());
     let file = context.and_then(file_name);
     let meaning = crate::i18n::t_raw(code.spec().meaning);
-    Some(match (code.file_cause().zip(file), context) {
+    let cause = match (code.file_cause().zip(file), context) {
         (Some((template, file)), _) => crate::i18n::fmt_raw(template, &[("file", file)]),
         (None, Some(context)) => format!("{context}: {meaning}"),
         (None, None) => meaning.to_string(),
+    };
+    Some(match hint {
+        Some(hint) => format!("{cause} {hint}"),
+        None => cause,
     })
+}
+
+/// Where the network transport's own words start in a failure's paragraph: at the start, or at the
+/// `: ` before the last of them, as a context before them (an item named `x: io: y`) may hold the
+/// same words. Words inside the transport's own (`io: timed out`) don't start them. `None` when it
+/// holds none of them, such as a TLS library's own sentence, which is then shown as it is.
+/// `host not found`, `connection failed` and `timed out` (a download's own shared wait run out) are
+/// the whole message, so they count only where they end the paragraph, not inside a name such as
+/// an item called `connection failed.scene`.
+fn transport_words(paragraph: &str) -> Option<usize> {
+    const LEADS: [&str; 3] = ["io", "timeout", "rustls"];
+    const WORDS: [&str; 6] = ["io: ", "timeout: ", "host not found", "connection failed", "timed out", "rustls: "];
+    let found = |words: &str, at: usize| words.ends_with(' ') || at + words.len() == paragraph.len();
+    if WORDS.iter().any(|words| paragraph.starts_with(words) && found(words, 0)) {
+        return Some(0);
+    }
+    // Right after a transport's lead (`…: io` before `: timed out`), the words are its own.
+    let inside = |at: usize| {
+        let before = paragraph.get(..at).unwrap_or_default();
+        LEADS.iter().any(|lead| before == *lead || before.strip_suffix(lead).is_some_and(|rest| rest.ends_with(": ")))
+    };
+    WORDS
+        .iter()
+        .filter_map(|words| {
+            paragraph.rmatch_indices(&format!(": {words}")).map(|(at, _)| at).find(|&at| found(words, at + 2) && !inside(at))
+        })
+        .max()
 }
 
 /// The name of the file that ends `context`, the text before a system message, if it surely names
@@ -616,18 +1175,73 @@ pub(crate) fn expression_cause(original: &str) -> String {
 
 pub(crate) fn expression_details(ui: &mut Ui, original: &str) {
     if ErrorCode::from_message(original).is_some() {
-        egui::CollapsingHeader::new(tl!("Technical details")).show(ui, |ui| {
-            if ui.button(tl!("Copy diagnostics")).clicked() {
-                ui.ctx().copy_text(original.to_string());
-            }
-            egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() * 0.2).min(160.0)).auto_shrink([false, true]).show(
-                ui,
-                |ui| {
-                    ui.add(egui::Label::new(crate::i18n::shaped(original)).wrap().selectable(true));
-                },
-            );
-        });
+        message_details(ui, original);
     }
+}
+
+/// An error said where it happened (a pane's or a form's error line): its cause in plain words,
+/// and, for a coded message, the whole message under Technical details. Uncoded text is shown as
+/// it is.
+pub(crate) fn error_line(ui: &mut Ui, message: &str, style: impl FnOnce(RichText) -> RichText) {
+    error_sentence(ui, message, str::to_string, style);
+}
+
+/// [`error_line`] for an error said inside a sentence, such as `Couldn't restore: {error}`: `say`
+/// puts the plain cause, or uncoded text as it is, in the sentence.
+pub(crate) fn error_sentence(ui: &mut Ui, message: &str, say: impl FnOnce(&str) -> String, style: impl FnOnce(RichText) -> RichText) {
+    match plain_cause(message) {
+        // Selectable, so the words can be copied; each message's details keep their own state.
+        Some(cause) => {
+            ui.add(egui::Label::new(style(RichText::new(crate::i18n::shaped(&say(&cause))))).selectable(true));
+            ui.push_id(("error_line", message), |ui| message_details(ui, message));
+        }
+        None => {
+            ui.add(egui::Label::new(style(RichText::new(say(message)))).selectable(true));
+        }
+    }
+}
+
+/// A sentence around an error, such as `Run failed: {error}`, that keeps the error's leading code
+/// first, for a line kept as text and shown later with [`error_line`]. `say` writes the sentence in
+/// logical order (`i18n::fmt_raw`): a coded line stays so, for [`error_line`] to find its cause and
+/// put it in display form; an uncoded one is put in display form here, as it is shown as kept.
+pub(crate) fn lead_code(message: &str, say: impl FnOnce(&str) -> String) -> String {
+    match ErrorCode::from_message(message).zip(message.split_once("] ")) {
+        Some((code, (_, body))) => code.message(say(body)),
+        None => crate::i18n::shaped(&say(message)),
+    }
+}
+
+/// Complete diagnostics remain copyable beside a bounded, optionally abbreviated primary.
+pub(crate) fn message_details(ui: &mut Ui, original: &str) {
+    message_details_inner(ui, original, false);
+}
+
+/// [`message_details`] for a diagnostic that passed through secret redaction, saying explicitly
+/// when the redactor shortened or omitted the retained text.
+pub(crate) fn redacted_message_details(ui: &mut Ui, original: &str, shortened: bool) {
+    message_details_inner(ui, original, shortened);
+}
+
+fn message_details_inner(ui: &mut Ui, original: &str, shortened: bool) {
+    egui::CollapsingHeader::new(tl!("Technical details")).show(ui, |ui| {
+        if ui.button(tl!("Copy diagnostics")).clicked() {
+            ui.ctx().copy_text(original.to_string());
+        }
+        let mut chars = original.chars();
+        let shown: String = chars.by_ref().take(16_000).collect();
+        if shortened {
+            ui.label(tl!("Details were shortened to protect secrets; Copy diagnostics copies the shortened text."));
+        } else if chars.next().is_some() {
+            ui.label(tl!("Details shortened; Copy diagnostics includes the full message."));
+        }
+        egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() * 0.2).min(160.0)).auto_shrink([false, true]).show(
+            ui,
+            |ui| {
+                ui.add(egui::Label::new(crate::i18n::shaped(&shown)).wrap().selectable(true));
+            },
+        );
+    });
 }
 
 /// The entry's time of day (UTC) for its line; [`time`] gives the date with it, on hover.
@@ -659,7 +1273,7 @@ edit.addPoint {"x":7.44,"y":46.95}"#,
             assert_eq!(super::ErrorCode::from_message(&error), Some(code), "{error}");
             let record = session.diagnostics.records().into_iter().find(|r| r.message == error).unwrap();
             let mut h = egui_kittest::Harness::new_ui(move |ui| {
-                super::entry(ui, &record, &crate::theme::Tokens::light(), false, &mut None, &mut None);
+                super::entry(ui, &record, &crate::theme::Tokens::light(), false, None, &mut None, &mut None);
             });
             h.run();
             assert!(h.query_by_label(code.spec().meaning).is_some());
@@ -675,7 +1289,7 @@ edit.addPoint {"x":7.44,"y":46.95}"#,
 
     #[test]
     fn plain_causes_name_the_file_and_nothing_else_as_one() {
-        use super::{ErrorCode, plain_cause};
+        use super::{ErrorCode, LARGE_FILE_HINT, plain_cause};
         let system = "i/o: No such file or directory (os error 2)";
         let meaning = ErrorCode::FileNotFound.spec().meaning;
         for (detail, cause) in [
@@ -693,12 +1307,84 @@ edit.addPoint {"x":7.44,"y":46.95}"#,
         ] {
             assert_eq!(plain_cause(&ErrorCode::FileNotFound.message(&detail)), Some(cause), "{detail}");
         }
+        // A network code says the transport's words in its own, keeping the address before them.
+        let unreachable = ErrorCode::NetworkUnreachable.spec().meaning;
+        let timeout = ErrorCode::NetworkTimeout.spec().meaning;
+        for (message, cause) in [
+            (
+                "[error.network-unreachable] http://127.0.0.1:9/a.json: io: Connection refused (os error 111)".to_string(),
+                format!("http://127.0.0.1:9/a.json: {unreachable}"),
+            ),
+            ("[error.network-unreachable] host not found".to_string(), unreachable.to_string()),
+            (
+                "[error.network-unreachable] http://example.invalid/a: host not found".to_string(),
+                format!("http://example.invalid/a: {unreachable}"),
+            ),
+            (
+                "[error.network-unreachable] nothing was downloaded: connection failed scene: io: Connection refused (os error 111)"
+                    .to_string(),
+                format!("nothing was downloaded: connection failed scene: {unreachable}"),
+            ),
+            (
+                "[error.network-unreachable] nothing was downloaded: connection failed.scene: io: Connection refused (os error 111)"
+                    .to_string(),
+                format!("nothing was downloaded: connection failed.scene: {unreachable}"),
+            ),
+            (
+                "[error.network-unreachable] nothing was downloaded: connection failed: io: Connection refused (os error 111)".to_string(),
+                format!("nothing was downloaded: connection failed: {unreachable}"),
+            ),
+            (
+                "[error.network-timeout] Add Data: https://x.test/a.fgb: timeout: global".to_string(),
+                format!("Add Data: https://x.test/a.fgb: {timeout}"),
+            ),
+            // Words the transport didn't write are kept.
+            ("[error.network-unreachable] certificate has expired".to_string(), "certificate has expired".to_string()),
+            // A context holding the transport's words is kept whole: they start at their last place.
+            (
+                "[error.network-unreachable] nothing was downloaded: x: io: y: io: Connection refused (os error 111)".to_string(),
+                format!("nothing was downloaded: x: io: y: {unreachable}"),
+            ),
+            ("[error.network-timeout] a: timeout: b: timeout: global".to_string(), format!("a: timeout: b: {timeout}")),
+            // Words inside the transport's own don't start them.
+            ("[error.network-timeout] https://x.test/a.fgb: io: timed out".to_string(), format!("https://x.test/a.fgb: {timeout}")),
+            // A download's shared wait run out is said as the code's meaning.
+            ("[error.network-timeout] https://x.test/a.shp: timed out".to_string(), format!("https://x.test/a.shp: {timeout}")),
+            // Where a large file goes instead stays after the meaning.
+            (
+                format!("[error.network-timeout] https://x.test/a.fgb: timeout: global {LARGE_FILE_HINT}"),
+                format!("https://x.test/a.fgb: {timeout} {LARGE_FILE_HINT}"),
+            ),
+            (format!("[error.network-timeout] timed out {LARGE_FILE_HINT}"), format!("{timeout} {LARGE_FILE_HINT}")),
+        ] {
+            assert_eq!(plain_cause(&message), Some(cause), "{message}");
+        }
+        // Without a network code, the hint is part of the message as it is.
+        let hinted = format!("[error.invalid-parameter] a: timeout: global {LARGE_FILE_HINT}");
+        assert_eq!(plain_cause(&hinted), Some(format!("a: timeout: global {LARGE_FILE_HINT}")));
         // Only a code that says the system's words leaves them out.
         assert_eq!(plain_cause("[error.invalid-parameter] a.tif: i/o: odd"), Some("a.tif: i/o: odd".into()));
         assert_eq!(plain_cause("[error.editing-disabled] line 1"), Some(ErrorCode::EditingDisabled.spec().meaning.into()));
         for plain in ["no code", "[unknown] failure", "a: [error.file-not-found] b", "[error.file-not-found]  "] {
             assert_eq!(plain_cause(plain), None, "{plain}");
         }
+    }
+
+    /// A kept line that leads with a code, such as the model designer's `Run failed: …`, is kept in
+    /// logical order, so a right-to-left language still finds its cause.
+    #[test]
+    fn a_kept_coded_sentence_finds_its_cause_in_a_right_to_left_language() {
+        use super::{ErrorCode, lead_code, plain_cause};
+        let previous = crate::i18n::current();
+        crate::i18n::set_current(crate::i18n::lang_from_tag("fa").unwrap());
+        let coded = "[error.network-unreachable] http://127.0.0.1:9/a.json: io: Connection refused (os error 111)";
+        let line = lead_code(coded, |e| crate::i18n::fmt_raw("Run failed: {error}", &[("error", e)]));
+        let cause = plain_cause(&line);
+        let context = crate::i18n::fmt_raw("Run failed: {error}", &[("error", "http://127.0.0.1:9/a.json")]);
+        let meaning = crate::i18n::t_raw(ErrorCode::NetworkUnreachable.spec().meaning).to_string();
+        crate::i18n::set_current(previous);
+        assert!(line.starts_with("[error.network-unreachable] "), "{line}");
+        assert_eq!(cause, Some(format!("{context}: {meaning}")));
     }
 
     #[test]
@@ -709,5 +1395,24 @@ edit.addPoint {"x":7.44,"y":46.95}"#,
         assert_eq!(super::time(951_868_799_999), "2000-02-29 23:59:59 UTC");
         assert_eq!(super::time(4_107_542_400_000), "2100-03-01 00:00:00 UTC");
         assert_eq!(super::clock(951_868_799_999), "23:59:59");
+    }
+    #[test]
+    fn long_details_shorten_the_display_but_copy_the_complete_message() {
+        use egui_kittest::kittest::Queryable;
+        let original = "diagnostic detail ".repeat(2_000);
+        let full = original.clone();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 560.0)).build_ui(move |ui| {
+            super::message_details(ui, &full);
+        });
+        h.run_steps(2);
+        h.get_by_label(crate::i18n::t("Technical details")).click();
+        h.run();
+        assert!(h.query_by_label(crate::i18n::t("Details shortened; Copy diagnostics includes the full message.")).is_some());
+        assert!(h.query_by_label(&original).is_none());
+        h.get_by_label(crate::i18n::t("Copy diagnostics")).click();
+        assert!((0..8).any(|_| {
+            h.step();
+            h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == &original))
+        }));
     }
 }

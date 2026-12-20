@@ -654,8 +654,9 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.spacing_mut().item_spacing.x = 6.0;
     ui.spacing_mut().button_padding.x = 3.0;
     sep(ui, t);
-    // Pointer coordinates.
-    let format = app.map.coord_format;
+    // Pointer coordinates: on a local engineering drawing's map, in its metres, as degrees, UTM
+    // and MGRS name no place there (#1971).
+    let format = crate::coordreadout::on_map(app.map.coord_format, app.session.map());
     let earth = app.session.map().body().is_earth();
     // Kept after the pointer leaves the map, so a click here still shows the position;
     // dimmed then, to tell it from a live one.
@@ -672,7 +673,11 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     // Dimmed, not disabled: in its frame, disabled text would look like a button that is off.
     let color = if live { t.text } else { t.text_dim };
     let resp = ui.add(egui::Button::new(egui::RichText::new(text).monospace().size(11.5).color(color)).small());
-    if resp.on_hover_text(format.hover()).clicked() {
+    // A drawing's map reads in its metres whatever format is chosen: a click there would step
+    // through formats it doesn't show.
+    if app.session.map().projection == rustgis_engine::map::Projection::Engineering {
+        let _ = resp.on_hover_text(tl!("A local engineering drawing's map reads in its own metres"));
+    } else if resp.on_hover_text(format.hover()).clicked() {
         let _ = app.run("ui.coordinateFormat", Value::Null);
     }
     let projection = match &app.session.map().projection {
@@ -725,6 +730,7 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     // Data cubes' summaries plugin commands left to read off the frame (#3183), with callbacks in
     // the browser (#3883).
     summaries_status(app, ui, t);
+    geolibre_run_status(app, ui, t);
     crate::geocodeui::status(app, ui);
 }
 
@@ -789,7 +795,8 @@ fn source_open_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     sep(ui, t);
     ui.spinner();
     let mut cancel = size.cancel_first(ui, cancellable);
-    let label = if sources.iter().any(|(source, _)| source.lidar_crs.is_some() || source.is_database()) {
+    // A DuckDB table converted again as its project opens (#4605) is opened, not read for dates.
+    let label = if sources.iter().any(|(source, _)| source.lidar_crs.is_some() || source.is_database() || source.duckdb.is_some()) {
         tl!("Opening layers…")
     } else {
         tl!("Reading dates…")
@@ -852,8 +859,41 @@ fn summaries_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
 }
 
-/// Whether work is running that the status bar shows with its progress and Cancel: an export, a
-/// file or a layer being read, a download, a plugin command's summary.
+/// The GeoLibre run a plugin command left to the app in the web app (#3890), naming its tool and
+/// command, with Cancel: the command runs again once the run has landed, or says it was cancelled.
+/// A cancelled run the page started still holds the runner until it ends, so it stays, its Cancel
+/// off. The runner gives no count, so only the spinner shows it is running.
+fn geolibre_run_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    let Some((running, _, cancelled)) = &app.gp.left_run else { return };
+    let (name, command, cancelled) = (running.name.clone(), running.command.clone(), *cancelled);
+    let size = StripSize::of(app);
+    sep(ui, t);
+    ui.spinner();
+    let mut cancel = size.cancel_first(ui, !cancelled);
+    cancel |= size.cancel_last(ui, !cancelled);
+    let title = crate::pluginstart::title(app, &command);
+    let text = if cancelled {
+        crate::i18n::fmt("Cancelling {tool}…", &[("tool", &name)])
+    } else {
+        crate::i18n::fmt("Running {tool} for {command}…", &[("tool", &name), ("command", &title)])
+    };
+    ui.add(egui::Label::new(egui::RichText::new(text).size(size.text).color(t.text_dim)).truncate());
+    let stop = match app.gp.left_run.as_mut() {
+        Some((running, _, cancelled)) if cancel && !*cancelled => {
+            *cancelled = true;
+            Some(running.clone())
+        }
+        _ => None,
+    };
+    if let Some(running) = stop {
+        app.session.geolibre_run_cancelled(&running);
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+}
+
+/// Whether work is running that the status bar or a shell's busy strip shows with its progress and
+/// Cancel: an export, a tool run, a file or a layer being read, a download, a plugin command's
+/// summary or GeoLibre run.
 pub(crate) fn background_busy(app: &RustGisApp) -> bool {
     #[cfg(target_arch = "wasm32")]
     if crate::surfaceui::busy(app) {
@@ -861,10 +901,16 @@ pub(crate) fn background_busy(app: &RustGisApp) -> bool {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    if app.export_job.is_some() || crate::readjob::showing(app) || sources_opening(app) || overviews_opening(app).next().is_some() {
+    if app.export_job.is_some()
+        || app.gp.tool_run.is_some()
+        || app.gp.plugin_run.is_some()
+        || crate::readjob::showing(app)
+        || sources_opening(app)
+        || overviews_opening(app).next().is_some()
+    {
         return true;
     }
-    if !app.session.plugin_summaries().is_empty() {
+    if !app.session.plugin_summaries().is_empty() || app.gp.left_run.is_some() {
         return true;
     }
     app.ui.history_jump.is_some() || !app.ui.downloads.is_empty() || reads_under_way(app)
@@ -884,6 +930,8 @@ pub(crate) fn background_status(app: &mut RustGisApp, ui: &mut Ui) {
         crate::exportjob::status(app, ui, &t);
     }
     #[cfg(not(target_arch = "wasm32"))]
+    tool_run_status(app, ui, &t);
+    #[cfg(not(target_arch = "wasm32"))]
     if crate::readjob::showing(app) {
         crate::readjob::status(app, ui, &t);
     }
@@ -893,8 +941,51 @@ pub(crate) fn background_status(app: &mut RustGisApp, ui: &mut Ui) {
         overview_status(app, ui, &t);
     }
     summaries_status(app, ui, &t);
+    geolibre_run_status(app, ui, &t);
     if !app.ui.downloads.is_empty() || reads_under_way(app) {
         downloads_status(app, ui, &t);
+    }
+}
+
+/// A built-in or plugin tool running off the window's thread, with its progress and Cancel, for a
+/// shell without the Tools pane (the phone's busy strip).
+#[cfg(not(target_arch = "wasm32"))]
+fn tool_run_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
+    let size = StripSize::of(app);
+    if let Some(job) = &app.gp.tool_run {
+        if app.export_job.is_some() {
+            sep(ui, t);
+        }
+        let cancellable = !job.control.is_cancelled();
+        ui.spinner();
+        let mut cancel = size.cancel_first(ui, cancellable);
+        let name = rustgis_engine::analysis::tool(job.tool).map(|tool| tool.name).unwrap_or(job.tool);
+        // Two labels, not one sentence put together from translated pieces.
+        ui.label(egui::RichText::new(tl!("Running…")).size(size.text).color(t.text_dim));
+        ui.label(egui::RichText::new(tl!(name)).size(size.text).strong());
+        if let Some((done, total)) = job.control.progress() {
+            size.progress(ui, done as f32 / total.max(1) as f32);
+        }
+        cancel |= size.cancel_last(ui, cancellable);
+        if cancel {
+            job.control.cancel();
+        }
+    }
+    if let Some(job) = &app.gp.plugin_run {
+        if app.export_job.is_some() || app.gp.tool_run.is_some() {
+            sep(ui, t);
+        }
+        let cancellable = !job.control.is_cancelled();
+        ui.spinner();
+        let mut cancel = size.cancel_first(ui, cancellable);
+        let name = rustgis_engine::analysis::tool(job.tool).map(|tool| tool.name).unwrap_or(job.tool);
+        // Two labels, not one sentence put together from translated pieces.
+        ui.label(egui::RichText::new(tl!("Running…")).size(size.text).color(t.text_dim));
+        ui.label(egui::RichText::new(tl!(name)).size(size.text).strong());
+        cancel |= size.cancel_last(ui, cancellable);
+        if cancel {
+            job.control.cancel();
+        }
     }
 }
 
@@ -1370,7 +1461,7 @@ pub(crate) fn behind_a_dialog(app: &RustGisApp, ctx: &egui::Context) -> bool {
 fn dialogs_up(app: &RustGisApp) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let asked = (app.map.deleting.is_some(), app.mb.asking(), crate::saveprompt::waiting(app));
+    let asked = (app.map.deleting.is_some(), app.mb.asking(), crate::saveprompt::waiting(app), app.workflow.georef_asking());
     (app.dialogs.open, asked, app.ui.command_search.is_some(), app.ui.backstage, app.session.opened).hash(&mut hasher);
     hasher.finish()
 }
@@ -1858,6 +1949,7 @@ fn search_action(id: &str) -> Option<SearchAction> {
         "project.importGeolibre" => OpenItem("geolibreProject"),
         "project.importQgis" => OpenItem("qgisProject"),
         "style.save" => SaveItem("styles"),
+        "style.exportQgis" => SaveItem("qgisStyle"),
         "raster.curve" => Pane(RightPane::Symbology),
         "raster.saveCurve" => SaveItem("toneCurve"),
         "ramp.add" => OpenItem("ramps"),
@@ -1941,7 +2033,9 @@ fn search_platform_disabled(id: &str, web: bool) -> Option<&'static str> {
     match id {
         "project.addFolder" => Some("folder connections need the desktop app"),
         "layer.addDatabase" => Some("databases are read through DuckDB, a program the browser can't run"),
-        "pg.connect" | "pg.addLayer" | "pg.saveEdits" | "pg.discardEdits" => Some("PostGIS tables are edited in the desktop app"),
+        "pg.connect" | "pg.addLayer" | "pg.saveEdits" | "pg.discardEdits" | "pg.exportLayer" => {
+            Some("PostGIS tables are edited in the desktop app")
+        }
         "gpkg.addLayer" | "gpkg.saveEdits" | "gpkg.discardEdits" => Some("GeoPackage tables are edited in the desktop app"),
         _ => None,
     }
@@ -2580,13 +2674,14 @@ fn notice_hover(notice: &rustgis_engine::Notice) -> String {
     crate::i18n::fmt("{message}\n{open}", &[("message", &message), ("open", tl_raw!("Open Messages"))])
 }
 
-/// An error notice's short form, in logical order: the command that said it, by name, and its
-/// cause in plain words; `None` for a notice that is shown whole (not an error, or without a
-/// leading code and a command). Its whole text stays in History, where the toast and the status
-/// bar lead.
+/// A notice's short form, in logical order: the command that said an error, by name, and its
+/// cause in plain words; a coded warning keeps only its plain cause so raw bracketed codes stay
+/// in Messages. `None` for a notice that is shown whole (an uncoded non-error, or an error
+/// without a leading code and a command). Its whole text stays in History, where the toast and
+/// the status bar lead.
 fn notice_brief(app: &RustGisApp, notice: &rustgis_engine::Notice) -> Option<(Option<String>, String)> {
     if !notice.error {
-        return None;
+        return crate::diagnosticlog::plain_cause(&notice.text).map(|cause| (None, cause));
     }
     let title = notice
         .command()
@@ -2620,16 +2715,22 @@ fn toast_new_notices(app: &mut RustGisApp, now: f64) {
         .map(|n| {
             let brief = notice_brief(app, n);
             let code = brief.as_ref().and_then(|_| rustgis_engine::data::error::ErrorCode::from_message(&n.text));
+            // A command's own failure says what failed, by command and layer, over its cause.
+            let failed = n.failed().filter(|_| !phone).cloned();
+            let heading = failed
+                .as_ref()
+                .zip(n.command())
+                .map(|(failed, command)| crate::i18n::display(&crate::diagnosticlog::failure_heading(&app.session, command, failed)));
             let (title, text, details) = match brief {
                 // The phone has no Messages pane to lead to: its toast keeps the original itself.
                 Some((title, cause)) if !phone || code.is_some() => (
-                    title.filter(|_| !phone).map(|title| crate::i18n::display(&title)),
+                    heading.or_else(|| title.filter(|_| !phone).map(|title| crate::i18n::display(&title))),
                     crate::i18n::display(&cause),
                     Some(if code.is_some() { n.text.clone() } else { notice_logical(n) }),
                 ),
                 _ => (None, notice_text(n), None),
             };
-            Toast { text, title, code, details, details_open: false, record: n.record(), error: n.error, at: now, id: 0 }
+            Toast { text, title, code, details, details_open: false, record: n.record(), failed, error: n.error, at: now, id: 0 }
         })
         .collect();
     for mut toast in new {
@@ -2640,26 +2741,81 @@ fn toast_new_notices(app: &mut RustGisApp, now: f64) {
     app.map.notices_seen = app.session.notice_mark();
 }
 
-/// The desktop's and browser's toast: the command that said it and the cause in plain words, at
-/// most two lines, with the whole notice on hover. True when **Show in Messages** was clicked.
-fn toast_brief(ui: &mut Ui, toast: &Toast, t: &Tokens) -> bool {
+/// What was clicked on a toast.
+#[derive(Default)]
+struct ToastClicks {
+    /// **Show in Messages**.
+    show: bool,
+    /// The failure's fix.
+    fix: bool,
+}
+
+/// Adds a wrapped toast label keyed on its fitted text so a resize that changes line breaks drops
+/// any prior selection instead of shifting its character offsets.
+fn toast_label(
+    ui: &mut Ui,
+    slot: &'static str,
+    text: &str,
+    font: egui::FontId,
+    add: impl FnOnce(&mut Ui, String) -> egui::Response,
+) -> egui::Response {
+    let fitted = crate::i18n::fit_display_cached(ui, text, &font);
+    let id = egui::IdSalt::new((slot, fitted.as_str()));
+    ui.push_id(id, |ui| add(ui, fitted)).inner
+}
+
+/// Builds the wrapped two-row layout job for [`toast_two_row_label`]. In an Arabic-script
+/// interface, right-to-left text (including oversized single words) is capped in logical order
+/// before display conversion so the ellipsis sits at the logical end (visual left) without
+/// triggering egui's overflow truncation, while egui's two-row cap remains active for LTR-start
+/// mixed lines that `rtl::fit_max_rows` leaves unbroken.
+fn toast_two_row_job(ui: &Ui, text: &str, size: f32, color: egui::Color32) -> egui::text::LayoutJob {
+    let font = egui::FontId::proportional(size);
+    let rtl = crate::i18n::current().script() == crate::i18n::Script::Arabic && crate::i18n::has_rtl(text);
+    let fitted = if rtl { crate::i18n::fit_display_max_rows(ui, text, &font, 2) } else { text.to_owned() };
+    let mut job = egui::text::LayoutJob::single_section(fitted, egui::TextFormat::simple(font, color));
+    job.wrap.max_rows = 2;
+    job.wrap.overflow_character = Some('…');
+    job
+}
+
+/// Adds a wrapped toast label capped to two rows with an ellipsis.
+fn toast_two_row_label(ui: &mut Ui, slot: &'static str, text: &str, size: f32, color: egui::Color32) -> egui::Response {
+    let job = toast_two_row_job(ui, text, size, color);
+    let id = egui::IdSalt::new((slot, job.text.as_str()));
+    ui.push_id(id, |ui| ui.add(egui::Label::new(job).wrap())).inner
+}
+
+/// The desktop's and browser's toast: what failed (the command that said it), the cause in plain
+/// words, at most two lines, with the whole notice on hover, then what a failed command left when
+/// that is known, and its fix, when it has one, beside **Show in Messages**.
+fn toast_brief(ui: &mut Ui, toast: &Toast, fix: Option<&crate::diagnosticlog::Fix>, t: &Tokens) -> ToastClicks {
     ui.horizontal(|ui| {
         toast_mark(ui, toast, t);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             if let Some(title) = &toast.title {
-                ui.add(egui::Label::new(egui::RichText::new(title).size(12.5).strong().color(t.text)).truncate());
+                // A sentence that names the command and its layer: on two lines in a narrow window
+                // rather than cut before the layer.
+                toast_two_row_label(ui, "toast_title", title, 12.5, t.text);
             }
             let Some(details) = &toast.details else {
-                ui.add(egui::Label::new(egui::RichText::new(toast.text.as_str()).size(12.0)).wrap().selectable(true));
-                return toast.error && show_in_messages(ui, toast);
+                toast_label(ui, "toast_text", &toast.text, egui::FontId::proportional(12.0), |ui, fitted| {
+                    ui.add(egui::Label::new(egui::RichText::new(fitted).size(12.0)).wrap().selectable(true))
+                });
+                return ToastClicks { show: toast.error && show_in_messages(ui, toast), fix: false };
             };
-            let format = egui::TextFormat::simple(egui::FontId::proportional(12.0), t.text);
-            let mut job = egui::text::LayoutJob::single_section(toast.text.clone(), format);
-            job.wrap.max_rows = 2;
-            job.wrap.overflow_character = Some('…');
-            ui.add(egui::Label::new(job).wrap()).on_hover_text(crate::i18n::shaped(details));
+            let tooltip_font = egui::TextStyle::Body.resolve(ui.style());
+            let hover = crate::i18n::fit_display_to(ui, details, ui.spacing().tooltip_width, &tooltip_font);
+            toast_two_row_label(ui, "toast_text", &toast.text, 12.0, t.text).on_hover_text(hover);
+            if let Some(outcome) = toast.failed.as_ref().and_then(|failed| crate::diagnosticlog::outcome_line(failed.outcome)) {
+                ui.label(egui::RichText::new(outcome).size(11.5).color(t.text_dim));
+            }
             ui.horizontal_wrapped(|ui| {
+                // Each kept whole: one that doesn't fit beside the one before moves to the next line,
+                // rather than breaking in two or widening the toast over the pane beside the map.
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                let fix = fix.is_some_and(|fix| crate::diagnosticlog::fix_button(ui, fix));
                 let show = show_in_messages(ui, toast);
                 // History keeps the start of a message this long; the toast still has all of it.
                 if details.len() > rustgis_engine::data::diagnostics::MAX_MESSAGE_BYTES
@@ -2670,7 +2826,7 @@ fn toast_brief(ui: &mut Ui, toast: &Toast, t: &Tokens) -> bool {
                 {
                     ui.ctx().copy_text(details.clone());
                 }
-                show
+                ToastClicks { show, fix }
             })
             .inner
         })
@@ -2696,14 +2852,17 @@ fn toast_mark(ui: &mut Ui, toast: &Toast, t: &Tokens) {
 /// **Technical details**. Returns whether those are open.
 fn toast_with_details(ui: &mut Ui, toast: &Toast, t: &Tokens) -> bool {
     if let Some(code) = toast.code {
+        let (kind, color) = if toast.error { (tl!("Error"), t.red) } else { (tl!("Warning"), t.amber) };
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(tl!("Error")).small().color(t.red));
-            ui.label(egui::RichText::new(format!("[{}]", code.spec().id)).small().monospace().color(t.red));
+            ui.label(egui::RichText::new(kind).small().color(color));
+            ui.label(egui::RichText::new(format!("[{}]", code.spec().id)).small().monospace().color(color));
         });
     }
     ui.horizontal(|ui| {
         toast_mark(ui, toast, t);
-        ui.add(egui::Label::new(egui::RichText::new(toast.text.as_str()).size(12.0)).wrap().selectable(true));
+        toast_label(ui, "toast_text", &toast.text, egui::FontId::proportional(12.0), |ui, fitted| {
+            ui.add(egui::Label::new(egui::RichText::new(fitted).size(12.0)).wrap().selectable(true))
+        });
     });
     let Some(details) = &toast.details else { return false };
     ui.scope(|ui| {
@@ -2712,9 +2871,10 @@ fn toast_with_details(ui: &mut Ui, toast: &Toast, t: &Tokens) -> bool {
             if ui.button(tl!("Copy diagnostics")).clicked() {
                 ui.ctx().copy_text(details.clone());
             }
-            let kept = egui::RichText::new(tl!("Only the three newest expanded messages stay available.")).small().color(t.text_dim);
-            ui.add(egui::Label::new(kept).wrap());
-            ui.add(egui::Label::new(crate::i18n::shaped(details)).wrap().selectable(true));
+            let small = egui::TextStyle::Small.resolve(ui.style());
+            crate::i18n::paragraph(ui, "Only the three newest expanded messages stay available.", small, t.text_dim);
+            let body = egui::TextStyle::Body.resolve(ui.style());
+            toast_label(ui, "toast_details", details, body, |ui, fitted| ui.add(egui::Label::new(fitted).wrap().selectable(true)));
         });
         shown.body_returned.is_some()
     })
@@ -2749,7 +2909,10 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
     let width = 340.0_f32.min((right - left - 40.0).max(200.0));
     let mut y = over_map.or(map.map(|map| map.max.y + 8.0)).unwrap_or(screen.max.y).max(screen.min.y + 84.0) - 40.0;
     let mut show_record = None;
+    let mut fixed = None;
     for (i, toast) in app.map.toasts.iter_mut().rev().take(KEPT_OPEN).enumerate() {
+        // Looked for as it is drawn: it shows only while it still applies.
+        let fix = toast.failed.as_ref().and_then(|failed| crate::diagnosticlog::fix(&app.session, toast.code, failed));
         // Keyed by the notice, not the slot, so a selection stays with its text as toasts come and go.
         let id = egui::Id::unique(("toast", toast.id));
         // Its height when last drawn (a one-line toast's before it is measured): an older one that
@@ -2780,8 +2943,12 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
                             .max_height((y - screen.min.y - 24.0).max(48.0))
                             .show(ui, |ui| {
                                 if has_messages {
-                                    if toast_brief(ui, toast, &t) {
+                                    let clicked = toast_brief(ui, toast, fix.as_ref(), &t);
+                                    if clicked.show {
                                         show_record = toast.record;
+                                    }
+                                    if clicked.fix {
+                                        fixed = fix.clone().map(|fix| (toast.id, fix));
                                     }
                                 } else {
                                     details_open = toast_with_details(ui, toast, &t);
@@ -2806,6 +2973,11 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
     }
     if let Some(record) = show_record {
         crate::diagnosticlog::show_record(app, record);
+    }
+    // Done with once its fix runs; a failure of the fix is said as any command's is.
+    if let Some((id, fix)) = fixed {
+        app.map.toasts.retain(|toast| toast.id != id);
+        let _ = app.run(fix.command, fix.params);
     }
 }
 
@@ -3094,6 +3266,196 @@ mod tests {
         assert_ne!(app.shortcuts_fingerprint(), closed, "the web app rebuilds its keys when the palette opens");
     }
 
+    /// A command's own failure says what failed and what it left, and offers the fix its code has,
+    /// bound to the layer it was run on; a failure with nothing known says neither.
+    #[test]
+    fn a_failed_command_says_what_it_left_and_offers_its_fix() {
+        use rustgis_engine::data::cmd_error::Outcome;
+        let mut app = RustGisApp::with_sample();
+        let cities = app.session.map().layer_by_name("Cities").map(|layer| layer.id);
+        app.run("select.byAttributes", json!({"layer": "Cities", "where": "nofield > 3"})).unwrap_err();
+        app.run("bookmark.go", json!({"name": "Nowhere"})).unwrap_err();
+        toast_new_notices(&mut app, 0.0);
+        let [field, uncoded] = &app.map.toasts[..] else { panic!("two toasts") };
+        assert_eq!(field.title.as_deref(), Some("Couldn't run Select By Attributes on Cities."));
+        assert_eq!(field.failed.as_ref().map(|failed| failed.outcome), Some(Outcome::Unchanged));
+        let fix = field.failed.as_ref().and_then(|failed| crate::diagnosticlog::fix(&app.session, field.code, failed));
+        assert_eq!(fix.map(|fix| (fix.command, fix.params)), Some(("table.open", json!({"layer": cities}))));
+        assert_eq!(uncoded.title.as_deref(), Some("Couldn't run Go To Bookmark."));
+        let failed = uncoded.failed.as_ref().unwrap();
+        assert_eq!((uncoded.code, crate::diagnosticlog::outcome_line(failed.outcome)), (None, None));
+        assert_eq!(crate::diagnosticlog::fix(&app.session, uncoded.code, failed), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn background_failure(
+        app: RustGisApp,
+        mark: u64,
+        command: &str,
+        title: &str,
+        outcome: rustgis_engine::data::cmd_error::Outcome,
+        fix: Option<(&str, Value)>,
+    ) -> RustGisApp {
+        let mut window = egui_kittest::Harness::builder().with_size(vec2(1200.0, 760.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while window.state().export_job.is_some() {
+            assert!(std::time::Instant::now() < end, "background export for {command} never landed");
+            window.step();
+            std::thread::yield_now();
+        }
+        if !window.state().map.toasts.iter().any(|toast| toast.error) {
+            window.step();
+        }
+        let app = window.state();
+        let toast = app.map.toasts.iter().find(|toast| toast.error).unwrap_or_else(|| panic!("no failure toast for {command}"));
+        assert_eq!(toast.title.as_deref(), Some(title), "{}", toast.text);
+        let errors: Vec<_> = app.session.notices_since(mark).iter().filter(|notice| notice.error).collect();
+        let [notice] = errors.as_slice() else { panic!("expected one failure from {command}, got {errors:?}") };
+        assert_eq!(notice.command(), Some(command));
+        let failed = toast.failed.as_ref().unwrap();
+        assert_eq!(failed.outcome, outcome, "{}", toast.text);
+        let actual_fix = crate::diagnosticlog::fix(&app.session, toast.code, failed);
+        assert_eq!(actual_fix.as_ref().map(|f| (f.command, f.params.clone())), fix);
+        let record = app.session.diagnostics.records().into_iter().find(|record| Some(record.id) == notice.record()).unwrap();
+        assert_eq!((record.failed.as_ref(), record.source.as_str()), (Some(failed), command));
+        window.into_state()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_save_refusal_keeps_the_outcome_and_the_fix() {
+        use rustgis_engine::data::cmd_error::Outcome;
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let mark = app.session.notice_mark();
+        app.run("project.save", json!({})).unwrap_err();
+        background_failure(app, mark, "project.save", "Couldn't run Save Project.", Outcome::Unchanged, Some(("ui.saveAs", Value::Null)));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_export_failure_keeps_its_original_subject_and_leaves_the_project_alone() {
+        use rustgis_engine::data::cmd_error::Outcome;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-folder").join("out.geojson");
+        let standing = |app: &RustGisApp| (app.session.revision, app.session.undo_depth(), app.session.map().instance_id());
+        for (remove, title) in [(false, "Couldn't run Export Features on Cities."), (true, "Couldn't run Export Features.")] {
+            let mut app = RustGisApp::with_sample();
+            app.reads_off_frame = true;
+            let mark = app.session.notice_mark();
+            let started = crate::exportjob::start(&mut app, "share.exportLayer", json!({"layer": "Cities", "path": path})).unwrap();
+            assert_eq!(started["started"], "Export Features");
+            if remove {
+                app.run("layer.remove", json!({"layer": "Cities"})).unwrap();
+            }
+            let before = standing(&app);
+            let app = background_failure(app, mark, "share.exportLayer", title, Outcome::ProjectUnchanged, None);
+            assert_eq!(standing(&app), before, "landing the failed worker must leave the project alone");
+            let failed = app.map.toasts.iter().find_map(|toast| toast.failed.as_ref()).unwrap();
+            assert_eq!(crate::diagnosticlog::outcome_line(failed.outcome), Some("The project wasn't changed."));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn busy_export_picker_keeps_its_refusal_in_the_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = RustGisApp::with_sample();
+        crate::exportjob::start(&mut app, "share.exportLayer", json!({"layer": "Cities", "path": dir.path().join("first.geojson")}))
+            .unwrap();
+        app.run("ui.dialog", json!({"name": "exportLayer"})).unwrap();
+        let mark = app.session.notice_mark();
+        crate::dialogs::PICKED.with(|picked| *picked.borrow_mut() = Some(dir.path().join("second.geojson").display().to_string()));
+        app.run("ui.exportLayer", json!({"format": "geojson"})).unwrap();
+
+        assert_eq!(app.dialogs.open, Some("exportLayer"));
+        assert!(app.dialogs.error.as_deref().is_some_and(|error| error.contains("Export Features is still running")));
+        assert!(app.session.notices_since(mark).iter().all(|notice| !notice.error));
+        toast_new_notices(&mut app, 0.0);
+        assert!(app.map.toasts.iter().all(|toast| !toast.error));
+        crate::exportjob::stop(&mut app, std::time::Duration::from_secs(5));
+    }
+
+    /// Fixes stay bound to the map, layer incarnation and project state that failed: switching maps
+    /// suppresses Turn On Editing, layer-specific NothingSelected opens Select By Attributes on that
+    /// layer, Undo + slot reuse suppresses the old layer's fix, and saving or switching projects
+    /// suppresses Save As….
+    #[test]
+    fn failure_fixes_stay_bound_to_the_failed_map_and_layer_incarnation() {
+        use rustgis_engine::data::error::ErrorCode;
+        let mut app = RustGisApp::with_sample();
+
+        // 1. EditingDisabled is bound to the map where it failed.
+        let first_map = app.session.map().name.clone();
+        app.run("edit.enable", json!({"on": false})).unwrap();
+        app.run("edit.addPoint", json!({"x": 0.0, "y": 0.0})).unwrap_err();
+        let editing_failed = app.session.notices.iter().rev().find(|n| n.error).and_then(|n| n.failed()).cloned().unwrap();
+        assert_eq!(
+            crate::diagnosticlog::fix(&app.session, Some(ErrorCode::EditingDisabled), &editing_failed).map(|f| f.command),
+            Some("edit.enable")
+        );
+        app.run("map.new", json!({"name": "Other"})).unwrap();
+        app.run("edit.enable", json!({"on": false})).unwrap();
+        assert_eq!(crate::diagnosticlog::fix(&app.session, Some(ErrorCode::EditingDisabled), &editing_failed), None);
+        app.run("map.activate", json!({"name": first_map})).unwrap();
+
+        // 2. Layer-specific NothingSelected binds Select By Attributes to the failed layer.
+        let cities = app.session.map().layer_by_name("Cities").unwrap().id;
+        app.run("select.all", json!({"layer": "Rivers"})).unwrap();
+        app.run("layer.select", json!({"layer": "Rivers"})).unwrap();
+        app.run("select.layerFromSelection", json!({"layer": "Cities"})).unwrap_err();
+        let nothing_failed = app.session.notices.iter().rev().find(|n| n.error).and_then(|n| n.failed()).cloned().unwrap();
+        let sba = crate::diagnosticlog::fix(&app.session, Some(ErrorCode::NothingSelected), &nothing_failed).unwrap();
+        assert_eq!((sba.command, &sba.params), ("ui.dialog", &json!({"name": "selectByAttributes", "layer": cities})));
+        app.run(sba.command, sba.params).unwrap();
+        assert_eq!(app.dialogs.open, Some("selectByAttributes"));
+        assert_eq!(app.dialogs.layer, "Cities");
+        // Withheld once the failed layer has a selection, or when another layer shares its name.
+        app.run("select.all", json!({"layer": "Cities"})).unwrap();
+        assert_eq!(crate::diagnosticlog::fix(&app.session, Some(ErrorCode::NothingSelected), &nothing_failed), None);
+        app.run("select.clear", json!({"layer": "Cities"})).unwrap();
+        assert!(crate::diagnosticlog::fix(&app.session, Some(ErrorCode::NothingSelected), &nothing_failed).is_some());
+        let dup_geojson = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{}}]}"#;
+        app.run("layer.addDataText", json!({"fileName": "dup.geojson", "text": dup_geojson})).unwrap();
+        app.run("layer.rename", json!({"layer": "dup", "name": "cities"})).unwrap();
+        assert_eq!(crate::diagnosticlog::fix(&app.session, Some(ErrorCode::NothingSelected), &nothing_failed), None);
+        app.run("edit.undo", json!({})).unwrap();
+        app.run("edit.undo", json!({})).unwrap();
+
+        // 3. Reusing a layer id slot after Undo does not match the replacement incarnation.
+        let geojson = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{"a":1}}]}"#;
+        app.run("layer.addDataText", json!({"fileName": "first.geojson", "text": geojson})).unwrap();
+        let slot_id = app.session.map().layer_by_name("first").unwrap().id;
+        app.run("select.byAttributes", json!({"layer": slot_id, "where": "missing > 1"})).unwrap_err();
+        let field_failed = app.session.notices.iter().rev().find(|n| n.error).and_then(|n| n.failed()).cloned().unwrap();
+        assert!(crate::diagnosticlog::fix(&app.session, Some(ErrorCode::FieldNotFound), &field_failed).is_some());
+        assert!(crate::diagnosticlog::fix(&app.session, Some(ErrorCode::RowNotFound), &field_failed).is_some());
+        app.run("edit.undo", json!({})).unwrap();
+        app.run("layer.addDataText", json!({"fileName": "second.geojson", "text": geojson})).unwrap();
+        let replacement = app.session.map().layer_by_name("second").unwrap();
+        assert_eq!(replacement.id, slot_id, "Undo restored the slot id");
+        assert_eq!(crate::diagnosticlog::fix(&app.session, Some(ErrorCode::FieldNotFound), &field_failed), None);
+
+        // 4. Save As… stays while the same project has no path, and disappears once saved or replaced.
+        app.run("project.save", json!({})).unwrap_err();
+        let save_failed = app.session.notices.iter().rev().find(|n| n.error).and_then(|n| n.failed()).cloned().unwrap();
+        assert_eq!(
+            crate::diagnosticlog::fix(&app.session, Some(ErrorCode::ProjectPathRequired), &save_failed).map(|f| f.command),
+            Some("ui.saveAs")
+        );
+        app.session.path = Some(std::path::PathBuf::from("/tmp/saved.rgisx"));
+        assert_eq!(crate::diagnosticlog::fix(&app.session, Some(ErrorCode::ProjectPathRequired), &save_failed), None);
+        app.session.path = None;
+        app.run("project.new", json!({})).unwrap();
+        assert_eq!(crate::diagnosticlog::fix(&app.session, Some(ErrorCode::ProjectPathRequired), &save_failed), None);
+    }
+
     /// Command Search's Definition Query opens the Layer Properties pane on its Query tab (#1803),
     /// the dialog it opened being gone.
     #[test]
@@ -3213,6 +3575,33 @@ mod tests {
     }
 
     #[test]
+    fn coded_warning_toasts_hide_the_raw_code_and_keep_it_in_messages() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::data::error::ErrorCode;
+        let primary = "The database's table names for completion couldn't be read: Permission denied";
+        let original = ErrorCode::PermissionDenied.message(primary);
+        let mut app = RustGisApp::with_sample();
+        app.session.warn(original.clone());
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(vec2(1000.0, 700.0))
+            .build_ui_state(|ui, app: &mut RustGisApp| super::notices(app, ui.ctx()), app);
+        h.run();
+        h.get_by_label(primary);
+        assert!(h.query_by_label_contains("[error.permission-denied]").is_none(), "the raw code stays in Messages");
+        let brief = notice_brief(h.state(), h.state().session.notices.last().unwrap());
+        assert_eq!(brief, Some((None, primary.to_string())));
+        assert!(h.state().session.diagnostics.records().iter().any(|r| r.message == original));
+        // On the phone, a coded warning is labelled as a warning, not an error.
+        h.state_mut().chrome = Some(|_, _| {});
+        h.state_mut().map.toasts.clear();
+        h.state_mut().session.warn(original);
+        h.run();
+        h.get_by_label("Warning");
+        h.get_by_label("[error.permission-denied]");
+        h.get_by_label(primary);
+    }
+
+    #[test]
     fn a_toast_opens_visible_messages_from_backstage() {
         use egui_kittest::kittest::Queryable;
         let original = "[error.memory-budget-exceeded] The output grid is too large.\n\noriginal workspace details";
@@ -3256,6 +3645,192 @@ mod tests {
         let texts: Vec<&str> = app.map.toasts.iter().map(|t| t.text.as_str()).collect();
         assert_eq!(texts, ["batch 0", "batch 1", "batch 2"]);
         assert!(app.map.toasts.iter().all(|t| t.error));
+    }
+
+    #[test]
+    fn rtl_toasts_wrap_in_reading_order_and_english_ui_leaves_persian_names_alone() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        struct ResetLang;
+        impl Drop for ResetLang {
+            fn drop(&mut self) {
+                crate::i18n::set_current(crate::i18n::Lang::EN);
+            }
+        }
+        let _reset = ResetLang;
+
+        // In English UI, a notice starting with a Persian layer name stays untouched (not reversed
+        // or marked), matching `i18n::shaped`.
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mixed = "تهران (1) could not be exported";
+        let mut app = RustGisApp::with_sample();
+        app.session.notify(mixed, true);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(520.0, 400.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                ui.ctx().set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                super::notices(app, ui.ctx());
+            },
+            app,
+        );
+        h.run();
+        h.get_by_label(mixed);
+
+        // In Persian UI, a wrapped toast breaks in logical reading order on both desktop and phone
+        // (`toast_brief` and `toast_with_details`), and changing width clears any prior selection.
+        let fa = crate::i18n::Lang::from_code("fa").unwrap();
+        crate::i18n::set_current(fa);
+        let logical = "لایه انتخاب شده هیچ ویژگی ندارد و خروجی خالی است و باید بررسی شود";
+        let mut fa_app = RustGisApp::with_sample();
+        fa_app.session.notify(logical, false);
+        let mut fh = egui_kittest::Harness::builder().with_size(vec2(300.0, 400.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                ui.ctx().set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                super::notices(app, ui.ctx());
+            },
+            fa_app,
+        );
+        fh.run();
+        let node = fh.get_by_label_contains("لایه انتخاب");
+        let label = node.accesskit_node().value().or_else(|| node.accesskit_node().label()).unwrap_or_default().to_string();
+        let rows: Vec<&str> = label.split('\n').collect();
+        assert!(rows.len() >= 2, "expected wrapped rows, got: {label:?}");
+        assert!(rows[0].starts_with("لایه انتخاب"), "row 1 should start with first words: {rows:?}");
+        assert_eq!(rows.join(" "), logical);
+
+        // Selecting text in the toast works while the width stays put, and resizing to a width
+        // with different wraps drops the stale selection so Copy does not slice shifted offsets.
+        let rect = node.rect();
+        let start = pos2(rect.left() + 4.0, rect.top() + 6.0);
+        let end = pos2(rect.right() - 4.0, rect.top() + 6.0);
+        fh.input_mut().events.push(egui::Event::PointerMoved(start));
+        fh.input_mut().events.push(egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        fh.step();
+        fh.input_mut().events.push(egui::Event::PointerMoved(end));
+        fh.step();
+        fh.input_mut().events.push(egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        fh.step();
+        fh.input_mut().events.push(egui::Event::Copy);
+        fh.step();
+        let copied_before: Vec<String> = fh
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!copied_before.is_empty(), "expected text selection to copy before resize");
+
+        fh.set_size(vec2(520.0, 400.0));
+        fh.step();
+        fh.input_mut().events.push(egui::Event::Copy);
+        fh.step();
+        let copied_after: Vec<String> = fh
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(copied_after.is_empty(), "resize that changes wrapping should clear stale selection: {copied_after:?}");
+
+        // Phone toast (`toast_with_details`) wraps in reading order too (`has_messages` reads
+        // `chrome.is_none()`, so installing a shell callback switches to the phone path).
+        fh.state_mut().chrome = Some(|_, _| {});
+        fh.state_mut().map.toasts.clear();
+        fh.state_mut().session.notify(logical, false);
+        fh.set_size(vec2(300.0, 400.0));
+        fh.run();
+        let phone_node = fh.get_by_label_contains("لایه انتخاب");
+        let phone_label =
+            phone_node.accesskit_node().value().or_else(|| phone_node.accesskit_node().label()).unwrap_or_default().to_string();
+        let phone_rows: Vec<&str> = phone_label.split('\n').collect();
+        assert!(phone_rows.len() >= 2, "expected phone wrapped rows, got: {phone_label:?}");
+        assert!(phone_rows[0].starts_with("لایه انتخاب"), "phone row 1 should start with first words: {phone_rows:?}");
+        assert_eq!(phone_rows.join(" "), logical);
+
+        // `toast_two_row_label` keeps the two-row cap in Persian UI for LTR-start mixed lines
+        // while pre-fitted multi-row RTL toasts and oversized single RTL words keep their logical
+        // prefix and logical-end ellipsis (painted at the visual left) without triggering egui's
+        // overflow truncation.
+        #[derive(Default)]
+        struct TwoRowCheck {
+            heights: Vec<f32>,
+            galleys: Vec<(bool, usize, Vec<String>, Option<char>)>,
+        }
+        let rtl_long = "لایه انتخاب شده هیچ ویژگی ندارد و خروجی خالی است و این پیام طولانی باید در دو سطر کوتاه شود";
+        let ltr_mixed_text =
+            "Export failed for layer تهران because the destination directory is read-only and has many extra words to wrap past two rows";
+        let long_word_text = "تهران".repeat(30);
+        let long_word_then_words = format!("{long_word_text} بعدی پایان");
+        let mut h2 = egui_kittest::Harness::builder().with_size(vec2(220.0, 240.0)).build_ui_state(
+            |ui, check: &mut TwoRowCheck| {
+                ui.ctx().set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                check.heights.clear();
+                check.galleys.clear();
+                let single = super::toast_two_row_label(ui, "single", "کوتاه", 12.0, egui::Color32::WHITE);
+                check.heights.push(single.rect.height());
+                for (slot, sample) in [
+                    ("rtl_long", rtl_long),
+                    ("ltr_mixed", ltr_mixed_text),
+                    ("long_word", long_word_text.as_str()),
+                    ("long_word_then_words", long_word_then_words.as_str()),
+                ] {
+                    let mut job = super::toast_two_row_job(ui, sample, 12.0, egui::Color32::WHITE);
+                    job.wrap.max_width = ui.available_width();
+                    let galley = ui.painter().layout_job(job);
+                    let logical_rows: Vec<String> =
+                        galley.text().replace(rustgis_engine::data::display_marks::MARKS, "").split('\n').map(str::to_owned).collect();
+                    let row2_visual_left = galley
+                        .rows
+                        .get(1)
+                        .and_then(|r| r.row.glyphs.iter().map(|g| g.chr).find(|c| !rustgis_engine::data::display_marks::MARKS.contains(c)));
+                    check.galleys.push((galley.elided, galley.rows.len(), logical_rows, row2_visual_left));
+                    let resp = super::toast_two_row_label(ui, slot, sample, 12.0, egui::Color32::WHITE);
+                    check.heights.push(resp.rect.height());
+                }
+            },
+            TwoRowCheck::default(),
+        );
+        h2.run();
+        let check = h2.state();
+        let row_h = check.heights[0];
+        assert!(row_h > 0.0, "{:?}", check.heights);
+        for (idx, name) in [(1, "rtl_long"), (2, "ltr_mixed"), (3, "long_word"), (4, "long_word_then_words")] {
+            assert!(check.heights[idx] <= row_h * 2.5, "{name} toast exceeded two rows: {:?}", check.heights);
+        }
+        // Pre-fitted RTL cases must not trigger egui elision, and must keep logical prefix + logical-end ellipsis.
+        for (idx, name, expected_prefix) in [(0, "rtl_long", "لایه انتخاب"), (2, "long_word", "تهران"), (3, "long_word_then_words", "تهران")]
+        {
+            let (elided, row_count, logical_rows, row2_visual_left) = &check.galleys[idx];
+            assert!(!elided, "{name} should fit without egui elision: {logical_rows:?}");
+            assert_eq!(*row_count, 2, "{name} should render two rows: {logical_rows:?}");
+            assert_eq!(logical_rows.len(), 2, "{name} should carry two fitted rows: {logical_rows:?}");
+            assert!(logical_rows[0].starts_with(expected_prefix), "{name} row 1 lost logical start: {logical_rows:?}");
+            assert!(
+                logical_rows[1].ends_with('…') && !logical_rows[1].starts_with('…'),
+                "{name} row 2 should end with logical ellipsis: {logical_rows:?}"
+            );
+            assert_eq!(*row2_visual_left, Some('…'), "{name} row 2 ellipsis should paint at visual left: {logical_rows:?}");
+        }
+        // LTR-start mixed line relies on egui's two-row cap and elision.
+        let (ltr_elided, ltr_row_count, ltr_rows, _) = &check.galleys[1];
+        assert!(*ltr_elided, "ltr_mixed should be elided by egui two-row cap: {ltr_rows:?}");
+        assert_eq!(*ltr_row_count, 2, "ltr_mixed should render two rows: {ltr_rows:?}");
     }
 
     #[test]
@@ -3359,6 +3934,54 @@ mod tests {
         assert!(h.state().session.notices.iter().any(|n| n.error && n.text.starts_with(&said)), "{:?}", h.state().session.notices);
     }
 
+    /// A layer Check Geometry flagged: one row with its count in the badge, actions bound to that
+    /// layer, its features a page at a time, Needs rechecking after an edit, gone with its layer.
+    #[test]
+    fn a_geometry_row_counts_lists_and_binds_to_its_layer() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::with_sample();
+        let instance = crate::diagnosticlog::flag_invalid_parcels(&mut app, 25);
+        // Tall enough to show a whole page of features without scrolling the pane.
+        let id = app.session.map().layers.iter().find(|l| l.instance_id() == instance).unwrap().id;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 2000.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run();
+        // No toast: the badge changing is the only signal (decision 24).
+        assert!(!h.state().map.toasts.iter().any(|toast| toast.text.contains("invalid geometry")));
+        h.get_by_label("1 needs attention").click();
+        h.run();
+        assert!(h.query_by_label("Invalid geometry in Parcels.").is_some());
+        assert!(h.query_by_label("25 features have invalid geometry.").is_some());
+        assert!(h.query_by_label("Needs rechecking").is_none());
+        h.get_by_label("Show features (25)").click();
+        h.run();
+        assert!(h.query_by_label("1–20 of 25").is_some());
+        h.get_by_label("Next page").click();
+        h.run();
+        assert!(h.query_by_label("21–25 of 25").is_some());
+        h.get_by_label("Select flagged").click();
+        h.run();
+        assert_eq!(h.state().session.map().layer(id).unwrap().selection.len(), 25);
+        assert_eq!(h.state().session.active_layer, Some(id));
+        // An edit to a flagged shape: the row stays, marked.
+        h.state_mut().run("edit.enable", json!({"on": true})).unwrap();
+        let square = json!({"type": "Polygon", "coordinates": [[[-90.0, 35.0], [-89.995, 35.0], [-89.995, 35.005], [-90.0, 35.0]]]});
+        h.state_mut().run("edit.setGeometry", json!({"layer": id, "row": 0, "geometry": square})).unwrap();
+        h.run();
+        assert!(h.query_by_label("Needs rechecking").is_some());
+        assert!(h.query_by_label("1 needs attention").is_some(), "a row needing a recheck still counts");
+        h.state_mut().run("layer.remove", json!({"layer": id})).unwrap();
+        h.run();
+        assert!(h.query_by_label("Invalid geometry in Parcels.").is_none());
+        assert!(h.query_by_label_contains("need attention").is_none());
+    }
+
     /// Command Search runs Export Table through its dialog, once there is a table to export.
     #[test]
     fn command_search_offers_export_table_for_a_standalone_table() {
@@ -3377,6 +4000,7 @@ mod tests {
             "layer.addDatabase",
             "pg.addLayer",
             "pg.saveEdits",
+            "pg.exportLayer",
             "gpkg.addLayer",
             "gpkg.saveEdits",
             "gpkg.discardEdits",

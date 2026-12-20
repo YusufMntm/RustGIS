@@ -129,11 +129,15 @@ pub fn commands() -> Vec<C> {
         C::new("data.profile", "Data Engineering", "Analyze › Workflows", |s, p| {
             // All resident rows: completeness profiling is independent of map filters/selection.
             let ds = feature_ds(s, p)?;
+            let id = s.layer_id(p)?;
             let rows: Vec<Value> = network::profile_fields(ds)
                 .into_iter()
                 .map(|f| json!({"field": f.name, "type": f.ty, "count": f.count, "nulls": f.nulls, "distinct": f.distinct, "truncated": f.truncated, "min": f.min, "max": f.max, "mean": f.mean, "top": f.top}))
                 .collect();
-            Ok(json!({"layer": ds.name, "features": ds.features.len(), "fields": rows}))
+            let answer = json!({"layer": ds.name, "features": ds.features.len(), "fields": rows});
+            // The features profiled are the part of a layer read in place that was read for the view.
+            super::select::say_streamed_checked(s, id, super::select::Checked::Analysis);
+            Ok(answer)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
         .params(r#"{"layer"?}"#),
@@ -1791,6 +1795,7 @@ fn new_model(s: &mut Session, p: &Value) -> CmdResult {
                             p.kind,
                             rustgis_analysis::ParamKind::Layer
                                 | rustgis_analysis::ParamKind::PolygonLayer
+                                | rustgis_analysis::ParamKind::LineLayer
                                 | rustgis_analysis::ParamKind::PointLayer
                                 | rustgis_analysis::ParamKind::RasterLayer
                                 | rustgis_analysis::ParamKind::VectorLayer
@@ -1833,7 +1838,11 @@ fn new_model(s: &mut Session, p: &Value) -> CmdResult {
     if graph.is_none() {
         for st in &steps {
             if super::gp::tool_id(&st.tool).is_none() {
-                return Err(rustgis_data::error::ErrorCode::UnknownTool.message(format!("unknown tool '{}'", st.tool)));
+                return Err(rustgis_data::error::ErrorCode::UnknownTool.message(format!(
+                    "unknown tool '{}'{}",
+                    crate::project_log::log_identifier(&st.tool),
+                    rustgis_analysis::tool_suggestions(&st.tool)
+                )));
             }
         }
     }
@@ -2256,19 +2265,36 @@ fn wire(v: &mut Value, outputs: &[String], step: usize, depth: usize) -> Result<
 /// ([`Session::shared_step`]): its lines only read the project, moved the view, wrote files
 /// elsewhere, left a request, or said they changed nothing.
 pub(crate) fn run_script(s: &mut Session, p: &Value) -> CmdResult {
+    // Run by itself (not as a step of a task or another command), its lines are its caller's own.
+    let asked = s.policy_top_level();
+    run_script_as(s, p, asked)
+}
+
+/// [`run_script`], whose lines are the caller's own when `asked`: a model's line with a key its
+/// command doesn't read is then refused ([`Session::unread_keys`]). A notebook's cells, saved by
+/// whoever wrote them, are not.
+pub(crate) fn run_script_as(s: &mut Session, p: &Value, asked: bool) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(ran) = super::reads::take::<super::gp::RanAheads>(s, SCRIPT_AHEAD) {
-        return super::gp::taking(s, ran, |s| run_script_here(s, p, true));
+        return super::gp::taking(s, ran, |s| run_script_here(s, p, true, asked));
     }
-    run_script_here(s, p, false)
+    run_script_here(s, p, false, asked)
 }
 
 /// Runs a script's lines in order ([`run_script`]); a prepared desktop run requires every table
 /// write to consume its recorded worker result under the live line's ordinary authorization.
-fn run_script_here(s: &mut Session, p: &Value, prepared: bool) -> CmdResult {
+fn run_script_here(s: &mut Session, p: &Value, prepared: bool, asked: bool) -> CmdResult {
     let _ = prepared;
     let script = ps(p, "script").ok_or("script is required")?;
     let lines = script_commands(script)?;
+    // A model's script is refused whole before its first line runs: an earlier line could
+    // otherwise write a file, send a request or move Undo before a later line is refused.
+    if asked
+        && s.policy_model_written()
+        && let Some(why) = s.unread_script_lines_refusal(&lines)
+    {
+        return Err(why);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if prepared {
         check_prepared_prefix(s, &lines)?;
@@ -2276,7 +2302,11 @@ fn run_script_here(s: &mut Session, p: &Value, prepared: bool) -> CmdResult {
     let mut out = Vec::new();
     for (n, id, params) in lines {
         let spec = *s.registry.get(&id).ok_or_else(|| {
-            ErrorCode::UnknownCommand.message(format!("line {n}: unknown command '{}'", crate::project_log::log_identifier(&id)))
+            ErrorCode::UnknownCommand.message(format!(
+                "line {n}: unknown command '{}'{}",
+                crate::project_log::log_identifier(&id),
+                s.command_suggestions(&id)
+            ))
         })?;
         // On a copy of the session ([`ahead_on_copy`]): from a line that may reach outside it,
         // the run here runs the rest.
@@ -2284,6 +2314,9 @@ fn run_script_here(s: &mut Session, p: &Value, prepared: bool) -> CmdResult {
         if matches!(s.tools_ahead, Some(super::gp::Ahead::Recording(_))) && !runs_on_a_copy(s, &id, &params) {
             return Err(super::gp::NOT_AHEAD.into());
         }
+        // Keys it doesn't read: a model's script stops here, anyone else's line runs without them.
+        s.unread_keys(&spec, &params, asked)
+            .map_err(|error| ErrorCode::with_context(&error, format!("line {n}: {}", crate::project_log::log_identifier(&id))))?;
         s.composite_conditions(&spec, &params)
             .map_err(|error| ErrorCode::with_context(&error, format!("line {n}: {}", crate::project_log::log_identifier(&id))))?;
         let op = s
@@ -2884,6 +2917,9 @@ fn load_band_math_extras(
     }
     for layer in &plan.extras {
         let read = layer.input.read()?;
+        if read.overview.is_some() {
+            return Err(full_resolution_error(&layer.input.layer_name, BAND_MATH_FULL_RES_REASON));
+        }
         let same = rasterops::same_grid(&read, src);
         loaded.push((
             ResampledSource::Layer(layer.input.layer),
@@ -3021,6 +3057,29 @@ fn collect_extra_bands<'a>(src: &'a Raster, plan: Option<&'a BandMathPlan>, stor
     out
 }
 
+const BAND_MATH_FULL_RES_REASON: &str = "band math reading other layers";
+const RESAMPLE_TARGET_FULL_RES_REASON: &str = "resampling onto another layer";
+const CHAIN_FULL_RES_REASON: &str = "a chain that reads another layer or resamples onto one";
+
+/// Error message when `layer_name` cannot be read whole at its full resolution for `needed_by`.
+fn full_resolution_error(layer_name: &str, needed_by: &str) -> String {
+    format!("{layer_name}: too large to read whole at its full size, which {needed_by} needs: clip it to a smaller extent first")
+}
+
+/// Refuses `layer` when it cannot be read whole at its full size: either a local file too large to
+/// read whole (`in_blocks::plan_read`) or a non-local layer holding an overview (such as a remote
+/// COG opened in place).
+fn require_full_resolution(layer: &Input, needed_by: &str) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let too_large = super::in_blocks::plan_read(layer).is_some();
+    #[cfg(target_arch = "wasm32")]
+    let too_large = false;
+    if too_large || (!layer.reads_local_file() && layer.held().overview.is_some()) {
+        return Err(full_resolution_error(&layer.layer_name, needed_by));
+    }
+    Ok(())
+}
+
 /// What a raster function reads of the session, and the work that applies it.
 fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
     let bound_targets = s.bound_chain_targets();
@@ -3032,14 +3091,21 @@ fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
         terrain_method(p)?;
     }
     let bm_plan = band_math_plan(s, p, BandMathPrimary::Layer { src: &src, legacy_held: None }, &[], 0, false, bound_targets.as_ref())?;
-    // Band math that reads other layers reads its layer whole, never a block at a time: a file
-    // too large for that is refused rather than read from an overview, on a coarser grid.
-    #[cfg(not(target_arch = "wasm32"))]
-    if bm_plan.as_ref().is_some_and(|plan| !plan.extras.is_empty()) && super::in_blocks::plan_read(&src).is_some() {
-        return Err(format!(
-            "{}: too large to read whole at its full size, which band math reading other layers needs: clip it to a smaller extent first",
-            src.layer_name
-        ));
+    // Band math that reads other layers (and resampling onto a target layer) reads every
+    // referenced layer whole at full size, never a block at a time or from an overview: refuse any
+    // layer too large to read whole or holding a non-local overview (such as a remote COG opened
+    // in place).
+    let has_extras = bm_plan.as_ref().is_some_and(|plan| !plan.extras.is_empty());
+    if let Some(plan) = &bm_plan
+        && !plan.extras.is_empty()
+    {
+        require_full_resolution(&src, BAND_MATH_FULL_RES_REASON)?;
+        for extra in &plan.extras {
+            require_full_resolution(&extra.input, BAND_MATH_FULL_RES_REASON)?;
+        }
+    }
+    if let Some(t) = &target {
+        require_full_resolution(t, RESAMPLE_TARGET_FULL_RES_REASON)?;
     }
     let name = out_name(p, format!("{}_{}", src.layer_name, ps(p, "function").unwrap_or("")))?;
     let defaults = s.raster_defaults.clone();
@@ -3075,17 +3141,25 @@ fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
         }));
     }
     Ok(Box::new(move || {
-        let src = src.read()?;
-        let target = read_target(target.as_ref())?;
+        let src_read = src.read()?;
+        if has_extras && src_read.overview.is_some() {
+            return Err(full_resolution_error(&src.layer_name, BAND_MATH_FULL_RES_REASON));
+        }
+        let target_read = read_target(target.as_ref())?;
+        if let (Some(target_input), Some(read)) = (&target, &target_read)
+            && read.overview.is_some()
+        {
+            return Err(full_resolution_error(&target_input.layer_name, RESAMPLE_TARGET_FULL_RES_REASON));
+        }
         let mut remaps = Remaps::default();
         let storage = match &bm_plan {
-            Some(plan) => load_band_math_extras(&src, plan, &[], 0, rustgis_data::raster::max_samples(), &mut remaps)?,
+            Some(plan) => load_band_math_extras(&src_read, plan, &[], 0, rustgis_data::raster::max_samples(), &mut remaps)?,
             None => Vec::new(),
         };
-        let extras = collect_extra_bands(&src, bm_plan.as_ref(), &storage);
-        let pixels = apply_function(&src, &p, target.as_deref(), &extras, &mut remaps, None, None)?;
+        let extras = collect_extra_bands(&src_read, bm_plan.as_ref(), &storage);
+        let pixels = apply_function(&src_read, &p, target_read.as_deref(), &extras, &mut remaps, None, None)?;
         // Only a resample takes another raster's grid.
-        let raster = derive_function(target.as_deref().unwrap_or(&src), &name, &p, pixels)?;
+        let raster = derive_function(target_read.as_deref().unwrap_or(&src_read), &name, &p, pixels)?;
         let made = made_then(raster, None, Some(remaps.then()))?;
         Ok(if is_hillshade(&p) { hillshade_look(made, &defaults) } else { made })
     }))
@@ -3685,16 +3759,7 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
     let full_res = multi_input || (uses_chain_features && planned.iter().any(|st| st.target.is_some()));
     if full_res {
         for layer in chain_layers.iter().chain(planned.iter().filter_map(|st| st.target.as_ref())) {
-            #[cfg(not(target_arch = "wasm32"))]
-            let too_large = super::in_blocks::plan_read(layer).is_some();
-            #[cfg(target_arch = "wasm32")]
-            let too_large = false;
-            if too_large || (!layer.reads_local_file() && layer.held().overview.is_some()) {
-                return Err(format!(
-                    "{}: too large to read whole at its full size, which a chain that reads another layer or resamples onto one needs: clip it to a smaller extent first",
-                    layer.layer_name
-                ));
-            }
+            require_full_resolution(layer, CHAIN_FULL_RES_REASON)?;
         }
     }
     // A file too large to read whole at its full size: a block at a time (#2865), with the cells
@@ -3760,10 +3825,7 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
         for layer in &chain_layers {
             let read = layer.read()?;
             if full_res && read.overview.is_some() {
-                return Err(format!(
-                    "{}: too large to read whole at its full size, which a chain that reads another layer or resamples onto one needs: clip it to a smaller extent first",
-                    layer.layer_name
-                ));
+                return Err(full_resolution_error(&layer.layer_name, CHAIN_FULL_RES_REASON));
             }
             loaded_layers.push(read);
         }
@@ -3776,10 +3838,10 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
                 && target.as_ref().is_some_and(|r| r.overview.is_some())
             {
                 return Err(format!(
-                    "step {} ({}): {}: too large to read whole at its full size, which a chain that reads another layer or resamples onto one needs: clip it to a smaller extent first",
+                    "step {} ({}): {}",
                     i + 1,
                     st.func,
-                    target_input.layer_name
+                    full_resolution_error(&target_input.layer_name, CHAIN_FULL_RES_REASON)
                 ));
             }
             loaded_targets.push(target);
@@ -4224,7 +4286,8 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
     let field = ps(p, "field").ok_or("field is required")?;
     // Read once, not kept by name: the field named exactly, else the only one so named ignoring
     // case (an ambiguous name is refused).
-    let fi = super::edit::field_in(&ds.fields, field)?.ok_or_else(|| format!("no field named '{field}'"))?;
+    let fi =
+        super::edit::field_in(&ds.fields, field)?.ok_or_else(|| ErrorCode::FieldNotFound.message(format!("no field named '{field}'")))?;
     let name = out_name(p, format!("{}_{field}_idw", ds.name))?;
     // Features without a place or a number are left out, and said (by kind, with a count).
     let (mut no_point, mut no_value) = (0usize, 0usize);
@@ -4471,7 +4534,9 @@ impl RouteInput {
             return Err("routes run over a line layer".into());
         }
         let name = out_name(p, format!("Route on {}", l.name))?;
-        let cost = ps(p, "costField").map(|n| l.dataset.field_index(n).ok_or_else(|| format!("no field named '{n}'"))).transpose()?;
+        let cost = ps(p, "costField")
+            .map(|n| l.dataset.field_index(n).ok_or_else(|| ErrorCode::FieldNotFound.message(format!("no field named '{n}'"))))
+            .transpose()?;
         let from = point(p, "from")?;
         let to = point(p, "to")?;
         let snap_m = f(p, "snapDistance").unwrap_or(1000.0).clamp(0.0, 1e6);
@@ -4851,7 +4916,7 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
     let pts: Vec<(usize, Coord)> = match ps(p, "field") {
         Some(fname) => {
             // A count per polygon from a field (e.g. population × rate).
-            let fi = l.dataset.field_index(fname).ok_or_else(|| format!("no field named '{fname}'"))?;
+            let fi = l.dataset.field_index(fname).ok_or_else(|| ErrorCode::FieldNotFound.message(format!("no field named '{fname}'")))?;
             let rate = f(p, "rate").unwrap_or(1.0).max(0.0);
             let mut out = Vec::new();
             for r in &rows {
@@ -4978,6 +5043,14 @@ pub(super) fn numeric_fields(ds: &Dataset, p: &Value) -> Result<Vec<usize>, Stri
 /// matches `table.statistics`; on a windowed layer a query on `@row_number` counts from the
 /// window's source offset here, as on the map, while `table.statistics` counts resident rows.
 fn explore(s: &mut Session, p: &Value) -> CmdResult {
+    let (id, has_query, answer) = explore_rows(s, p)?;
+    // The features explored are the part of a layer read in place that was read for the view.
+    let what = if has_query { super::select::Checked::FilteredAnalysis } else { super::select::Checked::Analysis };
+    super::select::say_streamed_checked(s, id, what);
+    Ok(answer)
+}
+
+fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String> {
     let id = s.layer_id(p)?;
     let l = s.map().layer(id).ok_or("no such layer")?;
     if l.is_raster() {
@@ -5065,14 +5138,18 @@ fn explore(s: &mut Session, p: &Value) -> CmdResult {
             false,
         );
     }
-    Ok(json!({
-        "histograms": hist,
-        "fields": field_names,
-        "correlation": matrix,
-        "rows": kept_rows,
-        "definitionQuery": has_query,
-        "hiddenByQuery": hidden,
-    }))
+    Ok((
+        id,
+        has_query,
+        json!({
+            "histograms": hist,
+            "fields": field_names,
+            "correlation": matrix,
+            "rows": kept_rows,
+            "definitionQuery": has_query,
+            "hiddenByQuery": hidden,
+        }),
+    ))
 }
 
 /// Converts text on the caller's thread for scripts and browser downloads. A streamed layer
@@ -5255,7 +5332,8 @@ fn converted(ds: &Dataset, p: &Value, download: Option<super::exports::Room>) ->
         None => encode(&rustgis_data::capped::Limit::none()).map_err(|e| e.to_string())?,
     };
     let target = ps(p, "path").unwrap_or(&ds.name);
-    let mut notes = rustgis_data::export_notes([(ds, ds.lonlat_extent())], target, rustgis_data::raster::Crs::LonLat);
+    let lonlat = ds.lonlat_extent_checked().map_err(|e| e.to_string())?;
+    let mut notes = rustgis_data::export_notes([(ds, lonlat)], target, rustgis_data::raster::Crs::LonLat);
     notes.extend(rustgis_data::unplaced_note(target, &ds.name, made.unplaced));
     // CSV holds a point a row, GPX a name for each feature and no areas; reading text back, CSV reads blanks as null and KML and GPX trim it.
     notes.extend(rustgis_data::io::export_losses_notes_in_lonlat(ds, format, name_field, target).map_err(|e| e.to_string())?);
@@ -5451,6 +5529,64 @@ fn suitability_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<supe
 mod tests {
     use super::{ChainMemStep, Crs, GridMeta, chain_peak_samples, metres_apart, mode_scratch_samples_for_workers};
     use rustgis_data::raster::GeoTransform;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn missing_analysis_fields_keep_the_code_and_project_unchanged() {
+        use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
+        use rustgis_geom::Coord;
+        use serde_json::json;
+        let mut s = crate::Session::new(crate::Project::default());
+        let mut points = Dataset::new("Sites", GeometryType::Point, vec![Field::new("n", FieldType::Double)]);
+        for c in [Coord::new(0.0, 0.0), Coord::new(1.0, 0.0), Coord::new(0.0, 1.0)] {
+            points.push(Some(Geometry::Point(c)), vec![Attr::Float(2.0)]);
+        }
+        crate::cmd::layer::add_dataset(&mut s, points);
+        let mut areas = Dataset::new("Areas", GeometryType::Polygon, vec![Field::new("n", FieldType::Integer)]);
+        areas.push(
+            Some(Geometry::Polygon(vec![vec![vec![
+                Coord::new(0.0, 0.0),
+                Coord::new(1.0, 0.0),
+                Coord::new(1.0, 1.0),
+                Coord::new(0.0, 1.0),
+                Coord::new(0.0, 0.0),
+            ]]])),
+            vec![Attr::Int(2)],
+        );
+        crate::cmd::layer::add_dataset(&mut s, areas);
+        s.run("layer.rename", &json!({"layer":"Sites", "name":"Renamed"})).unwrap();
+        assert!(s.undo());
+        let before = serde_json::to_value(&s.project).unwrap();
+        let history = (s.undo.len(), s.redo.len(), s.dirty());
+        let mut errors = Vec::new();
+        for prepared in [false, true] {
+            let p = json!({"layer":"Sites", "field":"absent", "cellSize":1});
+            let error = if prepared {
+                match super::raster_start(&mut s, "analysis.interpolate", &p) {
+                    Err(error) => error,
+                    Ok(_) => panic!("a missing field started a raster run"),
+                }
+            } else {
+                s.run("analysis.interpolate", &p).unwrap_err()
+            };
+            errors.push(error);
+            assert_eq!(serde_json::to_value(&s.project).unwrap(), before);
+            assert_eq!((s.undo.len(), s.redo.len(), s.dirty()), history);
+        }
+        errors.push(s.run("analysis.simulate", &json!({"layer":"Areas", "field":"absent"})).unwrap_err());
+        assert_eq!(serde_json::to_value(&s.project).unwrap(), before);
+        assert_eq!((s.undo.len(), s.redo.len(), s.dirty()), history);
+        // Correcting the name still runs both commands and each result can be undone.
+        s.run("analysis.interpolate", &json!({"layer":"Sites", "field":"N", "cellSize":1})).unwrap();
+        assert_eq!(s.map().layers.len(), 3);
+        assert!(s.undo());
+        let made = s.run("analysis.simulate", &json!({"layer":"Areas", "field":"n", "seed":3})).unwrap();
+        let id = made["layer"].as_u64().unwrap() as u32;
+        assert_eq!(s.map().layer(id).unwrap().dataset.features.len(), 2);
+        assert!(s.undo());
+        assert_eq!(s.map().layers.len(), 2);
+        assert_eq!(errors, ["[error.field-not-found] no field named 'absent'"; 3]);
+    }
 
     #[test]
     fn a_spacing_below_a_metre_is_not_said_as_zero() {

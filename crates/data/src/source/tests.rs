@@ -835,6 +835,49 @@ fn whole_read_budget_includes_padding_when_a_later_batch_widens() {
     assert_eq!(read.value(0, 63), &Value::Null);
 }
 
+/// A chunk that finishes a part packed by the chunk before is refused when the packed text, held
+/// while the part is decoded to take the new rows, would take the read past its budget.
+#[test]
+fn whole_read_budget_includes_the_packed_tail_a_chunk_decodes() {
+    struct Texts(SourceInfo);
+    fn chunk(from: u64) -> Vec<Feature> {
+        (from..from + 100).map(|id| Feature::new(id, None, vec![Value::Text(format!("{id:010000}"))])).collect()
+    }
+    impl FeatureSource for Texts {
+        fn info(&self) -> &SourceInfo {
+            &self.0
+        }
+        fn read(&self, _: &Request) -> Result<Batch> {
+            Ok(Batch { features: [chunk(0), chunk(100)].concat(), matched: 200, complete: true, ..Batch::default() })
+        }
+        fn visit_chunks(&self, _: Option<Extent>, _: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
+            visit(chunk(0))?;
+            visit(chunk(100))?;
+            Ok(Batch { matched: 200, complete: true, ..Batch::default() })
+        }
+    }
+    let source = Texts(SourceInfo {
+        name: "texts".into(),
+        format: "Test",
+        geometry_type: GeometryType::None,
+        fields: vec![Field::new("t", FieldType::Text)],
+        extent: Extent::EMPTY,
+        count: Some(200),
+        crs: "EPSG:4326".into(),
+        indexed: false,
+        notes: Default::default(),
+        zm_dropped: false,
+    });
+    // Exactly what the rows hold as read (a clone would trim their text's spare room): enough
+    // without the first part's packed text, which leaves room to pack it.
+    let (first, second) = (chunk(0), chunk(100));
+    let values = first.iter().chain(&second).map(|f| chunk_memory::feature_bytes(f) + size_of::<Feature>()).sum::<usize>() as u64;
+    let error = read_chunks(&source, values, None).unwrap_err().to_string();
+    assert!(error.contains("Clip or filter it first"), "{error}");
+    let (_, read) = read_chunks(&source, values + (2 << 20), None).unwrap();
+    assert_eq!(read.to_rows(), [first, second].concat());
+}
+
 /// A whole read of a source that can be read a chunk at a time holds what one read gives, and is
 /// refused once its features outgrow the memory budget (#1111).
 #[test]
@@ -1487,6 +1530,69 @@ fn a_gpkg_definition_with_heights_after_its_system_says_they_are_not_kept() {
     }
 }
 
+/// A compound definition (`COMPD_CS`) in a GeoPackage or a FlatGeobuf header says its heights
+/// aren't kept (#4859), beside a horizontal code, a compound one or none, as a vertical system after
+/// the definition's own does (#4815): they are recorded only in a layer's coordinate system block
+/// (#4753). Without heights, nothing is said.
+#[test]
+fn a_gpkg_compound_definition_says_its_heights_are_not_kept() {
+    let grid = r#"PROJCS["Hong_Kong_1980_Grid",GEOGCS["GCS_Hong_Kong_1980",DATUM["D_Hong_Kong_1980",SPHEROID["International_1924",6378388.0,297.0]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",836694.05],PARAMETER["False_Northing",819069.8],PARAMETER["Central_Meridian",114.1785555555556],PARAMETER["Scale_Factor",1.0],PARAMETER["Latitude_Of_Origin",22.31213333333334],UNIT["Meter",1.0]]"#;
+    let compound = format!(
+        r#"COMPD_CS["Hong Kong 1980 Grid + HKPD height",{grid},VERT_CS["HKPD height",VERT_DATUM["Hong Kong Principal Datum",2005],UNIT["metre",1]]]"#
+    );
+    // A compound code beside its own catalog WKT1, a `COMPD_CS` (EPSG:7410).
+    let compound_code = terrio_crs::SpatialRef::from_epsg(7410).ok().and_then(|sr| sr.to_wkt1_strict()).unwrap();
+    assert!(compound_code.starts_with("COMPD_CS["), "{compound_code}");
+    let p = dir().join("compound_definition.gpkg");
+    for (organization, code, definition, said) in [
+        ("EPSG", 2326, compound.as_str(), 1),
+        ("CUSTOM", 0, compound.as_str(), 1),
+        ("EPSG", 2326, grid, 0),
+        ("EPSG", 7410, compound_code.as_str(), 1),
+    ] {
+        write_custom_srs_gpkg(&p, organization, code, definition);
+        let desktop = open_path(&p, None).unwrap();
+        let browser = gpkg_mem::GpkgMemSource::open_shared(Shared(Arc::new(std::fs::read(&p).unwrap())), None).unwrap();
+        // A FlatGeobuf header with the same code and definition reads them as a GeoPackage does.
+        let fgb_path = dir().join("compound_definition.fgb");
+        let org = (organization == "EPSG").then_some("EPSG");
+        write_header_fgb(&fgb_path, org, i32::try_from(code).unwrap(), Some(definition), Coord::new(836_694.0, 819_070.0));
+        let fgb_desktop = open_path(&fgb_path, None).unwrap();
+        let fgb_browser = open_shared("point.fgb", Arc::new(std::fs::read(&fgb_path).unwrap()), None).unwrap();
+        for src in [desktop.as_ref(), &browser as &dyn FeatureSource, fgb_desktop.as_ref(), fgb_browser.as_ref()] {
+            let notes = &src.info().notes;
+            let dropped: Vec<_> = notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).collect();
+            assert_eq!(dropped.len(), said, "{organization} {code}: {:?}", notes.texts().collect::<Vec<_>>());
+        }
+    }
+}
+
+/// GDAL writes a compound system whose horizontal part is geographic as WKT2 alone, in
+/// `definition_12_063`, with `definition` left `undefined` (#4859): its heights are said not to be
+/// kept there too, beside its EPSG code; without heights, nothing is said.
+#[test]
+fn a_gpkg_wkt2_compound_definition_says_its_heights_are_not_kept() {
+    let wgs84 = r#"GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,2],AXIS["geodetic latitude (Lat)",north,ORDER[1]],AXIS["geodetic longitude (Lon)",east,ORDER[2]],ANGLEUNIT["degree",0.0174532925199433]]"#;
+    let compound = format!(
+        r#"COMPOUNDCRS["WGS 84 + EGM2008 height",{wgs84},VERTCRS["EGM2008 height",VDATUM["EGM2008 geoid"],CS[vertical,1],AXIS["gravity-related height (H)",up,LENGTHUNIT["metre",1]]],ID["EPSG",9518]]"#
+    );
+    let p = dir().join("wkt2_compound_definition.gpkg");
+    for (code, wkt2, said) in [(9518, compound.as_str(), 1), (4326, wgs84, 0)] {
+        write_wkt2_srs_gpkg(&p, "undefined", Some(wkt2), Coord::new(-149.9, 61.2));
+        let c = rusqlite::Connection::open(&p).unwrap();
+        c.execute("UPDATE gpkg_spatial_ref_sys SET organization = 'EPSG', organization_coordsys_id = ?1", [code]).unwrap();
+        drop(c);
+        let desktop = open_path(&p, None).unwrap();
+        let browser = gpkg_mem::GpkgMemSource::open_shared(Shared(Arc::new(std::fs::read(&p).unwrap())), None).unwrap();
+        for src in [desktop.as_ref(), &browser as &dyn FeatureSource] {
+            let notes = &src.info().notes;
+            let dropped: Vec<_> = notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).collect();
+            assert_eq!(dropped.len(), said, "EPSG:{code}: {:?}", notes.texts().collect::<Vec<_>>());
+            assert!(dropped.iter().all(|n| n.text.contains("'EGM2008 height'")), "{dropped:?}");
+        }
+    }
+}
+
 #[test]
 fn a_gpkg_system_without_an_epsg_code_is_read_from_its_definition() {
     // #1476: a custom row (organization CUSTOM, code 0) with the WKT of Origen-Nacional.
@@ -1532,9 +1638,9 @@ fn a_gpkg_system_without_an_epsg_code_is_read_from_its_definition() {
     for (_, notes) in custom_srs_reads(&p) {
         assert!(notes.iter().any(|n| n.contains("srs_id 300001") && n.contains("can't be read")), "{notes:?}");
     }
-    // The spec's undefined ids: -1 (cartesian) is assumed longitude/latitude, said; 0
-    // (geographic) is longitude/latitude, nothing to say.
-    for (id, said) in [(-1, true), (0, false)] {
+    // The spec's undefined ids: -1 (cartesian) is a local engineering system in metres, said
+    // (#1971); 0 (geographic) is longitude/latitude, nothing to say.
+    for (id, said) in [(-1, "undefined Cartesian system; read as a local engineering system in metres"), (0, "")] {
         write_custom_srs_gpkg(&p, "NONE", 300001, "undefined");
         rusqlite::Connection::open(&p)
             .unwrap()
@@ -1545,12 +1651,21 @@ fn a_gpkg_system_without_an_epsg_code_is_read_from_its_definition() {
             ))
             .unwrap();
         for (_, notes) in custom_srs_reads(&p) {
-            assert_eq!(
-                notes.iter().any(|n| n.contains(&format!("srs_id {id})")) && n.contains("has no EPSG code")),
-                said,
-                "{id}: {notes:?}"
-            );
+            let found: Vec<_> = notes.iter().filter(|n| n.contains(&format!("srs_id {id})"))).collect();
+            match said {
+                "" => assert!(found.is_empty(), "{id}: {notes:?}"),
+                said => assert!(found.len() == 1 && found[0].contains(said), "{id}: {notes:?}"),
+            }
         }
+        let desktop = open_path(&p, None).unwrap();
+        let browser = gpkg_mem::GpkgMemSource::open_shared(Shared(Arc::new(std::fs::read(&p).unwrap())), None).unwrap();
+        for src in [desktop.as_ref(), &browser as &dyn FeatureSource] {
+            let engineering = src.info().coordinate_system() == Some(crate::raster::Crs::Engineering);
+            assert_eq!(engineering, id == -1, "{id}");
+            let assumed = src.info().notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::AssumedEngineeringCrs)).count();
+            assert_eq!(assumed, usize::from(id == -1), "{id}: {:?}", src.info().notes.texts().collect::<Vec<_>>());
+        }
+        drop((desktop, browser));
     }
     // A row naming neither organization nor code but defining the system is read by its
     // definition, not as the system its id happens to be.
@@ -2418,7 +2533,7 @@ fn writes_points_lines_kmz_and_zipped_shapefiles() {
     ids.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![Value::Int(1 << 52)]);
     crate::io::write_path(&ids, &d.join("ids.shp")).unwrap();
     let (back, _) = crate::io::read_path(&d.join("ids.shp")).unwrap();
-    assert_eq!((back.value(0, 0), back.value(1, 0)), (&Value::Null, &Value::Int(1 << 52)));
+    assert_eq!((back.value(0, 0), back.value(1, 0)), (crate::ValueRef::Null, crate::ValueRef::Int(1 << 52)));
     // An upper-case .SHP keeps its name, so the path given is the file written.
     crate::io::write_path(&ids, &d.join("Upper.SHP")).unwrap();
     assert!(crate::io::read_path(&d.join("Upper.SHP")).is_ok());
@@ -7569,6 +7684,70 @@ fn a_geopackage_reads_some_fields_alone() {
     assert_eq!(some.features.len(), whole.features.len());
     for r in 0..some.features.len() {
         assert!(some.features.geometry(r).is_none());
+        assert_eq!((some.value(r, 0), some.value(r, 1)), (whole.value(r, 0), whole.value(r, 2)));
+    }
+    assert!(materialize_fields(src.as_ref(), &[2, 0]).is_none());
+    assert!(materialize_fields(src.as_ref(), &[3]).is_none());
+}
+
+/// A GeoParquet read of some fields reads only their columns besides the geometry, as the
+/// GeoPackage's does: their values for the rows a whole read gives, in its order, leaving out and
+/// counting the same unreadable rows, with no geometry. Places out of order or past the fields are
+/// read whole instead.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_geoparquet_reads_some_fields_alone() {
+    use arrow_array::{BinaryArray, Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field as AField, Schema};
+    let pts = points();
+    // Two rows a whole read can't read: a geometry that isn't WKB, and a point that isn't a number.
+    let wkbs: Vec<Vec<u8>> = pts
+        .iter()
+        .enumerate()
+        .map(|(i, (c, ..))| match i {
+            2 => vec![0],
+            6 => wkb::encode(&Geometry::Point(Coord::new(f64::NAN, 0.0))),
+            _ => wkb::encode(&Geometry::Point(*c)),
+        })
+        .collect();
+    let schema = Arc::new(Schema::new(vec![
+        AField::new("name", DataType::Utf8, false),
+        AField::new("geometry", DataType::Binary, false),
+        AField::new("value", DataType::Int64, false),
+        AField::new("note", DataType::Utf8, true),
+    ]));
+    let cols: Vec<arrow_array::ArrayRef> = vec![
+        Arc::new(StringArray::from(pts.iter().map(|p| p.1.clone()).collect::<Vec<_>>())),
+        Arc::new(BinaryArray::from(wkbs.iter().map(|w| w.as_slice()).collect::<Vec<_>>())),
+        Arc::new(Int64Array::from(pts.iter().map(|p| p.2).collect::<Vec<_>>())),
+        Arc::new(StringArray::from(pts.iter().map(|p| (p.2 % 3 != 0).then(|| format!("n{}", p.2))).collect::<Vec<_>>())),
+    ];
+    let geo = r#"{"version":"1.0.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":["Point"]}}}"#;
+    let props = ::parquet::file::properties::WriterProperties::builder()
+        .set_max_row_group_row_count(Some(50))
+        .set_key_value_metadata(Some(vec![::parquet::file::metadata::KeyValue::new("geo".to_string(), geo.to_string())]))
+        .build();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("grid.parquet");
+    let mut w = ::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), schema.clone(), Some(props)).unwrap();
+    w.write(&RecordBatch::try_new(schema, cols).unwrap()).unwrap();
+    w.close().unwrap();
+
+    let src = open_path(&path, None).unwrap();
+    let (whole, whole_report) = materialize(src.as_ref()).unwrap();
+    assert_eq!(whole_report.skipped, 2);
+    let names: Vec<&str> = src.info().fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["name", "value", "note"]);
+    let (some, report) = materialize_fields(src.as_ref(), &[0, 2]).unwrap().unwrap();
+    let kept: Vec<&str> = some.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(kept, ["name", "note"]);
+    assert_eq!(report.skipped, 2);
+    assert_eq!(report.messages, whole_report.messages);
+    assert_eq!(some.features.len(), pts.len() - 2);
+    assert_eq!(some.features.len(), whole.features.len());
+    for r in 0..some.features.len() {
+        assert!(some.features.geometry(r).is_none());
+        assert_eq!(some.features.row(r).map(|f| f.id()), whole.features.row(r).map(|f| f.id()));
         assert_eq!((some.value(r, 0), some.value(r, 1)), (whole.value(r, 0), whole.value(r, 2)));
     }
     assert!(materialize_fields(src.as_ref(), &[2, 0]).is_none());

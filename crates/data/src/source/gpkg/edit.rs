@@ -339,7 +339,7 @@ impl EditTable {
                 let same_nan = matches!((&previous, attr), (Value::Float(a), Value::Float(b)) if a.is_nan() && b.is_nan());
                 if previous != *attr && !same_nan {
                     sets.push(format!("{} = ?", quote(columns.get(c).ok_or_else(|| self.shape_error())?)));
-                    args.push(sql_value(attr, field.ty));
+                    args.push(sql_value(attr.view(), field.ty));
                     count_utc(&mut utc_dates, &mut fine_dates, i, attr, field.ty);
                 }
             }
@@ -436,7 +436,7 @@ impl EditTable {
                 if *attr != Value::Null {
                     let field = fields.get(i).ok_or_else(|| self.shape_error())?;
                     names.push(quote(columns.get(c).ok_or_else(|| self.shape_error())?));
-                    args.push(sql_value(attr, field.ty));
+                    args.push(sql_value(attr.view(), field.ty));
                     count_utc(&mut utc_dates, &mut fine_dates, i, attr, field.ty);
                 }
             }
@@ -602,6 +602,15 @@ impl EditTable {
     /// How edits held in `held` meet the table's coordinates.
     fn held(&self, held: Crs) -> Result<Held> {
         let own = self.coord_crs();
+        // Edits held in longitude/latitude of a table now read as a local engineering drawing (one
+        // in the undefined Cartesian system an older version took for longitude/latitude, #1971)
+        // would be written as Web Mercator metres: refused, the table left as it was.
+        if let Some(why) = held.engineering_mismatch(own) {
+            return Err(DataError::Format(format!(
+                "{}: {why}; add the table again with Add Data to edit it in its own metres",
+                self.table()
+            )));
+        }
         Ok(if held == own {
             Held::Own
         } else if held == Crs::LonLat {
@@ -789,7 +798,7 @@ impl FeatureWrites {
 /// Counts `attr` in field `i` when it is a date-time at an offset other than UTC's, which the
 /// save writes in UTC, and when it has digits past the millisecond, which it writes rounded.
 fn count_utc(counts: &mut [usize], fine: &mut [usize], i: usize, attr: &Value, ty: crate::FieldType) {
-    if crate::io::past_millisecond(attr, ty)
+    if crate::io::past_millisecond(attr.view(), ty)
         && let Some(n) = fine.get_mut(i)
     {
         *n += 1;
@@ -1803,7 +1812,7 @@ mod tests {
                 };
                 let layers: Vec<_> = layers.iter().map(|l| (l.name.clone(), l.geometry_type, rows(l))).collect();
                 let lost = report.messages.iter().filter(|n| n.loss == Some(LossCode::DroppedGeometry)).count();
-                (layers, lost, report.messages.texts().any(|t| t.contains("1 feature mixes points, lines or polygons")))
+                (layers, lost, report.messages.texts().any(|t| t.contains("1 feature has more than one geometry type")))
             })
         };
         let row = |id: u64, geometry: Option<Geometry>, name: &str| (id, geometry, name.to_string());
@@ -2232,6 +2241,34 @@ mod tests {
         assert!((minx - written.extent().min_x).abs() < 1.0);
         let reloaded = table.read_editable(MAX_EDITABLE).unwrap().features[0].geometry.clone().unwrap();
         assert_eq!(reloaded, written);
+    }
+
+    /// A table an older release held in longitude/latitude that now reads as a local engineering
+    /// drawing (the undefined Cartesian system, srs_id -1, #1971) refuses edits held so, which
+    /// would be written as Web Mercator metres: nothing is written. Held in its own system, they
+    /// are saved.
+    #[test]
+    fn gpkg_edits_held_in_lonlat_of_an_engineering_table_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drawing.gpkg");
+        let mut ds = crate::Dataset::new("roads", crate::GeometryType::Polyline, vec![]);
+        ds.push(Some(line(10.0)), vec![]);
+        super::super::write_in(&ds, &path, Crs::LonLat).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("UPDATE gpkg_contents SET srs_id = -1; UPDATE gpkg_geometry_columns SET srs_id = -1;")
+            .unwrap();
+        let table = EditTable::open(&path, "roads").unwrap();
+        assert_eq!(table.coord_crs(), Crs::Engineering);
+        let stored = blob_at(&path, 1);
+        let mut edits = update(&table, None);
+        edits.updates[0].0.geometry = Some(line(11.0));
+        let revision = table.read_editable(MAX_EDITABLE).unwrap().revision;
+        let e = table.save(&edits, &[], std::iter::empty(), &revision, Crs::LonLat).unwrap_err().to_string();
+        assert!(e.contains("local engineering system") && e.contains("Add Data"), "{e}");
+        assert_eq!(blob_at(&path, 1), stored, "nothing written");
+        let saved = table.save(&edits, &[], std::iter::empty(), &revision, Crs::Engineering).unwrap().unwrap();
+        assert_eq!(saved.features[0].geometry, Some(line(11.0)));
     }
 
     #[test]

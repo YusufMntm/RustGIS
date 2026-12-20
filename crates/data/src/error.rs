@@ -84,6 +84,11 @@ error_codes! {
         "The requested field is not in the resolved layer or standalone table.",
         "Check the field name in the target data. Choose an existing field or add it before retrying.",
     ),
+    RowNotFound => (
+        "error.row-not-found",
+        "The requested row number is not present in the resolved layer or standalone table.",
+        "Open the target's current rows and choose an existing row. Command row numbers start at 0 and can change after deletion or reload.",
+    ),
     TableNotFound => (
         "error.table-not-found",
         "The requested standalone table is not in the current project.",
@@ -104,6 +109,11 @@ error_codes! {
         "A required external program or its launch dependency could not be found when starting it.",
         "Check that the external program used by this operation and its runtime dependencies are installed. Check its configured program folder and PATH, then retry.",
     ),
+    ProgramLaunchDenied => (
+        "error.program-launch-denied",
+        "The operating system refused to start a required external program.",
+        "Check execution permissions and security settings for the program, its folder and runtime dependencies. Check the configured program folder and PATH, or reinstall the program, then retry.",
+    ),
     FileNotFound => (
         "error.file-not-found",
         "A requested file, folder or program could not be found.",
@@ -123,6 +133,11 @@ error_codes! {
         "error.operation-not-permitted",
         "This caller or imported item is not permitted to perform this operation.",
         "Follow the diagnostic's guidance for the caller or imported item. Use a permitted caller or recreate the imported steps as instructed; approval does not remove every restriction.",
+    ),
+    OperationCancelled => (
+        "error.operation-cancelled",
+        "The operation was stopped at the caller's request.",
+        "Run the operation again when you are ready.",
     ),
     ProjectPathRequired => (
         "error.project-path-required",
@@ -204,6 +219,16 @@ error_codes! {
         "The operation works on the selected features or rows, and none are selected.",
         "Select the features or rows to work on, for example with Select by Attributes or by clicking them on the map, then run it again.",
     ),
+    NetworkTimeout => (
+        "error.network-timeout",
+        "A network request reached its time limit before it finished.",
+        "Check the connection and that the service is available, then retry. If the request is large, ask for less data.",
+    ),
+    NetworkUnreachable => (
+        "error.network-unreachable",
+        "The request could not connect to or communicate with the remote service.",
+        "Check the address, the connection and that the service is available, then retry. If a secure connection was refused because of its certificate, retrying won't help: check the certificate and the computer's date and time.",
+    ),
 }
 
 // Typed errors without a classified cause can contain arbitrary file or layer names.
@@ -217,10 +242,54 @@ pub(crate) fn uncoded_with_context(message: &str, context: impl std::fmt::Displa
 #[error("{0}")]
 pub(crate) struct MissingProgram(#[source] pub(crate) std::io::Error);
 
+/// A known failed launch, retaining the program and the operating system's owned cause.
+#[derive(Debug, thiserror::Error)]
+#[error("the operating system refused to start external program '{program}': {source}")]
+pub(crate) struct ProgramLaunchDenied {
+    pub(crate) program: String,
+    #[source]
+    pub(crate) source: std::io::Error,
+}
+
+impl ProgramLaunchDenied {
+    pub(crate) fn redact(self, secret: &str) -> Self {
+        Self { program: crate::without_secret(self.program, secret), source: crate::redact_io(self.source, secret) }
+    }
+}
+
+/// Caller context retaining an owned system error's display, source and captured diagnostic code.
+#[derive(Debug, thiserror::Error)]
+#[error("{context}: {}", crate::io_text(.source))]
+pub(crate) struct IoContext {
+    context: String,
+    code: Option<ErrorCode>,
+    #[source]
+    source: std::io::Error,
+}
+
+impl IoContext {
+    pub(crate) fn redact(self, secret: &str) -> Self {
+        Self { context: crate::without_secret(self.context, secret), code: self.code, source: crate::redact_io(self.source, secret) }
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) fn io_with_context(source: std::io::Error, context: impl std::fmt::Display) -> std::io::Error {
+    // Readers recognise a guard refusal's concrete marker, rather than its I/O kind.
+    if crate::open_guard::refusal(&source) {
+        return source;
+    }
+    let code = ErrorCode::of_io(&source);
+    std::io::Error::new(source.kind(), IoContext { context: context.to_string(), code, source })
+}
+
 impl ErrorCode {
     /// A typed terminal I/O failure; guard refusals and carried cancellation retain their own
     /// meaning instead of becoming generic filesystem errors.
     pub fn of_io(error: &std::io::Error) -> Option<Self> {
+        if let Some(context) = error.get_ref().and_then(|inner| inner.downcast_ref::<IoContext>()) {
+            return context.code;
+        }
         if crate::open_guard::refusal(error)
             || error
                 .get_ref()
@@ -231,6 +300,9 @@ impl ErrorCode {
         }
         if error.get_ref().is_some_and(|inner| inner.is::<MissingProgram>()) {
             return Some(Self::MissingProgram);
+        }
+        if error.get_ref().is_some_and(|inner| inner.is::<ProgramLaunchDenied>()) {
+            return Some(Self::ProgramLaunchDenied);
         }
         Self::from_io_kind(error.kind())
     }

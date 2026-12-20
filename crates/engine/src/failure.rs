@@ -1,7 +1,7 @@
 //! What a failed command is known to have left, worked out where commands run rather than said by
 //! each of them.
 
-use rustgis_data::cmd_error::{CmdError, Outcome};
+use rustgis_data::cmd_error::{CmdError, Failed, Outcome};
 use rustgis_data::subject::Subject;
 use rustgis_map::Camera;
 use serde_json::Value;
@@ -37,6 +37,32 @@ struct Standing {
     active_layer: Option<u32>,
     cameras: Vec<(u64, Camera)>,
     selections: Option<u64>,
+}
+
+/// The initiating map and layer of a background operation.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+pub struct StartedOn {
+    opened: u64,
+    map: u64,
+    layer: Option<LayerKey>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StartedOn {
+    pub(crate) fn new(opened: u64, map: u64, layer: Option<LayerKey>) -> Self {
+        Self { opened, map: layer.map_or(map, |key| key.map), layer }
+    }
+}
+
+/// Observes a background start only until admission and preparation return.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub struct BackgroundStart {
+    before: Standing,
+    notice: u64,
+    command: &'static str,
+    on: StartedOn,
 }
 
 /// Whether `layer` in the parameters of `spec` is its own, not a key it ignores.
@@ -110,9 +136,10 @@ impl Session {
         let before = self.standing(track_selections);
         // A style still loading is followed before the command, outside it: it may fetch.
         self.attempt = Attempt { disturbed: self.style_view.is_some(), ..Attempt::default() };
+        let mark = self.notice_mark();
         let result = f(self);
         let attempt = std::mem::take(&mut self.attempt);
-        result.map_err(|message| {
+        let result = result.map_err(|message| {
             let spec = self.registry.get(id).copied();
             let reach = attempt.reach.union(spec.map_or(Effects::NONE, |spec| spec.effects));
             let only_out = spec.is_some_and(|spec| only_reads_and_writes_out(&spec, reach));
@@ -135,7 +162,109 @@ impl Session {
                     .and_then(|spec| self.named_condition_layer(&spec, params)),
             };
             CmdError::new(message, layer.map(|id| Subject::Layer { id }), outcome)
-        })
+        });
+        if let Err(error) = &result {
+            self.keep_failed(mark, error);
+        }
+        result
+    }
+
+    /// Begins a dispatch that only admits or prepares background work. This costs the same
+    /// regardless of how many features are selected.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn begin_background_start(&mut self, command: &'static str, params: &Value) -> BackgroundStart {
+        let before = self.standing(false);
+        let map = self.map();
+        let layer = self
+            .registry
+            .get(command)
+            .filter(|spec| self.policy_user() && reads_layer(spec) && !params.get("layer").is_some_and(Value::is_array))
+            .and_then(|spec| self.named_condition_layer(spec, params))
+            .and_then(|id| map.layer(id))
+            .map(|layer| LayerKey::of(map, layer));
+        let on = StartedOn::new(self.opened, before.active_map, layer);
+        self.attempt = Attempt { disturbed: self.style_view.is_some(), ..Attempt::default() };
+        BackgroundStart { before, notice: self.notice_mark(), command, on }
+    }
+
+    /// Reports a start refusal at a dispatch whose errors already go to the status bar.
+    /// Only refusals known to precede work can use the comparison without selections.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn end_background_start(&mut self, mark: BackgroundStart, result: &CmdResult) {
+        let attempt = std::mem::take(&mut self.attempt);
+        if let Err(error) = result {
+            let on = if let Some(key) = attempt.layer { StartedOn::new(mark.on.opened, key.map, Some(key)) } else { mark.on };
+            if self.opened != on.opened {
+                let text = Self::redacted(error);
+                self.ensure_background_error_notice(mark.notice, mark.command, &text);
+                return;
+            }
+            // Save can reach its preparer before finding it has no path. That check comes
+            // before it takes the project snapshot or prepares a write.
+            let missing_save_path = mark.command == "project.save"
+                && rustgis_data::error::ErrorCode::from_message(error) == Some(rustgis_data::error::ErrorCode::ProjectPathRequired);
+            let outcome = if (!attempt.began || missing_save_path) && !attempt.disturbed && self.standing(false) == mark.before {
+                Outcome::Unchanged
+            } else {
+                Outcome::NotStated
+            };
+            self.keep_background_failure(mark.notice, mark.command, error, on, outcome);
+        }
+    }
+
+    /// Keeps a background failure with the notice that reports it, creating the notice when the
+    /// dispatch hasn't already reported it. A result from a closed project keeps its old notice.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn keep_background_failure(&mut self, mark: u64, command: &'static str, error: &str, on: StartedOn, outcome: Outcome) {
+        if self.opened != on.opened {
+            return;
+        }
+        let text = Self::redacted(error);
+        self.ensure_background_error_notice(mark, command, &text);
+        let failed = Failed {
+            outcome,
+            subject: on.layer.map(|key| Subject::Layer { id: key.id }),
+            map: Some(on.map),
+            layer_instance: on.layer.map(|key| key.instance),
+        };
+        self.attach_failed(mark, &text, failed, Some(command));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ensure_background_error_notice(&mut self, mark: u64, command: &'static str, text: &rustgis_data::diagnostics::Redacted) {
+        if !self.notices_since(mark).iter().any(|notice| notice.error && notice.text == text.as_str()) {
+            use rustgis_data::diagnostics::Severity;
+            self.publish_notice(text.clone(), Severity::Error, Some(command), None, false, None);
+        }
+    }
+
+    /// Keeps what is known of `error` with the notice its run said it in, since `mark`, and with
+    /// that notice's history entry, so the front ends can say what it left and offer what fixes it.
+    fn keep_failed(&mut self, mark: u64, error: &CmdError) {
+        let text = Self::redacted(error.message());
+        let subject = error.subject().cloned();
+        let map = self.map().instance_id();
+        let layer_instance = match &subject {
+            Some(Subject::Layer { id } | Subject::Feature { layer: id, .. }) => self.map().layer(*id).map(|layer| layer.instance_id()),
+            None => None,
+        };
+        let failed = Failed { outcome: error.outcome(), subject, map: Some(map), layer_instance };
+        self.attach_failed(mark, &text, failed, None);
+    }
+
+    fn attach_failed(&mut self, mark: u64, text: &rustgis_data::diagnostics::Redacted, failed: Failed, command: Option<&'static str>) {
+        let since = usize::try_from(self.notices_given.saturating_sub(mark)).unwrap_or(usize::MAX).min(self.notices.len());
+        let start = self.notices.len() - since;
+        let said = self.notices.iter_mut().skip(start).rev().find(|notice| notice.error && notice.text == text.as_str());
+        if let Some(notice) = said {
+            if let Some(command) = command {
+                notice.command = Some(command.into());
+            }
+            if let Some(record) = notice.record {
+                self.diagnostics.failed(record, failed.clone());
+            }
+            notice.failed = Some(failed);
+        }
     }
 }
 
@@ -175,6 +304,28 @@ mod tests {
         assert_eq!((failed.outcome(), failed.subject(), failed.code()), (Outcome::Unchanged, None, Some(ErrorCode::LayerNotFound)));
         let failed = s.run_detailed("no.such", &Value::Null).unwrap_err();
         assert_eq!((failed.outcome(), failed.code()), (Outcome::Unchanged, Some(ErrorCode::UnknownCommand)));
+    }
+
+    #[test]
+    fn the_notice_and_its_history_entry_keep_what_a_failure_left() {
+        let mut s = Session::new(sample::world_project());
+        let cities_instance = s.map().layer_by_name("Cities").map(|layer| layer.instance_id());
+        let failed = s.run_detailed("layer.rename", &json!({"layer": "Cities", "name": ""})).unwrap_err();
+        let notice = s.notices.iter().rev().find(|n| n.error).cloned().unwrap();
+        let kept = notice.failed().cloned().unwrap();
+        assert_eq!(
+            (kept.outcome, &kept.subject, kept.map, kept.layer_instance),
+            (failed.outcome(), &cities(&s), Some(s.map().instance_id()), cities_instance)
+        );
+        let record = s.diagnostics.records().into_iter().find(|r| Some(r.id) == notice.record()).unwrap();
+        assert_eq!(record.failed, Some(kept));
+        // A failure with no layer subject still records the map it ran in.
+        s.run_detailed("select.zoomTo", &json!({})).unwrap_err();
+        let map_only = s.notices.iter().rev().find(|n| n.error).and_then(|n| n.failed()).cloned().unwrap();
+        assert_eq!((map_only.subject, map_only.map, map_only.layer_instance), (None, Some(s.map().instance_id()), None));
+        // `Session::run` says the same error with nothing known beside it.
+        s.run("layer.rename", &json!({"layer": "Cities", "name": ""})).unwrap_err();
+        assert_eq!(s.notices.last().map(|n| (n.error, n.failed().is_none())), Some((true, true)));
     }
 
     #[test]
@@ -292,6 +443,72 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn remaining_field_raster_and_convert_field_codes() {
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let unknown = RemoveOnDrop(std::env::temp_dir().join(format!("rustgis-unsupported-raster-{}.xyzzy", std::process::id())));
+        std::fs::write(&unknown.0, "x").unwrap();
+
+        let direct_read = crate::cmd::raster::read_raster_as(unknown.0.to_str().unwrap(), None, false, false, None).err().unwrap();
+        assert_eq!(ErrorCode::from_message(&direct_read), Some(ErrorCode::UnsupportedFormat), "{direct_read}");
+        let bytes_err = rustgis_data::raster::read_bytes("unknown.xyzzy", b"x").unwrap_err();
+        assert_eq!(ErrorCode::from_message(&bytes_err.with_context("unknown.xyzzy")), Some(ErrorCode::UnsupportedFormat));
+
+        let missing_tif = std::env::temp_dir().join("rustgis-no-such-folder").join("tile.tif");
+        let cases = [
+            ("stac.addMosaic", json!({"path": &unknown.0}), ErrorCode::UnsupportedFormat),
+            ("raster.mosaic", json!({"inputs": [&missing_tif, &missing_tif]}), ErrorCode::FileNotFound),
+            ("edit.convertField", json!({"layer": "Cities", "field": "name"}), ErrorCode::MissingParameter),
+            ("edit.convertField", json!({"layer": "Cities", "field": "name", "type": 5}), ErrorCode::InvalidParameter),
+            ("data.domain", json!({"layer": "Cities", "field": "nofield", "min": 0, "max": 5}), ErrorCode::FieldNotFound),
+            ("data.domain", json!({"layer": "Cities", "field": "nofield", "clear": true}), ErrorCode::FieldNotFound),
+            (
+                "gp.run",
+                json!({"tool": "kernelDensity", "params": {"input": "Cities", "crs": "EPSG:3857", "field": "nofield"}}),
+                ErrorCode::FieldNotFound,
+            ),
+            (
+                "gp.run",
+                json!({"tool": "serviceArea", "params": {"network": "Rivers", "facilities": "Cities", "costField": "nofield", "breaks": "1000"}}),
+                ErrorCode::FieldNotFound,
+            ),
+            (
+                "analysis.route",
+                json!({"layer": "Rivers", "from": [0.0, 0.0], "to": [1.0, 1.0], "costField": "nofield"}),
+                ErrorCode::FieldNotFound,
+            ),
+        ];
+        for (id, params, code) in cases {
+            let mut s = Session::new(sample::world_project());
+            let failed = s.run_detailed(id, &params).unwrap_err();
+            assert_eq!(failed.code(), Some(code), "{id}: {failed}");
+            if id == "edit.convertField" && params.get("type") == Some(&json!(5)) {
+                assert!(failed.message().contains("type must be text"), "{failed}");
+            }
+        }
+
+        // Background preparation for edit.convertField returns the same coded type errors.
+        for (params, code, expected) in [
+            (json!({"layer": "Cities", "field": "name"}), ErrorCode::MissingParameter, "type is required"),
+            (json!({"layer": "Cities", "field": "name", "type": 5}), ErrorCode::InvalidParameter, "type must be text"),
+            (json!({"layer": "Cities", "field": "name", "type": "blob"}), ErrorCode::InvalidParameter, "isn't a type"),
+        ] {
+            let mut s = Session::new(sample::world_project());
+            let err = match crate::cmd::reads::read_ahead(&mut s, "edit.convertField", &params) {
+                Ok(_) => panic!("expected read_ahead error for {params}"),
+                Err(e) => e,
+            };
+            assert_eq!(ErrorCode::from_message(&err), Some(code), "{params}: {err}");
+            assert!(err.contains(expected), "{params}: {err}");
+        }
+    }
+
     #[test]
     fn a_failed_script_is_taken_back_whole() {
         let mut s = Session::new(sample::world_project());
@@ -315,5 +532,159 @@ mod tests {
         let existing = s.run_scoped(Scope::peer(), &Call::command("layer.rename", json!({"layer": "Cities", "name": "x"}))).unwrap_err();
         let missing = s.run_scoped(Scope::peer(), &Call::command("layer.rename", json!({"layer": "Nowhere", "name": "x"}))).unwrap_err();
         assert_eq!((existing.subject(), missing.subject()), (None, None));
+    }
+
+    /// Explicit missing-field lookups keep their diagnostics across styling, inspection and export
+    /// preparation; a refused request changes neither data nor the pending way back.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn named_field_refusals_keep_their_code_and_leave_state_alone() {
+        use rustgis_data::error::ErrorCode;
+        use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell};
+        let mut s = Session::new(crate::Project::default());
+        let fields = vec![Field::new("name", FieldType::Text), Field::new("n", FieldType::Double)];
+        let mut ds = Dataset::new("Fields", GeometryType::Point, fields.clone());
+        ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![Cell::Text("A".into()), Cell::Float(10.0)]);
+        ds.push(Some(Geometry::Point(Coord::new(2.0, 2.0))), vec![Cell::Text("B".into()), Cell::Float(20.0)]);
+        let id = s.map_mut().add_dataset(ds);
+        let mut table = Dataset::new("Rows", GeometryType::None, fields);
+        table.push(None, vec![Cell::Text("A".into()), Cell::Float(10.0)]);
+        s.project.tables.push(crate::project::Table::new(9001, table));
+        s.run("layer.symbology", &json!({"layer": id, "type": "unique", "field": "name"})).unwrap();
+        s.run("layer.rename", &json!({"layer": id, "name": "Temporary"})).unwrap();
+        assert!(s.undo());
+        let project = serde_json::to_value(&s.project).unwrap();
+        let history = (s.undo_depth(), s.redo_labels().collect::<Vec<_>>(), s.dirty());
+        let mut errors = Vec::new();
+        for (command, params) in [
+            ("layer.markerRotation", json!({"layer": id, "field": "gone"})),
+            ("labels.field", json!({"layer": id, "field": "gone"})),
+            ("layer.sizeBy", json!({"layer": id, "field": "gone"})),
+            ("layer.diagram", json!({"layer": id, "kind": "pie", "fields": ["gone"], "size": 8})),
+            ("layer.classStyle", json!({"layer": id, "create": true, "field": "gone", "value": "C", "color": "#123456"})),
+            ("table.statistics", json!({"layer": id, "field": " gone "})),
+            ("info.chart", json!({"layer": id, "group": " gone "})),
+            ("info.chart", json!({"layer": id, "group": "name", "statistic": "sum", "field": "gone"})),
+            ("info.chart", json!({"layer": id, "form": "scatter", "x": "gone", "y": "n"})),
+        ] {
+            let error = s.run(command, &params).unwrap_err();
+            assert!(error.ends_with("no field named 'gone'"), "{command}: {error}");
+            errors.push(ErrorCode::from_message(&error));
+            assert_eq!(serde_json::to_value(&s.project).unwrap(), project, "{command}");
+            assert_eq!((s.undo_depth(), s.redo_labels().collect::<Vec<_>>(), s.dirty()), history, "{command}");
+        }
+        for (command, params) in [
+            ("table.statistics", json!({"layer": id, "field": "gone"})),
+            ("info.chart", json!({"layer": id, "group": "gone"})),
+            ("layer.sizeBy", json!({"layer": id, "field": "gone"})),
+        ] {
+            let ahead = crate::cmd::reads::read_ahead(&mut s, command, &params).unwrap();
+            assert!(!ahead.reads(), "{command}: a missing field needs no worker");
+            let read = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
+            let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
+            assert!(error.ends_with("no field named 'gone'"), "{command}: {error}");
+            errors.push(ErrorCode::from_message(&error));
+            assert_eq!(serde_json::to_value(&s.project).unwrap(), project);
+            assert_eq!((s.undo_depth(), s.redo_labels().collect::<Vec<_>>(), s.dirty()), history);
+        }
+        let path = std::env::temp_dir().join(format!("rustgis-named-field-{}.csv", std::process::id()));
+        assert!(!path.exists(), "the test owns a new output path");
+        let params = json!({"table": "Rows", "path": path, "sort": [{"field": "gone"}]});
+        for ahead in [false, true] {
+            let error = if ahead {
+                crate::cmd::exports::export_start(&mut s, "share.exportTable", &params).err().unwrap()
+            } else {
+                s.run("share.exportTable", &params).unwrap_err()
+            };
+            assert!(error.ends_with("no field named 'gone'"), "{error}");
+            errors.push(ErrorCode::from_message(&error));
+            assert!(!path.exists());
+            assert_eq!(serde_json::to_value(&s.project).unwrap(), project);
+            assert_eq!((s.undo_depth(), s.redo_labels().collect::<Vec<_>>(), s.dirty()), history);
+        }
+        // Existing field names still work, including the inspectors' surrounding-space fallback.
+        assert_eq!(s.run("table.statistics", &json!({"layer": id, "field": " n "})).unwrap()["mean"], 15.0);
+        assert!(s.run("info.chart", &json!({"layer": id, "group": " name "})).is_ok());
+        for (command, params) in [
+            ("layer.markerRotation", json!({"layer": id, "field": "n"})),
+            ("labels.field", json!({"layer": id, "field": "name"})),
+            ("layer.sizeBy", json!({"layer": id, "field": "n"})),
+            ("layer.diagram", json!({"layer": id, "kind": "pie", "fields": ["n"], "size": 8})),
+            ("layer.classStyle", json!({"layer": id, "create": true, "field": "name", "value": "C", "color": "#123456"})),
+        ] {
+            let depth = s.undo_depth();
+            s.run(command, &params).unwrap();
+            assert_eq!(s.undo_depth(), depth + 1, "{command}");
+            assert!(s.undo());
+        }
+        let params = json!({"table": "Rows", "path": path, "sort": [{"field": "name"}]});
+        s.run("share.exportTable", &params).unwrap();
+        assert!(path.is_file());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(errors, vec![Some(ErrorCode::FieldNotFound); 14]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_start_keeps_the_layer_and_compares_the_project() {
+        let mut s = Session::new(sample::world_project());
+        let map_id = s.map().instance_id();
+        let cities_layer = s.map().layer_by_name("Cities").unwrap();
+        let cities_id = cities_layer.id;
+        let cities_instance = cities_layer.instance_id();
+        let countries_key = crate::policy::LayerKey::of(s.map(), s.map().layer_by_name("Countries").unwrap());
+
+        // Refused before work begins: keeps the named layer and reports Outcome::Unchanged.
+        let mark = s.begin_background_start("share.exportLayer", &json!({"layer": "Cities", "path": "/tmp/out.geojson"}));
+        let busy: crate::CmdResult = Err("Export Features is still running".into());
+        s.end_background_start(mark, &busy);
+        let notice = s.notices.last().cloned().unwrap();
+        let kept = notice.failed().cloned().unwrap();
+        assert_eq!(notice.command(), Some("share.exportLayer"));
+        assert_eq!(
+            (kept.outcome, &kept.subject, kept.map, kept.layer_instance),
+            (Outcome::Unchanged, &Some(Subject::Layer { id: cities_id }), Some(map_id), Some(cities_instance))
+        );
+        let record = s.diagnostics.records().into_iter().find(|r| Some(r.id) == notice.record()).unwrap();
+        assert_eq!(record.failed, Some(kept));
+
+        // Save reaching its preparer before finding no path still reports Outcome::Unchanged.
+        let mark = s.begin_background_start("project.save", &json!({}));
+        s.attempt.began = true;
+        let no_path: crate::CmdResult = Err(ErrorCode::ProjectPathRequired.message("no path"));
+        s.end_background_start(mark, &no_path);
+        assert_eq!(s.notices.last().and_then(|n| n.failed()).map(|f| f.outcome), Some(Outcome::Unchanged));
+
+        // Any other failure after work began (or when disturbed) leaves the outcome unstated,
+        // and `attempt.layer` overrides the layer captured before start.
+        let mark = s.begin_background_start("share.exportLayer", &json!({"path": "/tmp/out.geojson"}));
+        s.attempt.began = true;
+        s.attempt.layer = Some(countries_key);
+        let failed: crate::CmdResult = Err("preparer failed".into());
+        s.end_background_start(mark, &failed);
+        let kept = s.notices.last().and_then(|n| n.failed()).cloned().unwrap();
+        assert_eq!(
+            (kept.outcome, kept.subject, kept.map, kept.layer_instance),
+            (Outcome::NotStated, Some(Subject::Layer { id: countries_key.id }), Some(countries_key.map), Some(countries_key.instance))
+        );
+
+        // Replacing the project during a start still publishes the error notice without attaching
+        // a `Failed` bound to the closed project.
+        let stale_on = crate::StartedOn::new(s.opened, map_id, Some(countries_key));
+        let mark = s.begin_background_start("project.save", &json!({}));
+        s.opened += 1;
+        let notice_mark = s.notice_mark();
+        let replaced_err: crate::CmdResult = Err("replaced during start".into());
+        s.end_background_start(mark, &replaced_err);
+        let notice = s.notices_since(notice_mark).last().cloned().unwrap();
+        assert!(notice.error && notice.text == "replaced during start");
+        assert!(notice.failed().is_none());
+        let record = s.diagnostics.records().into_iter().find(|r| Some(r.id) == notice.record()).unwrap();
+        assert_eq!((record.source.as_str(), record.failed), ("project.save", None));
+
+        // A late background failure from a closed project does not attach or publish onto the new one.
+        let before = s.notice_mark();
+        s.keep_background_failure(before, "share.exportLayer", "late failure", stale_on, Outcome::ProjectUnchanged);
+        assert!(s.notices_since(before).is_empty());
     }
 }

@@ -667,6 +667,29 @@ impl Crs {
         }
     }
 
+    /// Whether this CRS is Web Mercator (EPSG:3857) or a custom definition equivalent to it
+    /// (for example a GeoTIFF Mercator that arrived as `Crs::Custom`) (#2643).
+    pub fn is_web_mercator(self) -> bool {
+        match self {
+            Crs::WebMercator => true,
+            Crs::LonLat | Crs::Engineering => false,
+            Crs::Epsg(code) => Self::from_epsg(u32::from(code)) == Some(Crs::WebMercator),
+            Crs::Custom(_) => {
+                let Ok(t) = self.transformer().map(Transformer::unnoted) else { return false };
+                if t.is_geographic() {
+                    return false;
+                }
+                let Ok(wm) = Crs::WebMercator.transformer().map(Transformer::unnoted) else { return false };
+                const CHECKS: [(f64, f64); 4] = [(0.0, 0.0), (10.0, 45.0), (-120.0, -30.0), (150.0, 60.0)];
+                CHECKS.iter().all(|&(lon, lat)| {
+                    let c = Coord::new(lon, lat);
+                    let (Some(a), Some(b)) = (t.from_lonlat(c), wm.from_lonlat(c)) else { return false };
+                    a.is_finite() && b.is_finite() && (a.x - b.x).hypot(a.y - b.y) <= 1.0
+                })
+            }
+        }
+    }
+
     /// Degrees per unit of a geographic system's coordinates: 1 for one in degrees, 0.9 for one
     /// held in grads (100 to a right angle); 1 for a system that isn't geographic or whose
     /// conversion can't be made.
@@ -2473,6 +2496,10 @@ const NOTED_HERE: usize = 8;
 
 thread_local! {
     static CONVERTED: std::sync::Arc<Converted> = std::sync::Arc::default();
+    /// How many times this thread noted a conversion through a marked transformer
+    /// ([`ConvertMark::hit`]), so [`converted_during`] can tell whether a synchronous call
+    /// converted any place without draining [`CONVERTED`].
+    static CONVERT_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The marks made on another thread that this one has noted into its own [`CONVERTED`], by
     /// their number and the look they were noted for.
     static HERE: std::cell::RefCell<[(u64, u64); NOTED_HERE]> = const { std::cell::RefCell::new([(0, u64::MAX); NOTED_HERE]) };
@@ -2530,6 +2557,7 @@ impl ConvertMark {
 
     pub(crate) fn hit(&self) {
         use std::sync::atomic::Ordering::Relaxed;
+        let _ = CONVERT_HITS.try_with(|n| n.set(n.get().wrapping_add(1)));
         let worker = WORKER_SET.try_with(|w| w.borrow().clone()).ok().flatten();
         if let Some(target) = worker {
             let looked = target.looked.load(Relaxed);
@@ -2610,6 +2638,15 @@ pub fn with_worker_scope<R>(scope: &WorkerScope, f: impl FnOnce() -> R) -> R {
 pub fn on_worker<R>(f: impl FnOnce() -> R) -> R {
     let here = CONVERTED.try_with(std::sync::Arc::clone).ok();
     with_worker_scope(&WorkerScope(here), f)
+}
+
+/// Runs `f` on this thread and returns its result together with whether it converted any place
+/// through a marked system ([`take_converted`]), without draining what was already noted.
+pub fn converted_during<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let before = CONVERT_HITS.try_with(std::cell::Cell::get).unwrap_or(0);
+    let out = f();
+    let after = CONVERT_HITS.try_with(std::cell::Cell::get).unwrap_or(before);
+    (out, after != before)
 }
 
 /// The systems, by [`note_used`]'s key, that coordinates went through since this thread last
@@ -2796,7 +2833,7 @@ impl Transformer {
     }
 
     /// Notes a conversion through it ([`take_converted`]).
-    fn converted(&self) {
+    pub(super) fn converted(&self) {
         if let Some(mark) = &self.mark {
             mark.hit();
         }
@@ -2903,6 +2940,16 @@ impl Transformer {
     /// Longitude/latitude to native coordinates as the projection gives them, without checking
     /// that they come back (a map's projection checks that itself, where it folds).
     pub fn from_lonlat_unchecked(&self, c: Coord) -> Option<Coord> {
+        let out = self.from_lonlat_unchecked_unnoted(c);
+        if out.is_some() && matches!(self.kind, Kind::Terrio(_)) {
+            self.converted();
+        }
+        out
+    }
+
+    /// [`Transformer::from_lonlat_unchecked`], not noted ([`take_converted`]): for a measure that
+    /// keeps none of the places (where a frame's centre falls on its map, its scale there).
+    pub fn from_lonlat_unchecked_unnoted(&self, c: Coord) -> Option<Coord> {
         let out = match &self.kind {
             Kind::LonLat => c,
             Kind::Merc => lonlat_to_merc(c),
@@ -2912,11 +2959,7 @@ impl Transformer {
                     return None;
                 }
                 let (x, y) = live.now().from_lonlat.transform(c.x, c.y).ok()?;
-                let out = Coord::new(x, y);
-                if out.is_finite() {
-                    self.converted();
-                }
-                out
+                Coord::new(x, y)
             }
         };
         out.is_finite().then_some(out)
@@ -2928,6 +2971,21 @@ impl Transformer {
             Kind::LonLat => true,
             Kind::Merc | Kind::Engineering => false,
             Kind::Terrio(live) => live.first.geographic,
+        }
+    }
+
+    /// For a geographic coordinate system, `(lat_first, longitude_period)` where `longitude_period`
+    /// is one full turn in the CRS's native angular units (360 for degrees, 400 for grads) and
+    /// `lat_first` is true when longitude sits on the second axis (#2643).
+    pub fn geographic_longitude_turn(&self) -> Option<(bool, f64)> {
+        match &self.kind {
+            Kind::LonLat => Some((false, 360.0)),
+            Kind::Merc | Kind::Engineering => None,
+            Kind::Terrio(live) => live.first.geographic.then(|| {
+                let unit = live.first.unit;
+                let turn = if unit.is_finite() && unit > 0.0 { 360.0 / unit } else { 360.0 };
+                (live.first.lat_first, turn)
+            }),
         }
     }
 

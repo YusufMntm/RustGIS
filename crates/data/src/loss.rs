@@ -137,6 +137,12 @@ loss_codes! {
         "Some unsaved changes couldn't be restored after RustGIS closed unexpectedly. Copies skipped because they are damaged or need a newer version stay on disk.",
         "Do the step the message names, and any after it, again. If no step is named, do your last changes again. If the copy needs a newer version, update RustGIS to restore it.",
     ),
+    DroppedSessionCommands => (
+        "dropped.session-commands",
+        Dropped,
+        "A session script leaves out commands, or has them only as comments: the session log no longer held them (past its limit, cleared, or run while it was off), or they can't be run as they ran (they failed, their parameters were cut or had secrets taken out, or a file they read is gone).",
+        "Read the comments in the script: fill in what was taken out, or do the steps it names again by hand. Turn the session log on before work you want a script of.",
+    ),
     DroppedSourceDetails => (
         "dropped.source-details",
         Dropped,
@@ -248,8 +254,8 @@ loss_codes! {
     DroppedPhotoPosition => (
         "dropped.photo-position",
         Dropped,
-        "A picture's EXIF held a GPS position that was not used: the picture was read as a raster without coordinates.",
-        "To see where it was taken, add it without \"as\": \"scan\" and with no world file placing it, as a point in the photo layer; to place the picture itself, georeference it.",
+        "A picture's EXIF held a GPS position that was not used, or one that could not be read: the picture was read as a raster without coordinates.",
+        "To see where it was taken, add it without \"as\": \"scan\" and with no world file placing it, as a point in the photo layer (not when its position could not be read); to place the picture itself, georeference it.",
     ),
     DroppedOverLimit => (
         "dropped.over-limit",
@@ -329,6 +335,12 @@ loss_codes! {
         "Draw effects of an imported style were left out: the drop shadows and outer glows of annotations', layout items', marker lines' markers, pattern fills', arrow lines', point clusters' and point displacements' own symbols, a group's draw effects where its layers are drawn as one, a second shadow or glow where one is already read (in one effect stack, a renderer inside another, or symbol layers beside the renderer's), shadows and glows that only change the next effect (QGIS's modifier draw mode), and effects RustGIS has none of (inner shadows and glows, blurs, colour effects, transforms, stacks inside a stack and the like).",
         "To draw one, set the layer's Shadow or Glow in RustGIS (its Effects); for an effect RustGIS has none of, change the source style to a drop shadow or an outer glow on its renderer.",
     ),
+    DroppedQgisExport => (
+        "dropped.qgis-export",
+        Dropped,
+        "A layer's look was exported as a QGIS style (.qml) without part of it: settings a style written by RustGIS doesn't hold yet (labels, drop shadows and glows, classes of an empty value, heat maps, point clusters and displacement, extrusion, merged features and inverted polygons, diagrams, sizes, colours and angles from fields or expressions, reference scales, masks, definition queries and time windows, points' hash marks, lines of markers and arrow lines), or that QGIS has no setting for (hexagon and square bins, display filters, draw priority).",
+        "Set what was left out again in QGIS after loading the style, or keep the layer's own look in a RustGIS project, which holds all of it.",
+    ),
     DroppedArrowLine => (
         "dropped.arrow-line",
         Dropped,
@@ -340,6 +352,12 @@ loss_codes! {
         Dropped,
         "A relief preset held settings this version doesn't apply from a preset (a newer RustGIS saved them, or a key a preset doesn't take): the light was applied without them, the preset itself keeping them, or the preset was removed with them.",
         "Apply the preset in the RustGIS that saved it, or set those settings on the layer by hand where this version has them.",
+    ),
+    DroppedReliefColor => (
+        "dropped.relief-color",
+        Dropped,
+        "A Shaded Relief's tones (its shadow, flat-ground and highlight colors) or its color ramp were left out because another way of coloring the relief replaced them: tones replace a color ramp, a color ramp or a light color replaces the tones, as a relief takes one of them, and another Symbology type than Shaded Relief replaces the tones with its own colors.",
+        "Set the one that was left out again, keeping only one of the tones and a color ramp on the layer (Undo brings back what the layer held before the command); for a preset's tones, make the relief grey (`\"grey\": true` on `raster.symbology`) and apply the preset again.",
     ),
     DroppedLegendSetting => (
         "dropped.legend-setting",
@@ -365,6 +383,18 @@ loss_codes! {
         "A label class's priority, which orders its labels where they compete, was removed: a field it reads was deleted, or a style or symbology with it was put on a layer that doesn't have its fields or where it gives no number; or it is kept but can give labels no number: its fields are gone or hold dates when a project is opened, labels are turned on or the layer's source gives other fields, or a refreshed service gives text in them. Labels it gives no number come after any it gives one.",
         "Set the label class's priority field again, in the Labeling pane or with labels.placement, to a field of the layer.",
     ),
+    DroppedLockedLabel => (
+        "dropped.locked-label",
+        Dropped,
+        "Labels were locked while a labelled layer drawn from the rows read for the view was still loading or had failed to read, so features whose rows arrived afterwards have no label while the lock holds.",
+        "Turn Lock off and on once the layer has loaded.",
+    ),
+    DroppedLockedTileLabel => (
+        "dropped.locked-tile-label",
+        Dropped,
+        "A tile layer's own labels, such as a vector basemap's place and road names, are hidden while labels are locked on a flat Web Mercator map that isn't tilted: a frame drawn with a lock draws none of them. On the globe and in other projections, tile layers draw no labels of their own, so nothing is hidden there.",
+        "Turn Lock off to see them again, and Pause too if it is on.",
+    ),
     DroppedHiddenFill => (
         "dropped.hidden-fill",
         Dropped,
@@ -383,6 +413,18 @@ loss_codes! {
         "A layout north arrow's own SVG could not be drawn, so the built-in arrow was drawn in its place: the text is not an SVG image, is over 256 KiB, or is one the reader refuses.",
         "Give the north arrow another SVG with layout.update and svg (or path, in the app and on the command line), or take it away with svg set to null (unlock the arrow first if it is locked) to keep the built-in arrow.",
     ),
+    DroppedStylePicture => (
+        "dropped.style-picture",
+        Dropped,
+        "A marker a QGIS style or project draws with a picture it names by file was drawn as a circle: for a call by the Assistant, an agent or a plugin, RustGIS reads only the pictures embedded in the style or project, since one it names by file may be anywhere and isn't among the files the call lists.",
+        "Run Add Data, Import QGIS Style or Import QGIS Project yourself in RustGIS to read the pictures; or embed the pictures in the style or project.",
+    ),
+    DroppedMarkerPicture => (
+        "dropped.marker-picture",
+        Dropped,
+        "A marker of a QGIS style or project was drawn as a circle because the picture it names couldn't be read. For any caller, this can happen when RustGIS doesn't read its address, its file is missing or unreadable, the import has no folder for its relative name, it isn't a PNG, JPEG or SVG RustGIS reads, or it is past an import, image, pixel or memory limit.",
+        "Embed the picture in the QGIS style or project, or put a readable picture file within the limits beside the style or project and import that style or project from its file.",
+    ),
     DroppedColorTable => (
         "dropped.color-table",
         Dropped,
@@ -400,6 +442,12 @@ loss_codes! {
         Dropped,
         "Elevation tiles that were asked for couldn't be read or were not heights, or held pixels that were not opaque, so their cells have no value in the elevation raster made from them.",
         "Check the tiles address and that its server has tiles over the box, then make the raster again; a tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for). A smaller bbox or a lower zoom asks for fewer tiles."
+    ),
+    DroppedDisplayFilter => (
+        "dropped.display-filter",
+        Dropped,
+        "Display filters that could not be read on a layer's reloaded fields were removed.",
+        "Add the display filters again (Style › Drawing › Display Filters) once the fields return, or rewrite them for the current fields.",
     ),
     ChangedRepaired => (
         "changed.repaired",
@@ -479,6 +527,12 @@ loss_codes! {
         "Polygons or lines were written as the boolean overlay gave them: coordinates rounded to its fine grid and vertices in the middle of straight edges left out, so a border or an end shared with a feature the tool left whole may no longer match.",
         "Where shared borders or ends must match, snap the output to the input layer's vertices, or check it with a topology tool."
     ),
+    ChangedInvalidGeometry => (
+        "changed.invalid-geometry",
+        Changed,
+        "A valid polygon feature became invalid after simplifying (for example, rings that cross or parts that overlap), because Douglas-Peucker simplification does not preserve topology.",
+        "Run Repair Geometry on the output (its default Shells Minus Holes rule joins overlapping parts; Even-Odd excludes the overlap), or simplify again with a smaller tolerance."
+    ),
     ChangedPosition => (
         "changed.position",
         Changed,
@@ -514,6 +568,12 @@ loss_codes! {
         Approximated,
         "Labels of a class that moves its crowded labels apart (repel) were placed one at a time, as a class that doesn't repel places them: labels along a line, turned, curved, moved by hand, all shown or whose duplicates are removed, crowded labels past the 300 one drawing moves apart together, crowded labels whose feature is out of sight in a tilted view, and crowded labels whose moving apart took more work than one drawing allows. Or crowded names were left out before every way to break them into lines was tried, as that took more work than one drawing allows.",
         "Use a point or polygon layer's upright, straight labels for the names to move apart, with Show All and Remove Duplicates off; where many are crowded, zoom in, or filter the layer so that fewer of them are drawn.",
+    ),
+    ApproximatedLabelObstacles => (
+        "approximated.label-obstacles",
+        Approximated,
+        "Points, lines or polygons in view were left out of the obstacles that labels keep clear of, because a frame holds only as many obstacles as memory allows and walks only so much of its lines, outlines and fills.",
+        "Zoom in, filter the layer, or set its obstacle weight to zero if labels may overlap its features.",
     ),
     ApproximatedLabelReport => (
         "approximated.label-report",
@@ -592,6 +652,12 @@ loss_codes! {
         Approximated,
         "Arrow lines of an imported style were drawn otherwise than QGIS draws them: widths, heads, outlines or offsets past what RustGIS draws at the nearest, a length or offset that doesn't read as a number as QGIS's default or none, a kind of head or arrow RustGIS doesn't read at the end or whole, a curve or repeat setting it doesn't read as on, a hairline outline 1 point wide, an outline width too large or not a number as a hairline or QGIS's default width, a fill of a pattern or several layers in one colour with one outline, an arrow line in a line pattern fill as a plain line as wide as its body, without heads or outline, and an annotation's or a print layout line's symbol with an arrow line as one line in its top layer's colour and width (an arrow as wide as its body), without heads, outline, offset, markers or the layers under it, and in an annotation without dashes either.",
         "Check the layer's arrow in RustGIS (its Symbology) and adjust it where the drawing matters.",
+    ),
+    ApproximatedMarkOffset => (
+        "approximated.mark-offset",
+        Approximated,
+        "Marks of an imported style were put nearer than QGIS puts them: a point's or a marker line's mark offset (with the line's own offset) past the farthest RustGIS puts a mark, 10,000 points along a line or 100 points to its side, drawn at that, and one that doesn't read as a number, or offsets infinite both ways whose sum isn't a number, drawn at none.",
+        "Check the layer's markers in RustGIS (its Symbology) and move them where the drawing matters.",
     ),
     ApproximatedResolution => (
         "approximated.resolution",
@@ -707,6 +773,12 @@ loss_codes! {
         "A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style, or labels whose priority the style leaves out.",
         "Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again."
     ),
+    ApproximatedQgisExport => (
+        "approximated.qgis-export",
+        Approximated,
+        "An exported QGIS style (.qml) holds part of a layer's look otherwise than RustGIS draws it, such as proportional symbols written as one symbol of their base size, classes by an expression written as RustGIS has it, which QGIS may read otherwise, classes by a field whose name QGIS can't read, image markers written as circles, gradient and shapeburst fills written as their first colour, markers smaller than a point written at a point, a class order set by hand that Import QGIS Style sorts again, font markers' characters XML can't hold written as A, a transparency that isn't a number written opaque, or class values, labels, field names, expressions and font names written without the characters XML can't hold.",
+        "Check the layer in QGIS after loading the style, and set the part the notice names by hand there.",
+    ),
     ApproximatedServiceStyle => (
         "approximated.service-style",
         Approximated,
@@ -752,7 +824,7 @@ loss_codes! {
     AssumedNoQuery => (
         "assumed.no-query",
         Assumed,
-        "A layer's definition query could not be read, so RustGIS ignored it and read the layer as if it had no query.",
+        "A layer's definition query could not be read, so RustGIS read the layer as if it had no query. A service refresh removes the query; other operations ignore it for that operation.",
         "Fix or clear the layer's definition query (Data › Definition Query)."
     ),
     AssumedTimeZone => (

@@ -59,6 +59,11 @@ pub struct Wrote {
 }
 
 impl Wrote {
+    /// The mosaic list a STAC download saved, when it saved one.
+    pub fn saved_list(&self) -> Option<&str> {
+        self.answer.get("list").and_then(Value::as_str)
+    }
+
     /// What it will say or has said of the file, as plain text.
     pub(crate) fn completion_notes(&self) -> Vec<String> {
         self.notes
@@ -80,9 +85,15 @@ pub(crate) type Work = Box<dyn FnOnce() -> Result<Wrote, String> + Send>;
 /// What an export reads of the session, and the work that writes its file.
 pub(crate) type Start = fn(&Session, &Value) -> Result<Work, String>;
 
+/// What an export changes in the session before [`Start`] reads it, such as opening a saved login.
+/// Runs synchronously on the caller's thread after admission and before `with_node` installs the
+/// continuation and request predicate, so only a web-login identity change made by this step
+/// updates the node's web runtime snapshot.
+pub(crate) type Opens = fn(&mut Session, &Value) -> Result<(), String>;
+
 fn background_export(command: &str) -> Option<(&'static str, &'static str, Start)> {
     let spec = super::spec(command)?;
-    let OffTheWindow::Export { name, start } = spec.off_the_window else { return None };
+    let OffTheWindow::Export { name, start, .. } = spec.off_the_window else { return None };
     Some((spec.id, name, start))
 }
 
@@ -125,6 +136,7 @@ pub(crate) fn destination<'a>(id: &str, params: &'a Value, tool: Option<&rustgis
         "presentation.save",
         "notebook.save",
         "style.save",
+        "style.exportQgis",
         "ramp.save",
         "task.save",
         "bookmark.save",
@@ -723,6 +735,8 @@ fn completion_with_notes(command: &str, written_path: Option<&str>, notes: &[Str
     let Some(path) = written_path else { return why };
     let mut message = if command == "source.publish" {
         format!("Published {path}; completion was refused: {why}; the layer's record wasn't updated; add the file again to compare it")
+    } else if command == "pg.exportLayer" {
+        format!("Exported to {path}; completion was refused: {why}")
     } else {
         completion_refused(Some(path), why)
     };
@@ -1011,6 +1025,14 @@ pub struct Started {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl Started {
+    /// The map and layer the export read, for its failure notice at delivery.
+    pub fn started_on(&self) -> crate::StartedOn {
+        self.owner.started_on()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl ExportRun {
     /// What [`export_land`] needs of it once it has run.
     pub fn started(&self) -> Started {
@@ -1106,6 +1128,17 @@ pub(crate) fn export_start_raw(s: &mut Session, op: crate::policy::Authorized<cr
 /// its answer: the troubleshooting history files what it says (its failure too) under that
 /// command, and the session's log has its entry, as when it runs here.
 pub fn export_land(s: &mut Session, started: Started, done: Result<Wrote, String>) -> CmdResult {
+    export_land_with_outcome(s, started, done).0
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Lands an export and reports what is known if it failed. Only a worker error that passes
+/// the delivery checks can be reported as leaving the project unchanged.
+pub fn export_land_with_outcome(
+    s: &mut Session,
+    started: Started,
+    done: Result<Wrote, String>,
+) -> (CmdResult, rustgis_data::cmd_error::Outcome) {
     let landed = export_land_floored(s, started, done);
     // A landed export (a field package's) may record ids packages hold: kept as any command's are.
     s.keep_field_floors();
@@ -1114,13 +1147,15 @@ pub fn export_land(s: &mut Session, started: Started, done: Result<Wrote, String
 
 /// [`export_land`], before field packages' id floors are kept.
 #[cfg(not(target_arch = "wasm32"))]
-fn export_land_floored(s: &mut Session, started: Started, done: Result<Wrote, String>) -> CmdResult {
+fn export_land_floored(s: &mut Session, started: Started, done: Result<Wrote, String>) -> (CmdResult, rustgis_data::cmd_error::Outcome) {
+    use rustgis_data::cmd_error::Outcome;
     let _inputs = s.capture_project_inputs().then(rustgis_data::provenance::Capture::start);
     rustgis_data::provenance::record(started.inputs.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
     let Started { command, params, at, start, owner, project, .. } = started;
     let before = s.diagnostic_source.replace(command);
     let mark = s.notice_mark();
     let mut converted: Vec<(String, String)> = Vec::new();
+    let mut outcome = Outcome::NotStated;
     let landed: CmdResult = (|| {
         if let Ok(wrote) = &done {
             s.crs_used_elsewhere.extend(wrote.crs_used.iter().cloned());
@@ -1132,8 +1167,14 @@ fn export_land_floored(s: &mut Session, started: Started, done: Result<Wrote, St
         }
         let written_path = done.as_ref().ok().and_then(|wrote| wrote.written_path.clone());
         let notes = done.as_ref().ok().map(Wrote::completion_notes).unwrap_or_default();
-        s.finish_export(&owner, |s| done.and_then(|wrote| said(s, wrote)))
-            .map_err(|why| completion_with_notes(command, written_path.as_deref(), &notes, why))?
+        s.finish_export(&owner, |s| match done {
+            Ok(wrote) => said(s, wrote),
+            Err(why) => {
+                outcome = Outcome::ProjectUnchanged;
+                Err(why)
+            }
+        })
+        .map_err(|why| completion_with_notes(command, written_path.as_deref(), &notes, why))?
     })();
     // The coordinate systems its worker used that needed a missing datum grid, as the command
     // run here says them after it.
@@ -1152,13 +1193,35 @@ fn export_land_floored(s: &mut Session, started: Started, done: Result<Wrote, St
         // The project it started in, not one opened while it ran.
         s.log_entry(crate::project_log::entry(project, command, kept, partial, &landed, at, start.elapsed()), false);
     }
-    landed
+    (landed, outcome)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rustgis_analysis::control::Control;
+
+    #[test]
+    fn a_wrote_exposes_only_a_saved_mosaic_list() {
+        let wrote = |answer| Wrote {
+            answer,
+            notes: Default::default(),
+            diagnostics: Vec::new(),
+            refused_notes: Vec::new(),
+            written_path: Some("out".into()),
+            download: None,
+            then: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            owner: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            crs_used: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            crs_converted: Vec::new(),
+        };
+        assert_eq!(wrote(serde_json::json!({"list": "mosaic.json"})).saved_list(), Some("mosaic.json"));
+        assert_eq!(wrote(serde_json::json!({"list": 3})).saved_list(), None);
+        assert_eq!(wrote(serde_json::json!({"folder": "out"})).saved_list(), None);
+    }
 
     #[test]
     fn output_storage_codes_follow_typed_causes_only() {
@@ -1221,6 +1284,21 @@ mod tests {
             Err("cancelled".into())
         });
         assert!(written_under("Export Raster", &control, work).err().unwrap().contains("was cancelled"));
+    }
+
+    #[test]
+    fn refused_postgis_export_completion_keeps_the_committed_table_and_notices() {
+        let msg = completion_with_notes(
+            "pg.exportLayer",
+            Some("gis: public.permits"),
+            &["Permits: 1 field name was changed to fit PostgreSQL in public.permits: Order to order_".into()],
+            "this run belongs to a replaced project".into(),
+        );
+        assert!(
+            msg.starts_with("Exported to gis: public.permits; completion was refused: this run belongs to a replaced project"),
+            "{msg}"
+        );
+        assert!(msg.contains("Order to order_"), "{msg}");
     }
 
     #[test]

@@ -13,6 +13,9 @@ arcgis.signIn portal? clientId? port?
 arcgis.signOut portal?
 arcgis.status
 arcgis.token url token
+attention.features layer kind offset? limit?
+attention.select layer kind fingerprint? id? row?
+attention.zoomTo layer kind fingerprint id? row?
 bookmark.add name? description? map?
 bookmark.describe name description map?
 bookmark.go name map? pan?
@@ -115,7 +118,7 @@ edit.setGeometry layer? row geometry
 edit.setValue layer? table? row field value classStyle?
 edit.settings showVertices?
 edit.snap lon lat
-edit.snapping on? tolerancePx? vertex? edge? end?
+edit.snapping on? tolerancePx? vertex? edge? end? midpoint? intersection? center? quadrant? geometricCenter?
 edit.split lon lat
 edit.status
 edit.template layer? name defaults? description? remove?
@@ -126,6 +129,10 @@ edit.undo
 edit.updateBox layer? row featureId? box
 edit.updateCircle layer? row featureId? circle
 edit.vertex layer? row action part? ring? index lon? lat? x? y?
+ee.cancelSignIn
+ee.signIn project clientId clientSecret? port?
+ee.signOut
+ee.status
 embeddings.add dataset url? year? bands? stretch? dimension? bbox? name? ran?
 embeddings.addCube dataset bbox? start? end? bands? stretch? name? found? complete? unusable?
 embeddings.change dataset from? to? bbox? cellSize? name? ran?
@@ -144,8 +151,8 @@ gp.fileDelivered id error?
 gp.finish id
 gp.gallery kind
 gp.geolibre
-gp.historyCode run as?
-gp.historyScript
+gp.historyCode run as? path?
+gp.historyScript path?
 gp.importGeolibreLanguage path
 gp.installGeolibre
 gp.installGeolibreLanguage locale
@@ -321,7 +328,7 @@ layout.update layout? element x? y? w? h? name? visible? locked? text? size? col
 lidar.grid input grid? cellSize? radius
 locator.find locator? text limit? zoom?
 map.activate name
-map.addTiles url kind? name? bounds? attribution? minZoom? maxZoom? tileSize? singleImage? tms? subdomains? layers? styleLayers? opacity? blend? resampling? overlay? top? replace? id? view? start? end? unit? interval? dates? legend? connection? anonymous?
+map.addTiles url kind? name? bounds? attribution? minZoom? maxZoom? tileSize? singleImage? tms? subdomains? layers? styleLayers? opacity? blend? resampling? overlay? top? replace? id? view? start? end? unit? interval? dates? legend? connection? anonymous? mask?
 map.basemap name keepTiles? color?
 map.bodies
 map.body name? basemap?
@@ -367,7 +374,7 @@ map.selectTiles name? index? id?
 map.setBearing bearing by
 map.setPitch pitch by
 map.setScale scale
-map.setTiles name? index? id? visible? opacity? blend? resampling? move? to? rename? bands? range? dequantize? scaled? legend? hiddenLayers? singleImage? tileSize? minZoom? maxZoom?
+map.setTiles name? index? id? visible? opacity? blend? resampling? move? to? rename? bands? range? dequantize? scaled? legend? hiddenLayers? singleImage? tileSize? minZoom? maxZoom? mask?
 map.terrain layer? tiles? encoding? exaggeration? block? water? off?
 map.thumbnail create? image? path? clear?
 map.tiles
@@ -418,6 +425,7 @@ pg.addLayer table where? limit? name? crs?
 pg.connect connection? host? port? database? user? password? sslmode?
 pg.discardEdits layer?
 pg.disconnect
+pg.exportLayer layer? table schema? replace?
 pg.pendingEdits layer?
 pg.saveEdits layer?
 pg.status
@@ -472,6 +480,7 @@ project.sample
 project.save path?
 project.saveAs path
 project.saveTemplate path name?
+project.sessionScript format? path?
 project.thumbnail create? image? path? clear?
 ramp.add path? text? data? file? format? name? kind?
 ramp.remove name
@@ -507,7 +516,7 @@ raster.saveReliefPreset layer? save? remove?
 raster.setDefaultStyle fromLayer? layer? ramp? invert? stretch? low? high? n? resampling? reset?
 raster.spectral layer lon? lat? points? zone?
 raster.stretch layer? type low? high? n? min? max? like?
-raster.symbology layer? type band? ramp? invert? classes? method? breaks? azimuth? altitude? zFactor? shadow? sky? texture? fill? ambient? balanced? shadowSoftness? aerial? terrain? flats? generalize? rock? adapt? sunColor? shadowColor? zScaling? zPower? zPixelFactor? grey?
+raster.symbology layer? type band? ramp? invert? classes? method? breaks? azimuth? altitude? zFactor? shadow? sky? texture? fill? ambient? balanced? shadowSoftness? aerial? terrain? flats? generalize? rock? adapt? sunColor? shadowColor? zScaling? zPower? zPixelFactor? tones? grey?
 raster.zarrInfo path url bbox? variable? anonymous?
 report.activate report
 report.attachments report? field
@@ -546,7 +555,7 @@ select.layerFromSelection layer?
 select.rows layer? rows mode?
 select.switch layer?
 select.zoomTo
-service.add url type? layer name? time? text? documents? source_url? describe? tiles? bbox? full where? connection? anonymous? scaled?
+service.add url type? layer name? time? text? documents? source_url? describe? tiles? bbox? full where? connection? anonymous? scaled? mask?
 service.coverage url type? layer text? documents? source_url? describe? bbox? connection? anonymous?
 service.group group? layer? name? expanded? visible? remove?
 service.groupPlan url? type? name? group? layer? sourceOnly? text? documents? connection? anonymous?
@@ -594,10 +603,11 @@ stac.addIndex item index? formula? bbox? cellSize? name? ran?
 stac.addMosaic path asset? name? ran?
 stac.area path? layer? buffer? unit?
 stac.collections url? connection? anonymous?
-stac.download items asset? folder list? anonymous?
+stac.download items asset? folder list? connection? anonymous?
 stac.search url? collections? bbox? intersects? layer? buffer? unit? datetime? limit? maxCloud? sortby? phase? properties? footprints? connection? anonymous?
 style.add path? text? data?
 style.apply layer? name
+style.exportQgis layer? path
 style.import path? text? data?
 style.importQgis layer? path? text? data?
 style.new layer? name?

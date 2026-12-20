@@ -9,8 +9,8 @@ use rustgis_data::raster::{self, Raster};
 use rustgis_geom::Extent;
 use rustgis_map::curve::{self, Channel, ToneCurve};
 use rustgis_map::raster::{
-    BroughtIn, Flats, GENERALIZE_MAX, Normalizer, Ranged, RasterLayer, RasterMask, RasterRenderer, RasterStyle, Resampling, Rock, Stretch,
-    ZAdjust, classify_manual, classify_masked, short_num, unique_values,
+    BroughtIn, Flats, GENERALIZE_MAX, Normalizer, Ranged, RasterLayer, RasterMask, RasterRenderer, RasterStyle, ReliefTones, Resampling,
+    Rock, Stretch, ZAdjust, classify_manual, classify_masked, short_num, unique_values,
 };
 use rustgis_map::{ClassMethod, Ramp, RasterDefaults};
 use serde_json::{Value, json};
@@ -65,11 +65,17 @@ pub fn commands() -> Vec<C> {
             .read_ahead("Read Original Image Grid", true, |s, p, _| Ok(crate::image_grid::ahead(s, p).into()))
             .inputs(crate::cmd::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).view()
             .params(r#"{"layer"?:name|id}"#),
-        C::new("layer.addDataBytes", "Add Data (from file contents)", "Home › Add", |s, p| super::qgis::with_style_text(s, p, add_bytes::<MAX_UPLOAD_BYTES>)).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("layer.addDataBytes", "Add Data (from file contents)", "Home › Add", |s, p| super::qgis::with_style_text(s, p, add_bytes::<MAX_UPLOAD_BYTES>)).roles(&[]).effects(crate::policy::Effects::NONE).param_effects(|p| {
+            if bytes_is_jpeg2000(p) {
+                crate::policy::Effects::NONE.with(crate::policy::Effect::Files)
+            } else {
+                crate::policy::Effects::NONE
+            }
+        })
             .read_ahead("Add Data", true, |_, p, _| Ok(add_bytes_ahead(p).into()))
             .params(r#"{"fileName": "name.tif|.tiff|.asc|.grb|.grib|.grb2|.grib2 (GRIB)|.hgt|.dt0|.dt1|.dt2|.geojson|.csv|.dbf|.zip|.kml|.kmz|.gpx|.parquet|.fgb|.gpkg|.las|.laz|.mbtiles|.jp2|.j2k|.dxf|.pdf (JPEG 2000: desktop, through GDAL; PDF: desktop, command line and Python)", "data": base64, "zoom"?: bool, "layer"?: "one layer of a zip, KML or GPX by name, or a PDF's page number (the first when left out or blank)", "name"?: text, "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?, "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData), "qgisStyleText"?: "a QGIS style (.qml)'s text, applied to the layers the file adds, as Add Data applies a style beside a file (the browser gives a .qml picked with the file this way); only images embedded in it are read", "qgisStyleFile"?: "its file name, for the notice (the file's base name with .qml when left out)", "scaled"?: bool (as layer.addData)}"#),
         C::new("raster.symbology", "Symbology", "Style › Rendering", symbology).when(need_raster).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"layer"?, "type": "stretch"|"rgb"|"classify"|"unique"|"colormap"|"shadedRelief", "band"?: a whole band number from 1, "ramp"?, "invert"?: bool, "classes"?: 1..32, "method"?: "naturalBreaks"|"equalInterval"|"quantile"|"geometricInterval"|"standardDeviation"|"arithmeticProgression"|"headTailBreaks"|"manual", "breaks"?: [numbers] (classify, manual: the classes' upper bounds, closed by the band's largest value; at most 32 classes; "breaks" alone means manual; manual without breaks keeps the layer's Classify breaks on the same band), "azimuth"?, "altitude"?, "zFactor"?, "shadow"?: 0..1 (shadedRelief: how dark the shadows the terrain casts are; left out, kept; 0 casts none), "sky"?: 0..1 (shadedRelief: how much the share of the sky each cell sees dims its ambient light; left out, kept; 0 leaves it whole), "texture"?: 0..1|null (shadedRelief: texture shading, Leland Brown's fractional Laplacian of the heights (alpha 0.5, stretched between their 0.5% and 99.5%), multiplying the sun's light as the cast shadows do: valleys dark and ridges light at every scale; worked out once in the background; left out, kept; outside 0 to 1, refused; null or 0, the default: none), "fill"?: 0..1 (shadedRelief: a fill light from the side opposite the sun that lightens the slopes turned toward it; left out, kept; 0 has none), "ambient"?: 0..1|null (shadedRelief: the share of the colour a slope turned fully from the sun keeps; left out, kept; null, the default: 0.25, or 0.5 balanced), "balanced"?: bool (shadedRelief: flat ground keeps the ramp's colour (tinted when sunColor or shadowColor is set) and slopes facing the sun brighten, up to 1.3; left out, kept; false, the default, lights as before), "shadowSoftness"?: 0.5..15|null (shadedRelief: how soft the edges of its cast shadows are, as half the sun's apparent size in degrees; left out, kept; outside 0.5 to 15, refused; null, the default: 5), "aerial"?: 0..1|null (shadedRelief: aerial perspective, low ground on the layer's stretch lit with less contrast and hazed toward #ECECEC, the more the lower; left out, kept; outside 0 to 1, refused; null or 0, the default: none), "terrain"?: -1..1|null (shadedRelief: terrain type, each cell's gradient g reshaped for the sun's light only as tan 30° × (g / tan 30°)^(1 − 0.5 × terrain), steepened at most 8 times: above 0 gentle relief shows, below 0 steep ground stands out; cast shadows, sky, fill light and rock keep the ground's slope; left out, kept; outside -1 to 1, refused; null or 0, the default: lit as before), "flats"?: {"amount"?: 0..1, "size"?: 1..32} | false (shadedRelief: flat ground's detail, each cell's direct light moved by its height above the mean within size cells around it, 40 per unit of height (a metre on most DEMs) within 80, times amount, fading out by 4° of slope; best on a terrain model, as a surface model's trees and roads show too; left out, kept; an object's missing keys keep the current one's, or 1 and 6; amount 0, false or null: none, the default; outside, refused), "generalize"?: 0..10000|null (shadedRelief: generalisation, in metres: the lights read from the slopes (sun, fill light, rock) are worked out from the heights smoothed with a Gaussian of that size, so small landforms fade and large ones stay; the colour ramp keeps each cell's own height; left out, kept; outside 0 to 10000, refused; null or 0, the default: none), "rock"?: {"from"?: 0..90, "to"?: 0..90, "color"?: #RRGGBB} | false (shadedRelief: steep slopes tinted toward a rock colour before the light, from the ground's own slope in degrees, without the Z factor: the ramp below from, the colour above to, blended between; left out, kept; an object's missing keys keep the current rock's, or 25, 40 and #B2ACA4; false or null removes it), "adapt"?: 0..45|null (shadedRelief: adapt light to landforms, after Marston and Jenny 2015: the heights generalised with a Gaussian of 8 cells, the light on each cell turned toward its major slope's face or back, whichever is nearer the sun's azimuth, by at most this many degrees, in full from 10° of generalised slope and less on gentler ground, then the turn smoothed over 4 cells, so a ridge along the light is lit across; the fill light turns with the sun, the cast shadows keep the sun's own azimuth; left out, kept; outside 0 to 45, refused; below about a third of a degree, a step of the stored turn, no cell turns; null or 0, the default: one light), "sunColor"?: #RRGGBB|null (shadedRelief: the sun's colour, the direct light's hue, scaled to unit luminance with Rec. 709's weights so on a grey relief it changes the hue and not the brightness (a channel lit past white is brought back toward the colour's grey; a coloured ramp's brightness can change), as #FFFBF3 for a warm sun; left out, kept; black refused, it has no hue to scale; null, the default: white), "shadowColor"?: #RRGGBB|null (shadedRelief: the colour of the light from the sky, the ambient and fill light's hue, scaled likewise, as #95A7BB for a cool shadow; left out, kept; null, the default: white), "zScaling"?: "none"|"adjusted"|null (shadedRelief: "adjusted" lights with a Z factor that grows as the map zooms out, zFactor + p^zPower × zPixelFactor, p being the ground size of a drawn pixel in metres at the view's centre (never below the DEM's cell), so the relief doesn't flatten; applies to the sun's and the fill light, while cast shadows and the sky keep zFactor; left out, kept; null or "none", the default: zFactor at every scale), "zPower"?: 0..2|null (shadedRelief, adjusted: the power of p, default 0.664; refused without "adjusted"), "zPixelFactor"?: 0..1000|null (shadedRelief, adjusted: the term's factor, default 0.024; refused without "adjusted"), "grey"?: bool (shadedRelief without its colour ramp)}"#,
+            r#"{"layer"?, "type": "stretch"|"rgb"|"classify"|"unique"|"colormap"|"shadedRelief", "band"?: a whole band number from 1, "ramp"?, "invert"?: bool, "classes"?: 1..32, "method"?: "naturalBreaks"|"equalInterval"|"quantile"|"geometricInterval"|"standardDeviation"|"arithmeticProgression"|"headTailBreaks"|"manual", "breaks"?: [numbers] (classify, manual: the classes' upper bounds, closed by the band's largest value; at most 32 classes; "breaks" alone means manual; manual without breaks keeps the layer's Classify breaks on the same band), "azimuth"?, "altitude"?: 0..90, "zFactor"?: 0.001..1000 (shadedRelief: altitude, zFactor, shadow, sky, fill and ambient outside their range are brought into it, and said), "shadow"?: 0..1 (shadedRelief: how dark the shadows the terrain casts are; left out, kept; 0 casts none), "sky"?: 0..1 (shadedRelief: how much the share of the sky each cell sees dims its ambient light; left out, kept; 0 leaves it whole), "texture"?: 0..1|null (shadedRelief: texture shading, Leland Brown's fractional Laplacian of the heights (alpha 0.5, stretched between their 0.5% and 99.5%), multiplying the sun's light as the cast shadows do: valleys dark and ridges light at every scale; worked out once in the background; left out, kept; outside 0 to 1, refused; null or 0, the default: none), "fill"?: 0..1 (shadedRelief: a fill light from the side opposite the sun that lightens the slopes turned toward it; left out, kept; 0 has none), "ambient"?: 0..1|null (shadedRelief: the share of the colour a slope turned fully from the sun keeps; left out, kept; null, the default: 0.25, or 0.5 balanced), "balanced"?: bool (shadedRelief: flat ground keeps the ramp's colour (tinted when sunColor or shadowColor is set) and slopes facing the sun brighten, up to 1.3; left out, kept; false, the default, lights as before), "shadowSoftness"?: 0.5..15|null (shadedRelief: how soft the edges of its cast shadows are, as half the sun's apparent size in degrees; left out, kept; outside 0.5 to 15, refused; null, the default: 5), "aerial"?: 0..1|null (shadedRelief: aerial perspective, low ground on the layer's stretch lit with less contrast and hazed toward #ECECEC, the more the lower; left out, kept; outside 0 to 1, refused; null or 0, the default: none), "terrain"?: -1..1|null (shadedRelief: terrain type, each cell's gradient g reshaped for the sun's light only as tan 30° × (g / tan 30°)^(1 − 0.5 × terrain), steepened at most 8 times: above 0 gentle relief shows, below 0 steep ground stands out; cast shadows, sky, fill light and rock keep the ground's slope; left out, kept; outside -1 to 1, refused; null or 0, the default: lit as before), "flats"?: {"amount"?: 0..1, "size"?: 1..32} | false (shadedRelief: flat ground's detail, each cell's direct light moved by its height above the mean within size cells around it, 40 per unit of height (a metre on most DEMs) within 80, times amount, fading out by 4° of slope; best on a terrain model, as a surface model's trees and roads show too; left out, kept; an object's missing keys keep the current one's, or 1 and 6; amount 0, false or null: none, the default; outside, refused), "generalize"?: 0..10000|null (shadedRelief: generalisation, in metres: the lights read from the slopes (sun, fill light, rock) are worked out from the heights smoothed with a Gaussian of that size, so small landforms fade and large ones stay; the colour ramp keeps each cell's own height; left out, kept; outside 0 to 10000, refused; null or 0, the default: none), "rock"?: {"from"?: 0..90, "to"?: 0..90, "color"?: #RRGGBB} | false (shadedRelief: steep slopes tinted toward a rock colour before the light (after it on a toned relief, so a slope that is fully rock is the rock colour), from the ground's own slope in degrees, without the Z factor: the ramp below from, the colour above to, blended between; left out, kept; an object's missing keys keep the current rock's, or 25, 40 and #B2ACA4; false or null removes it), "adapt"?: 0..45|null (shadedRelief: adapt light to landforms, after Marston and Jenny 2015: the heights generalised with a Gaussian of 8 cells, the light on each cell turned toward its major slope's face or back, whichever is nearer the sun's azimuth, by at most this many degrees, in full from 10° of generalised slope and less on gentler ground, then the turn smoothed over 4 cells, so a ridge along the light is lit across; the fill light turns with the sun, the cast shadows keep the sun's own azimuth; left out, kept; outside 0 to 45, refused; below about a third of a degree, a step of the stored turn, no cell turns; null or 0, the default: one light), "sunColor"?: #RRGGBB|null (shadedRelief: the sun's colour, the direct light's hue, scaled to unit luminance with Rec. 709's weights so on a grey relief it changes the hue and not the brightness (a channel lit past white is brought back toward the colour's grey; a coloured ramp's brightness can change), as #FFFBF3 for a warm sun; left out, kept; black refused, it has no hue to scale; null, the default: white), "shadowColor"?: #RRGGBB|null (shadedRelief: the colour of the light from the sky, the ambient and fill light's hue, scaled likewise, as #95A7BB for a cool shadow; left out, kept; null, the default: white), "zScaling"?: "none"|"adjusted"|null (shadedRelief: "adjusted" lights with a Z factor that grows as the map zooms out, zFactor + p^zPower × zPixelFactor, p being the ground size of a drawn pixel in metres at the view's centre (never below the DEM's cell), so the relief doesn't flatten; applies to the sun's and the fill light, while cast shadows and the sky keep zFactor; left out, kept; null or "none", the default: zFactor at every scale), "zPower"?: 0..2|null (shadedRelief, adjusted: the power of p, default 0.664; refused without "adjusted"), "zPixelFactor"?: 0..1000|null (shadedRelief, adjusted: the term's factor, default 0.024; refused without "adjusted"), "tones"?: {"shadow"?: #RRGGBB, "flat"?: #RRGGBB, "highlight"?: #RRGGBB} | null (shadedRelief, grey: the relief drawn from flat ground to its shadow and its highlight, each mixed in linear light: flat ground draws the flat color (default white) at any sun altitude, a slope turned from the sun goes toward the shadow color (default the flat color at a quarter of its light) and the sun's brightest light toward the highlight color (default white); rock, haze and the layer's enhancements still apply; makes the relief grey, and is refused beside an explicit "ramp", "sunColor" or "shadowColor", which color it too; left out, kept; a new object replaces the whole, a color left out or null is its default; null or false, the default: none), "grey"?: bool (shadedRelief without its colour ramp)}"#,
         ),
         C::new("raster.stretch", "Stretch Type", "Style › Rendering", stretch).inputs(stretch_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_raster)
@@ -757,6 +763,11 @@ fn add_raster_with_reason(
         let bbox = layer.placement.unwrap_or_else(|| scan_box(s, d.width, d.height));
         Arc::make_mut(d).place(bbox).map_err(|e| format!("{name}: {e}"))?;
         layer.placement = Some(bbox);
+        // Reopening the original JPEG recomputes its sampling step. Only
+        // a box chosen for turned or mirrored pixels needs the marker here.
+        if d.scan_exif() {
+            layer.scan_exif = d.scan_mapping();
+        }
         laid = Some(bbox);
     }
     // A local engineering drawing and a layer with a place on the globe never share a map
@@ -1389,7 +1400,8 @@ pub(crate) fn pdf_page(path: &str, p: &Value) -> Result<Option<String>, String> 
 }
 
 /// Whether a whole file downloaded from `url` is read off the frame before it is added
-/// (`layer.addDownload` with `p`): a PDF page, GRIB raster, ASCII grid, Parquet file or point cloud.
+/// (`layer.addDownload` with `p`): a PDF page, GRIB raster, ASCII grid, Parquet, FlatGeobuf,
+/// GeoPackage or point cloud.
 /// Returns its file name, page, whether it is placed by its coordinates, and whether to read
 /// a PDF page as its layers (#3442).
 /// `None` for anything else, or a page that can't be read here, which `layer.addDownload` reads
@@ -1415,39 +1427,65 @@ pub fn download_page(url: &str, p: &Value, bytes: &[u8]) -> Option<(String, Opti
     Some((name, page, !scan, layers))
 }
 
-/// A downloaded file read off the frame ([`read_download_shared_page`]): a page as one picture
-/// (or a GRIB file's field), or a PDF page's layers (#3442); or a Parquet file's rows
-/// ([`read_download_rows`], #3539), `None` for a GeoParquet read in place.
+/// A downloaded file opened and, when copied, read off the frame.
 pub enum DownloadRead {
     Page(Raster),
     /// A GrADS descriptor's grid with the GeoTIFF written of it, both made off the frame, so the
     /// frame only adds them ([`add_grads_pack`]).
     Written(Raster, Vec<u8>),
     Layers(raster::PdfLayers),
-    Rows(Option<Box<rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)>>>),
     #[cfg(not(target_arch = "wasm32"))]
-    Cloud(Box<super::layer::OpenedRead>),
+    Rows(Box<super::layer::OpenedRead>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Gpkg(Box<super::layer::GpkgBytesRead>),
 }
 
-/// Whether a download named `name` is read off the frame by [`read_download_rows`] rather than
-/// [`read_download_shared_page`]: a Parquet file or point cloud.
-pub fn reads_rows(name: &str) -> bool {
-    super::layer::is_parquet_name(name) || rustgis_data::lidar::is_lidar_name(name)
-}
-
-/// Reads a downloaded Parquet file or point cloud off the frame, as `layer.addDownload` would.
-/// Keeps the prepared point cloud so landing the download does not decode it again. Parquet
-/// keeps only any materialized rows, and landing reopens its footer from the bytes (#3539).
+/// Options used by download admission and by the worker to decode a whole file. The resolved
+/// file name identifies its format, while the layer title and zoom are applied when it lands.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn read_download_rows(name: &str, bytes: std::sync::Arc<Vec<u8>>, p: &Value) -> Result<DownloadRead, String> {
-    let fields = super::layer::chosen_fields(p)?;
-    if rustgis_data::lidar::is_lidar_name(name) {
-        return open_cloud(name, bytes, super::layer::parse_lidar_crs(p)?, b(p, "stream"))
-            .map(|opened| DownloadRead::Cloud(Box::new(opened)))
-            .map_err(|e| format!("{name}: {e}"));
+const DOWNLOAD_READ_OPTIONS: &[&str] =
+    &["as", "layer", "pdfLayers", "fields", "columns", "stream", "crs", "service", "coverage", "geolibreProject", "geolibreLayer"];
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct PreparedDownload {
+    name: String,
+    options: serde_json::Map<String, Value>,
+    read: DownloadRead,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PreparedDownload {
+    pub(crate) fn new(name: String, p: &Value, read: DownloadRead) -> Self {
+        let options = DOWNLOAD_READ_OPTIONS.iter().filter_map(|&key| p.get(key).map(|value| (key.to_string(), value.clone()))).collect();
+        Self { name, options, read }
     }
-    let (_, whole) = super::layer::open_read(name, bytes, fields.as_deref(), p).map_err(|e| format!("{name}: {e}"))?;
-    Ok(DownloadRead::Rows(whole.map(Box::new)))
+
+    /// Use the prepared data only for the file name and read options it was opened with.
+    pub(super) fn for_request(self, name: &str, p: &Value) -> Option<DownloadRead> {
+        (self.name == name && DOWNLOAD_READ_OPTIONS.iter().all(|&key| self.options.get(key) == p.get(key))).then_some(self.read)
+    }
+}
+
+/// Whether a downloaded source is opened by [`read_download_rows`], including its rows if copied.
+pub fn reads_rows(name: &str) -> bool {
+    super::layer::is_opened_ahead(name) || raster::is_gpkg_name(name) || rustgis_data::lidar::is_lidar_name(name)
+}
+
+/// Opens a downloaded vector source off the frame as `layer.addDownload` would, keeping the
+/// source and any copied rows. GeoPackages also keep their requested raster reads.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_download_rows(name: &str, bytes: Arc<Vec<u8>>, p: &Value) -> Result<DownloadRead, String> {
+    bytes_source_options(p, name)?;
+    let fields = super::layer::chosen_fields(p)?;
+    if raster::is_gpkg_name(name) {
+        return super::layer::read_gpkg_bytes(name, &bytes, p, true).map(|read| DownloadRead::Gpkg(Box::new(read)));
+    }
+    let opened = if rustgis_data::lidar::is_lidar_name(name) {
+        open_cloud(name, bytes, super::layer::parse_lidar_crs(p)?, b(p, "stream"))
+    } else {
+        super::layer::open_read(name, bytes, fields.as_deref(), p)
+    };
+    opened.map(|read| DownloadRead::Rows(Box::new(read))).map_err(|e| e.with_context(name))
 }
 
 /// Draws a downloaded PDF's page (as its PDF layers when `layers`), or reads a downloaded GRIB
@@ -1469,7 +1507,7 @@ pub fn read_download_shared_page(
     if raster::grads::is_descriptor_name(name) {
         return read_grads_pack(name, &bytes).and_then(|r| written_grads(name, r)).map(|(r, tiff)| DownloadRead::Written(r, tiff));
     }
-    raster::read_shared_page_with_crs(name, bytes, page, place, crs).map(DownloadRead::Page).map_err(|e| format!("{name}: {e}"))
+    raster::read_shared_page_with_crs(name, bytes, page, place, crs).map(DownloadRead::Page).map_err(|e| e.with_context(name))
 }
 
 /// A GrADS descriptor named `name` and the data file fetched beside it ([`raster::grads::pack`]),
@@ -1494,10 +1532,16 @@ fn written_grads(name: &str, r: Raster) -> Result<(Raster, Vec<u8>), String> {
 /// the app read it and wrote its GeoTIFF off the frame), named `name`. It is kept in the project
 /// as a GeoTIFF written of the cells: the descriptor and its data file aren't kept, and an older
 /// release reads it as any GeoTIFF. Where the app didn't read it off the frame, the read and the
-/// write run here: the pack is let go once the grid is read, before the file is written. Where it
-/// did, the app's own copies of the pack (the download's, the session's) are held until the layer
-/// is added. The write doesn't look at Cancel.
-fn add_grads_pack(s: &mut Session, p: &Value, name: &str, pack: Vec<u8>, zoom: Option<bool>, drawn: Option<DownloadRead>) -> CmdResult {
+/// write run here: the pack is let go once the grid is read, before the file is written. A pack
+/// already read on the worker is let go on landing. The write doesn't look at Cancel.
+fn add_grads_pack(
+    s: &mut Session,
+    p: &Value,
+    name: &str,
+    pack: Arc<Vec<u8>>,
+    zoom: Option<bool>,
+    drawn: Option<DownloadRead>,
+) -> CmdResult {
     let (mut r, tiff) = match drawn {
         Some(DownloadRead::Written(r, tiff)) => {
             drop(pack);
@@ -1526,7 +1570,7 @@ pub(crate) fn read_shared_pdf(name: &str, bytes: std::sync::Arc<Vec<u8>>, page: 
     let picture = |lost: rustgis_data::loss::Notes, r: Option<Raster>| -> Result<DownloadRead, String> {
         let mut r = match r {
             Some(r) => r,
-            None => raster::read_shared_page(name, bytes.clone(), page, true).map_err(|e| format!("{name}: {e}"))?,
+            None => raster::read_shared_page(name, bytes.clone(), page, true).map_err(|e| e.with_context(name))?,
         };
         r.lost.extend(lost);
         Ok(DownloadRead::Page(r))
@@ -1623,9 +1667,9 @@ pub(crate) fn read_raster(path: &str, page: Option<&str>, scan: bool, scaled: bo
             if let Some(refusal @ (AdmissionRefusal::OverviewRead(_) | AdmissionRefusal::PreviewGrid(_))) = refusal
                 && !matches!(error, rustgis_data::DataError::Cancelled)
             {
-                return Err(format!("{path}: {error}\n{}", refusal.message().english()));
+                return Err(format!("{}\n{}", error.with_context(path), refusal.message().english()));
             }
-            Err(format!("{path}: {error}"))
+            Err(error.with_context(path))
         }
     }
 }
@@ -1889,7 +1933,7 @@ fn add_jpeg2000_bytes(s: &mut Session, p: &Value, name: &str, bytes: Vec<u8>, zo
     let c = raster::gdal::convert_jpeg2000(bytes, crs, MAX_UPLOAD_BYTES as u64).map_err(|e| format!("{name}: {e}"))?;
     let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
     let file_name = format!("{stem}.tif");
-    let mut r = raster::read_bytes(&file_name, &c.tif).map_err(|e| format!("{name}: {e}"))?;
+    let mut r = raster::read_bytes(&file_name, &c.tif).map_err(|e| e.with_context(name))?;
     let scaled = super::layer::scaled(p);
     rustgis_map::raster::physical_units(&mut r, scaled);
     // The GeoTIFF GDAL made names the WGS 84 it assumed, as if the file had.
@@ -2022,7 +2066,7 @@ pub(crate) fn add_bytes_ahead(p: &Value) -> Option<super::reads::ReadWork> {
             use base64::Engine;
             let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| format!("data: {e}"))?;
             drop(data);
-            let raster = raster::read_ascii_bytes(&name, &bytes, crs.as_deref()).map_err(|e| format!("{name}: {e}"))?;
+            let raster = raster::read_ascii_bytes(&name, &bytes, crs.as_deref()).map_err(|e| e.with_context(&name))?;
             Ok((bytes, raster))
         }));
     }
@@ -2127,7 +2171,7 @@ pub(crate) fn add_text_ahead(p: &Value) -> Option<super::reads::ReadWork> {
     let key = ascii_text_key(&name, crs.as_deref());
     Some(super::reads::ahead("Add Data", key, move || -> AsciiBytes {
         let bytes = text.into_bytes();
-        let raster = raster::read_ascii_bytes(&name, &bytes, crs.as_deref()).map_err(|e| format!("{name}: {e}"))?;
+        let raster = raster::read_ascii_bytes(&name, &bytes, crs.as_deref()).map_err(|e| e.with_context(&name))?;
         Ok((bytes, raster))
     }))
 }
@@ -2252,27 +2296,31 @@ pub(crate) fn add_zip_member(
     add_raster_after(s, &title, RasterLayer::from_shared(raster, member.file_name, member.bytes).with_scaled(scaled), zoom)
 }
 
+/// Validates the options that affect a byte-backed feature source before opening it.
+fn bytes_source_options(p: &Value, name: &str) -> Result<(), String> {
+    if super::layer::fields_given(p).is_some() && !super::layer::is_parquet_name(name) {
+        return Err(format!("{name}: {}", super::layer::ONLY_PARQUET_TABLES));
+    }
+    super::layer::columns_heard(p, name).map_err(|e| format!("{name}: {e}"))
+}
+
 /// Like [`add_named_bytes`], also accepts a PDF page drawn off the frame, a WCS coverage's
 /// requested CRS for an answer that doesn't say it, and an explicit dBASE encoding.
 pub(crate) fn add_named_bytes_read(
     s: &mut Session,
     p: &Value,
     name: String,
-    bytes: Vec<u8>,
+    bytes: impl Into<Arc<Vec<u8>>>,
     zoom: Option<bool>,
     ByteRead { drawn, asked, encoding, fetched }: ByteRead<'_>,
 ) -> CmdResult {
+    let bytes = bytes.into();
     if !super::layer::takes_dbf_encoding(&name) {
         super::layer::dbf_encoding_ignored(s, encoding);
     }
-    // A downloaded file of another kind would be read whole, its "fields" unheard (#3539).
-    if super::layer::fields_given(p).is_some() && !super::layer::is_parquet_name(&name) {
-        return Err(format!("{name}: {}", super::layer::ONLY_PARQUET_TABLES));
-    }
-    super::layer::columns_heard(p, &name).map_err(|e| format!("{name}: {e}"))?;
-    // A geotagged photo (an upload, a drop): a point in the photo layer, so several uploads
-    // gather in one.
-    let scan = wants_scan(p, &name)?;
+    bytes_source_options(p, &name)?;
+    // A JPEG with no GPS position is a picture to place, as an untagged PNG is (#4857).
+    let scan = wants_scan(p, &name)? || (rustgis_data::photo::is_photo_name(&name) && rustgis_data::photo::jpeg_lacks_position(&bytes));
     // A GrADS descriptor with its data file, fetched by address (#3888): the grid read, kept as a GeoTIFF.
     // Only a download builds the pack: an upload of a descriptor alone stays refused ([`raster::grads::NEEDS_ITS_DATA`]).
     if fetched && rustgis_data::raster::grads::is_descriptor_name(&name) && rustgis_data::raster::grads::is_pack(&bytes) {
@@ -2284,6 +2332,7 @@ pub(crate) fn add_named_bytes_read(
     }
     // `"scaled"` is for a raster's bands: said ignored for anything else. A GeoPackage's feature
     // and raster tables aren't known by name, so `add_source_read` decides after the read.
+    // A geotagged photo (an upload, a drop): a point in the photo layer, so several uploads gather in one.
     let photo = !scan && rustgis_data::photo::is_photo_name(&name);
     let member = super::layer::zip_member_layer(p, &name).is_some();
     let gpkg = raster::is_gpkg_name(&name);
@@ -2297,13 +2346,12 @@ pub(crate) fn add_named_bytes_read(
     // JPEG 2000 (an upload or a download): through GDAL, on the desktop.
     if raster::is_jpeg2000_name(&name) {
         #[cfg(not(target_arch = "wasm32"))]
-        return add_jpeg2000_bytes(s, p, &name, bytes, zoom);
+        return add_jpeg2000_bytes(s, p, &name, Arc::unwrap_or_clone(bytes), zoom);
         #[cfg(target_arch = "wasm32")]
         return Err(JPEG2000_WEB_LIMITATION.into());
     }
     if raster::is_raster_name(&name) {
         let crs = given_crs(p, &name, scan)?;
-        let bytes = std::sync::Arc::new(bytes);
         // A PDF's page, kept so the project reads the same page from its copy again.
         let page = pdf_page(&name, p)?;
         // A PDF with layers: a group of them (#3442), read again from this copy.
@@ -2319,8 +2367,8 @@ pub(crate) fn add_named_bytes_read(
             }
             Some(DownloadRead::Page(r)) => Some(r),
             #[cfg(not(target_arch = "wasm32"))]
-            Some(DownloadRead::Cloud(_)) => None,
-            Some(DownloadRead::Rows(_) | DownloadRead::Written(..)) | None => None,
+            Some(DownloadRead::Rows(_) | DownloadRead::Gpkg(_)) => None,
+            Some(DownloadRead::Written(..)) | None => None,
         };
         let mut r = match drawn {
             Some(r) => r,
@@ -2330,10 +2378,10 @@ pub(crate) fn add_named_bytes_read(
                 Some(asked) => {
                     let stem = std::path::Path::new(&name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
                     rustgis_data::raster::geotiff::read_asked_in(std::io::Cursor::new(bytes.as_slice()), stem, asked)
-                        .map_err(|e| format!("{name}: {e}"))?
+                        .map_err(|e| e.with_context(&name))?
                 }
                 None => raster::read_shared_page_with_crs(&name, bytes.clone(), page.as_deref(), !scan, crs)
-                    .map_err(|e| format!("{name}: {e}"))?,
+                    .map_err(|e| e.with_context(&name))?,
             },
         };
         r.lost.extend(ignored);
@@ -2347,9 +2395,10 @@ pub(crate) fn add_named_bytes_read(
         rustgis_map::raster::physical_units(&mut r, scaled);
         let title = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| r.name.clone());
         let keep_crs = keeps_crs(&name, scan, &r);
+        let asked_crs = asked.filter(|a| !scan && r.crs_assumed && r.crs == *a).map(raster::Crs::code);
         let mut rl = RasterLayer::from_shared(r, name, bytes).with_scaled(scaled);
         rl.subdataset = page;
-        rl.crs = crs.filter(|_| keep_crs).map(str::to_string);
+        rl.crs = crs.filter(|_| keep_crs).map(str::to_string).or(asked_crs);
         return add_file_raster(s, &title, rl, zoom, None);
     }
     // An MBTiles archive: held in memory and drawn as a tile layer.
@@ -2370,18 +2419,16 @@ pub(crate) fn add_named_bytes_read(
         return super::layer::add_layers(s, p, &name, &bytes, zoom, false, encoding);
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(DownloadRead::Cloud(opened)) = drawn {
-        let (source, whole) = *opened;
-        return super::layer::add_source_read(s, p, super::layer::Origin::Bytes(&name, Arc::new(bytes)), Some(source), whole, zoom);
+    match drawn {
+        Some(DownloadRead::Rows(opened)) => {
+            let (source, whole) = *opened;
+            return super::layer::add_source_read(s, p, super::layer::Origin::Bytes(&name, bytes), Some(source), whole, zoom);
+        }
+        Some(DownloadRead::Gpkg(read)) => return super::layer::add_gpkg_bytes_read(s, p, &name, bytes, *read, zoom),
+        _ => {}
     }
-    // A downloaded Parquet file read off the frame (#3539): added with its rows.
-    if let Some(DownloadRead::Rows(whole)) = drawn {
-        let whole = whole.map(|w| *w);
-        return super::layer::add_source_read(s, p, super::layer::Origin::Bytes(&name, std::sync::Arc::new(bytes)), None, whole, zoom);
-    }
-    // GeoParquet and FlatGeobuf uploads (binary vector files).
     if rustgis_data::source::is_source_name(&name) {
-        return super::layer::add_source(s, p, super::layer::Origin::Bytes(&name, std::sync::Arc::new(bytes)), zoom);
+        return super::layer::add_source(s, p, super::layer::Origin::Bytes(&name, bytes), zoom);
     }
     // A standalone dBASE table is binary too, and uses the usual non-spatial table path.
     if name.to_ascii_lowercase().ends_with(".dbf") {
@@ -2395,7 +2442,7 @@ pub(crate) fn add_named_bytes_read(
         let read = super::layer::read_delimited_bytes(p, &name, &bytes)?;
         return super::layer::add_read(s, p, read, zoom);
     }
-    let text = String::from_utf8(bytes).map_err(|_| format!("{name} is not a text file"))?;
+    let text = String::from_utf8(Arc::unwrap_or_clone(bytes)).map_err(|_| format!("{name} is not a text file"))?;
     // The delimited-text and naming parameters carry over (not the data, already decoded).
     let mut q = json!({"fileName": name, "text": text});
     for k in ["name", "x", "y", "wkt", "crs", "delimiter", "layer", "paperSpace", "blocks"] {
@@ -2412,10 +2459,44 @@ pub(crate) fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     for k in ["sunColor", "shadowColor"] {
         relief_light_color(p, k)?;
     }
+    relief_tones(p, None)?;
     let done = symbology_applied(s, p)?;
     say_unused_light_colours(s, p);
     say_unused_z_scaling(s, p);
+    say_unused_tones(s, p);
+    say_clamped_relief_lights(s, p);
     Ok(done)
+}
+
+/// The lights a Shaded Relief brings into their range (`altitude`, `zFactor`, `shadow`, `sky`,
+/// `fill` and `ambient`, as a preset's are checked): each one given outside it is said once, with
+/// the value given and the one kept, as a repaired value, so `--strict` stops (#4564). Said once the
+/// command has done what it was asked, so a refused one says only its error.
+fn say_clamped_relief_lights(s: &mut Session, p: &Value) {
+    if !symbology_is_relief(p) {
+        return;
+    }
+    let layer = s.layer_id(p).ok().and_then(|id| s.map().layer(id)).map(|l| l.name.clone()).unwrap_or_default();
+    // A huge or tiny number in exponent form, not as all its digits.
+    let shown = |v: f64| if v != 0.0 && (v.abs() >= 1e9 || v.abs() < 1e-4) { format!("{v:e}") } else { v.to_string() };
+    for &(key, lowest, highest) in super::relief_presets::CLAMPED {
+        let Some(given) = f(p, key) else { continue };
+        let kept = given.clamp(lowest, highest);
+        if kept != given {
+            let text = NoticeText::format(
+                "{layer}: the Shaded Relief's {key} {given} is outside {lowest} to {highest}, so it is set to {kept}",
+                [
+                    ("layer", layer.clone().into()),
+                    ("key", key.to_string().into()),
+                    ("given", shown(given).into()),
+                    ("lowest", lowest.to_string().into()),
+                    ("highest", highest.to_string().into()),
+                    ("kept", kept.to_string().into()),
+                ],
+            );
+            s.notify_loss(rustgis_data::loss::LossCode::ChangedRepaired, text);
+        }
+    }
 }
 
 /// The light colours (#3772) given to a renderer other than a Shaded Relief, which passes them
@@ -2430,6 +2511,15 @@ fn say_unused_light_colours(s: &mut Session, p: &Value) {
             _ => NoticeText::term("sunColor and shadowColor ignored: they colour only a Shaded Relief's light"),
         };
         s.notify_text(key, false);
+    }
+}
+
+/// The tones (#3997) given to a renderer other than a Shaded Relief, which passes them over: said
+/// once the command has done what it was asked. `null` and `false` ask nothing of another renderer:
+/// not said.
+fn say_unused_tones(s: &mut Session, p: &Value) {
+    if p.get("tones").is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false))) && !symbology_is_relief(p) {
+        s.notify_text(NoticeText::term("tones ignored: they color only a grey Shaded Relief"), false);
     }
 }
 
@@ -2478,6 +2568,8 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
     let was_texture = relief_texture(s, id);
     // Hand-set class labels and colours dropped as the classes, the ramp or the renderer change.
     let mut dropped = 0usize;
+    let mut ramp_replaced = false;
+    let mut tones_removed = false;
     with(s, p, |rl, r| {
         let cur_band = rl.style.renderer.bands().first().copied().unwrap_or(0);
         let bi = bnd.unwrap_or(cur_band).min(r.band_count().saturating_sub(1));
@@ -2488,6 +2580,10 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
             dropped = class_labels.len() + class_colors.len();
         }
         let cur_ramp = rl.style.renderer.ramp();
+        // Another Symbology type takes the relief's tones with it: said (#3997).
+        if !symbology_is_relief(p) && matches!(rl.style.renderer, RasterRenderer::ShadedRelief { tones: Some(_), .. }) {
+            tones_removed = true;
+        }
         rl.style.renderer = match kind.as_str() {
             "stretch" => {
                 let ramp = ramp.or(cur_ramp.filter(|r| !r.is_qualitative())).unwrap_or_else(Ramp::gray);
@@ -2624,14 +2720,58 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
                     RasterRenderer::ShadedRelief { z_adjust, .. } => z_adjust,
                     _ => None,
                 };
+                // And its tones (#3997).
+                let cur_tones = match rl.style.renderer {
+                    RasterRenderer::ShadedRelief { tones, .. } => tones,
+                    _ => None,
+                };
                 // And its light's colours (#3772).
                 let (cur_sun, cur_shade) = match rl.style.renderer {
                     RasterRenderer::ShadedRelief { sun_color, shadow_color, .. } => (sun_color, shadow_color),
                     _ => (None, None),
                 };
+                // The light's colours and the tones (#3997) both colour a grey relief, and a ramp
+                // colours it too: the one rule each keeps is clearer than a mix, so a pair of them
+                // is refused, naming what to clear. Giving tones makes the relief grey.
+                let sun = match p.get("sunColor") {
+                    None => cur_sun,
+                    Some(_) => relief_light_color(p, "sunColor")?,
+                };
+                let shade = match p.get("shadowColor") {
+                    None => cur_shade,
+                    Some(_) => relief_light_color(p, "shadowColor")?,
+                };
+                let tones = relief_tones(p, cur_tones)?;
+                // Tones replace the layer's own ramp, which `"tones": null` doesn't bring back:
+                // said, as `layer.ramp` says its tones are removed.
+                if tones.is_some() && cur_tones.is_none() && matches!(rl.style.renderer, RasterRenderer::ShadedRelief { ramp: Some(_), .. })
+                {
+                    ramp_replaced = true;
+                }
+                // A ramp or a light color given with `"tones": null` takes the layer's tones: said.
+                // (`"grey": true` discards a ramp given beside it, so it takes nothing.)
+                let ramp_applies = ramp.is_some() && !b(p, "grey").unwrap_or(false);
+                if tones.is_none() && cur_tones.is_some() && (ramp_applies || sun.is_some() || shade.is_some()) {
+                    tones_removed = true;
+                }
+                if tones.is_some() {
+                    if p.get("ramp").is_some_and(|v| !v.is_null()) {
+                        return Err(
+                            "\"tones\" color a grey Shaded Relief, which has no ramp: leave \"ramp\" out, or give \"tones\": null".into()
+                        );
+                    }
+                    let both: Vec<&str> =
+                        [("sunColor", sun), ("shadowColor", shade)].into_iter().filter(|(_, c)| c.is_some()).map(|(k, _)| k).collect();
+                    if let Some(first) = both.first() {
+                        return Err(format!(
+                            "\"tones\" and \"{}\" both set a Shaded Relief's light color: give \"tones\": null or \"{first}\": null",
+                            both.join("\" and \""),
+                        ));
+                    }
+                }
                 RasterRenderer::ShadedRelief {
                     band: bi,
-                    ramp: ramp.or(Some(Ramp::Terrain)).filter(|_| !b(p, "grey").unwrap_or(false)),
+                    ramp: if tones.is_some() { None } else { ramp.or(Some(Ramp::Terrain)).filter(|_| !b(p, "grey").unwrap_or(false)) },
                     azimuth: f(p, "azimuth").unwrap_or(315.0).rem_euclid(360.0),
                     altitude: f(p, "altitude").unwrap_or(45.0).clamp(0.0, 90.0),
                     z_factor: f(p, "zFactor").unwrap_or(1.0).clamp(0.001, 1000.0),
@@ -2678,20 +2818,15 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
                         Some(Value::Null) => 0.0,
                         Some(_) => relief_generalize(f(p, "generalize"))?,
                     },
-                    sun_color: match p.get("sunColor") {
-                        None => cur_sun,
-                        Some(_) => relief_light_color(p, "sunColor")?,
-                    },
-                    shadow_color: match p.get("shadowColor") {
-                        None => cur_shade,
-                        Some(_) => relief_light_color(p, "shadowColor")?,
-                    },
+                    sun_color: sun,
+                    shadow_color: shade,
                     adapt: match p.get("adapt") {
                         None => cur_adapt,
                         Some(Value::Null) => 0.0,
                         Some(_) => relief_adapt(f(p, "adapt"))?,
                     },
                     z_adjust: relief_z_adjust(p, cur_z_adjust)?,
+                    tones,
                 }
             }
             other => return Err(format!("unknown raster symbology '{other}'")),
@@ -2708,6 +2843,18 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
     })?;
     let layer = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
     say_dropped_class_style(s, &layer, dropped);
+    if ramp_replaced {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedReliefColor,
+            format!("{layer}: its Shaded Relief's color ramp was replaced by tones").into(),
+        );
+    }
+    if tones_removed {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedReliefColor,
+            format!("{layer}: its Shaded Relief's tones were removed, as another way of coloring the relief replaced them").into(),
+        );
+    }
     // Manual bounds set the classes: a number of classes asked for that they don't make is said.
     if method == ClassMethod::Manual
         && kind == "classify"
@@ -3040,6 +3187,7 @@ pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<us
     repair_relief_light_colours(s, range.clone(), &which);
     say_adapt_out_of_range(s, range.clone(), &which);
     say_z_adjust_out_of_range(s, range.clone(), &which);
+    repair_relief_tones(s, range.clone(), &which);
     say_style_out_of_range(s, range, &which);
 }
 
@@ -3231,6 +3379,40 @@ fn say_z_adjust_out_of_range(s: &mut Session, range: std::ops::Range<usize>, whi
     s.notify_loss(rustgis_data::loss::LossCode::ChangedRepaired, text);
 }
 
+/// Takes the tones (#3997) off the Shaded Reliefs, in the layers `which` picks of the maps `range`
+/// (a file written by hand), that also have a colour ramp or a light colour, as `raster.symbology`
+/// refuses them together: a ramp or a light colour colours the relief, and so would the tones. Said
+/// as a loss (`changed.repaired`).
+fn repair_relief_tones(s: &mut Session, range: std::ops::Range<usize>, which: &impl Fn(&rustgis_map::Layer) -> bool) {
+    let mut set: Vec<NoticeText> = Vec::new();
+    for m in s.project.maps.get_mut(range).unwrap_or_default() {
+        let map = m.name.clone();
+        for l in m.layers.iter_mut().filter(|l| which(l)) {
+            let name = l.name.clone();
+            if let Some(RasterRenderer::ShadedRelief { ramp, sun_color, shadow_color, tones, .. }) =
+                l.raster.as_mut().map(|r| &mut r.style.renderer)
+                && tones.is_some()
+                && (ramp.is_some() || sun_color.is_some() || shadow_color.is_some())
+            {
+                *tones = None;
+                set.push(NoticeText::format("{layer} in {map}", [("layer", name.into()), ("map", map.clone().into())]));
+            }
+        }
+    }
+    let text = match set.len() {
+        0 => return,
+        1 => NoticeText::format(
+            "{layer}: its Shaded Relief's tones were set with a color ramp or a light color, which color it too, so the tones are removed",
+            [("layer", NoticeText::list_capped(set))],
+        ),
+        n => NoticeText::format(
+            "{count} Shaded Reliefs had tones set with a color ramp or a light color, which color them too, so the tones are removed: {layers}",
+            [("count", n.to_string().into()), ("layers", NoticeText::list_capped(set))],
+        ),
+    };
+    s.notify_loss(rustgis_data::loss::LossCode::ChangedRepaired, text);
+}
+
 /// Says, of the Shaded Reliefs recorded in `Session::reliefs_landing` whose pixels have landed
 /// since, their textures' holes and their values outside a land elevation, as
 /// [`say_relief_out_of_range`] says them as they open: one notice of each kind, from their band's
@@ -3311,6 +3493,32 @@ pub(crate) fn relief_light_color(p: &Value, k: &str) -> Result<Option<rustgis_ma
         return Err(bad());
     }
     Ok(Some(c))
+}
+
+/// A grey Shaded Relief's tones (#3997, see `raster.symbology`): an object of `shadow`, `flat` and
+/// `highlight` colours (`#RRGGBB`, opaque; a colour left out or null takes its default), or `null`
+/// or `false` for none. Left out, they stay the layer's (`current`); a new object replaces them
+/// whole. Another key, another kind of value, or a colour that isn't an opaque `#RRGGBB` is
+/// refused by name.
+pub(crate) fn relief_tones(p: &Value, current: Option<ReliefTones>) -> Result<Option<ReliefTones>, String> {
+    let given = match p.get("tones") {
+        None => return Ok(current),
+        Some(Value::Null | Value::Bool(false)) => return Ok(None),
+        Some(v @ Value::Object(_)) => v,
+        Some(_) => return Err("\"tones\" must be an object of \"shadow\", \"flat\" and \"highlight\" colors, or null for none".into()),
+    };
+    if let Some(key) = given.as_object().and_then(|o| o.keys().find(|k| !["shadow", "flat", "highlight"].contains(&k.as_str()))) {
+        return Err(format!("\"tones\" has no \"{key}\": it takes \"shadow\", \"flat\" and \"highlight\""));
+    }
+    let tone = |k: &str| -> Result<Option<rustgis_map::Rgba>, String> {
+        if given.get(k).is_none_or(Value::is_null) {
+            return Ok(None);
+        }
+        let bad = || format!("\"tones\": \"{k}\" must be an opaque color #RRGGBB, or null for its default");
+        let c = super::layout::color(given, k, rustgis_map::Rgba::rgb(255, 255, 255)).map_err(|_| bad())?;
+        if c.a() != 255 { Err(bad()) } else { Ok(Some(c)) }
+    };
+    Ok(Some(ReliefTones { shadow: tone("shadow")?, flat: tone("flat")?, highlight: tone("highlight")? }))
 }
 
 /// A Shaded Relief's Z factor adjusted to the scale (#4000, see `raster.symbology`): `zScaling`

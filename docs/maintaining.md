@@ -79,7 +79,11 @@ same files. New and changed code follows these rules; not every existing reader 
   A style file does too: it stays a bare list of styles unless one uses a capability, and is then
   `{"format", "requires", "styles"}`, which a release reading only the list refuses.
   A task file does too (#2818): `task.save` lists what its steps need, a `model.run` step's inline
-  graph included, and `task.import` refuses one it doesn't know. Presentation and notebook readers
+  graph included, and `task.import` refuses one it doesn't know. Shortcut files
+  (`rustgis_shortcuts` version 1) and saved keymap preferences list `requires` whenever any saved
+  binding's `params` need a capability (using an object envelope `{"requires", "bindings"}` in
+  preferences so older builds expecting a plain array refuse instead of misinterpreting them), and
+  refuse unknown capabilities on load (#2642). Presentation and notebook readers
   don't check `requires` yet. A release reads
   `.rgis` format 2 before any writes it (`READ_FORMAT` and `CAPABILITIES` in
   `crates/engine/src/project.rs`), so what is added to format 2 after that comes with a capability
@@ -151,6 +155,9 @@ settings, where 0 and `null` are one light),
 `shaded-relief-z-scaling` (a Shaded Relief whose Z factor is adjusted to the scale, stored as `z_adjust`,
 left out when none, or set by a saved step's `"zScaling": "adjusted"` on a Shaded Relief or in a
 recorded relief preset's settings, where `"none"` and `null` are none),
+`shaded-relief-tones` (a grey Shaded Relief's shadow, flat-ground and highlight tones, stored as
+`tones`, left out when none, or set by a saved step's `"tones"` object on a Shaded Relief or in a
+recorded relief preset's settings, where `null` and `false` are none),
 `raster-relief-preset` (a saved `raster.reliefPreset` or `raster.saveReliefPreset` step, which an
 older reader doesn't have; presets themselves are preferences, and a project holds only the values
 applied),
@@ -158,6 +165,14 @@ applied),
 "manual"` or `"breaks"`, which an older reader refuses, or runs as five Natural Breaks classes with
 at most an "ignores 'breaks'" notice (#4074); a Classify layer saved with manual breaks needs
 nothing, as an older reader draws and keeps it as saved),
+`scan-exif` (a placed JPEG's file grid, stored as `scan_exif`, or a saved import that may
+apply JPEG orientation). A box over the original JPEG records a turn or mirror. Reopening checks
+the tag and computes the sampling step anew. A placement embedded as a GeoTIFF keeps the original
+orientation and any sampling step, even for an unturned JPEG, so file-based control points still fit.
+Saving steps never opens linked files or fetches URLs. A linked PNG may contain a JPEG and a KML or
+KMZ may supply an overlay, so these steps also require the capability, even for a genuine linked PNG
+or vector-only KML. Picking a vector layer excludes overlays. An inline upload can be checked by its
+bytes, so an ordinary PNG or plain KML upload needs no marker,
 `raster-scaled` (a raster layer whose values are in physical units, a band's scale and offset
 applied, stored as `scaled`, which an older reader would read as stored and save without; or a
 GeoTIFF tile layer's `#scaled=1`, or a saved step that adds or switches one so),
