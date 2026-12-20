@@ -136,8 +136,8 @@ fn add_sql_in_task_and_script_prepares_and_lands_in_step_order() {
     assert!(s_after.map().layer_by_name("Seed").is_some());
     assert_eq!(s_after.map().layer_by_name("RenamedSql").unwrap().dataset.features, expected.features);
 
-    // Mismatch test: if the task's SQL changes between prepare and land, the prepared result
-    // must NOT be used; the command runs the new SQL instead.
+    // Mismatch test: if the task's SQL changes between prepare and land, landing refuses rather
+    // than running DuckDB synchronously on the window thread.
     let mut mismatch = Session::new(Project::default());
     mismatch
         .run(
@@ -149,19 +149,37 @@ fn add_sql_in_task_and_script_prepares_and_lands_in_step_order() {
         )
         .unwrap();
     let prepared = read_ahead(&mut mismatch, "task.run", &json!({"task": "Mutated"})).unwrap().run(&Control::stoppable()).unwrap();
-    mismatch.project.tasks[0].steps[0].params["sql"] = json!(OTHER_SQL);
-    read_land(&mut mismatch, prepared).unwrap();
-    let landed = mismatch.map().layer_by_name("SqlPts").unwrap();
-    assert_eq!(
-        landed.dataset.features.geometry(0),
-        Some(&rustgis_data::Geometry::Point(rustgis_geom::Coord::new(9.0, 8.0))),
-        "mismatched SQL must run normally instead of consuming stale prepared output"
+    mismatch.run("task.remove", &json!({"task": "Mutated"})).unwrap();
+    mismatch
+        .run(
+            "task.new",
+            &json!({
+                "name": "Mutated",
+                "steps": [{"title": "Query", "command": "layer.addSql", "params": {"sql": OTHER_SQL, "name": "SqlPts", "stream": false}}]
+            }),
+        )
+        .unwrap();
+    let err = read_land(&mut mismatch, prepared).unwrap_err();
+    assert!(err.contains("changed since it was prepared"), "mismatched task SQL must refuse: {err}");
+    assert!(mismatch.map().layers.is_empty(), "refused task must not add layers");
+
+    // Script copy-ahead replay with `layer.addSql` followed by `analysis.route` shares the
+    // worker-created `Features` allocation so `RouteInput::same` succeeds on replay.
+    let mut s_route = Session::new(Project::default());
+    let route_sql = "SELECT ST_MakeLine(ST_Point(0, 0), ST_Point(1, 0)) AS geom, 1 AS id";
+    let route_script = format!(
+        "layer.addSql {}\nanalysis.route {{\"layer\":\"Roads\",\"from\":[0,0],\"to\":[1,0],\"name\":\"Path\"}}",
+        json!({"sql": route_sql, "name": "Roads", "stream": false})
     );
+    let read = read_ahead(&mut s_route, "script.run", &json!({"script": route_script})).unwrap().run(&Control::stoppable()).unwrap();
+    read_land(&mut s_route, read).unwrap();
+    assert!(s_route.map().layer_by_name("Roads").is_some(), "SQL roads layer must land");
+    assert!(s_route.map().layer_by_name("Path").is_some(), "analysis.route after layer.addSql must land");
 }
 
 /// Offline test (runs even without the `duckdb` binary installed) verifying that a prepared
 /// `layer.addSql` result is consumed ONLY when both SQL and database (and CRS) match, and that a
-/// mismatch falls back to the normal `add_sql` path (#4846).
+/// mismatch is refused rather than running DuckDB on the window thread (#4846).
 #[test]
 fn add_sql_prepared_result_is_used_only_for_matching_sql_and_database() {
     use rustgis_data::source::{Family, duckdb, parquet};
@@ -184,8 +202,7 @@ fn add_sql_prepared_result_is_used_only_for_matching_sql_and_database() {
     // 1. Exact SQL + database match consumes the prepared result without running DuckDB.
     let mut s = Session::new(Project::default());
     let prepared = crate::cmd::layer::PreparedSql::from_output_for_test(SAMPLE_SQL, None, None, output.clone());
-    let key = prepared.key();
-    let res = crate::cmd::reads::taking(&mut s, &key, prepared, |s| {
+    let res = crate::cmd::reads::taking(&mut s, crate::cmd::layer::ADD_SQL_AHEAD, prepared, |s| {
         s.run("layer.addSql", &json!({"sql": SAMPLE_SQL, "name": "Matched", "stream": false}))
     })
     .unwrap();
@@ -193,40 +210,32 @@ fn add_sql_prepared_result_is_used_only_for_matching_sql_and_database() {
     let layer = s.map().layer_by_name("Matched").expect("layer added from prepared output");
     assert_eq!(layer.dataset.features.geometry(0), Some(&Geometry::Point(Coord::new(1.0, 2.0))));
 
-    // 2. SQL mismatch must NOT consume the prepared result (falls back to normal DuckDB execution).
+    // 2. SQL mismatch must be refused rather than reusing stale output or running DuckDB inline.
     let mut s_sql = Session::new(Project::default());
     let prepared = crate::cmd::layer::PreparedSql::from_output_for_test(SAMPLE_SQL, None, None, output.clone());
-    let key = prepared.key();
-    let res = crate::cmd::reads::taking(&mut s_sql, &key, prepared, |s| {
+    let err = crate::cmd::reads::taking(&mut s_sql, crate::cmd::layer::ADD_SQL_AHEAD, prepared, |s| {
         s.run("layer.addSql", &json!({"sql": OTHER_SQL, "name": "Other", "stream": false}))
-    });
-    if duckdb::available() {
-        let _ = res.unwrap();
-        let layer = s_sql.map().layer_by_name("Other").unwrap();
-        assert_eq!(layer.dataset.features.geometry(0), Some(&Geometry::Point(Coord::new(9.0, 8.0))));
-    } else {
-        assert!(res.is_err(), "SQL mismatch must not reuse prepared output when DuckDB is absent");
-        assert!(s_sql.map().layers.is_empty());
-    }
+    })
+    .unwrap_err();
+    assert!(err.contains("changed since it was prepared"), "SQL mismatch must refuse: {err}");
+    assert!(s_sql.map().layers.is_empty());
 
-    // 3. Database mismatch must NOT consume the prepared result.
+    // 3. Database mismatch must be refused rather than reusing stale output.
     let db_a = std::path::absolute(dir.join("a.duckdb")).unwrap().display().to_string();
     let db_b = std::path::absolute(dir.join("b.duckdb")).unwrap().display().to_string();
     let mut s_db = Session::new(Project::default());
     let prepared = crate::cmd::layer::PreparedSql::from_output_for_test(SAMPLE_SQL, Some(&db_a), None, output.clone());
-    let key = prepared.key();
-    let res = crate::cmd::reads::taking(&mut s_db, &key, prepared, |s| {
+    let err = crate::cmd::reads::taking(&mut s_db, crate::cmd::layer::ADD_SQL_AHEAD, prepared, |s| {
         s.run("layer.addSql", &json!({"sql": SAMPLE_SQL, "database": db_b, "name": "WrongDb", "stream": false}))
-    });
-    assert!(res.is_err(), "database mismatch must not reuse prepared output: {res:?}");
+    })
+    .unwrap_err();
+    assert!(err.contains("changed since it was prepared"), "database mismatch must refuse: {err}");
     assert!(s_db.map().layers.is_empty());
 
-    // 4. Matching file database consumes the prepared result (even when relative path resolves to
-    // the same absolute path).
+    // 4. Matching file database consumes the prepared result.
     let mut s_db_ok = Session::new(Project::default());
     let prepared = crate::cmd::layer::PreparedSql::from_output_for_test(SAMPLE_SQL, Some(&db_a), None, output.clone());
-    let key = prepared.key();
-    let res = crate::cmd::reads::taking(&mut s_db_ok, &key, prepared, |s| {
+    let res = crate::cmd::reads::taking(&mut s_db_ok, crate::cmd::layer::ADD_SQL_AHEAD, prepared, |s| {
         s.run("layer.addSql", &json!({"sql": SAMPLE_SQL, "database": db_a, "name": "RightDb", "stream": false}))
     })
     .unwrap();
@@ -252,7 +261,7 @@ fn add_sql_prepared_result_is_used_only_for_matching_sql_and_database() {
     assert!(s_script.undo());
     assert!(s_script.map().layers.is_empty());
 
-    // 6. Task replay with prepared SQL lands in step order in one Undo step offline, and ignores
+    // 6. Task replay with prepared SQL lands in step order in one Undo step offline, and refuses
     // a stale prepared result if the task's SQL changed before landing.
     let mut s_task = Session::new(Project::default());
     s_task
@@ -272,9 +281,12 @@ fn add_sql_prepared_result_is_used_only_for_matching_sql_and_database() {
     let prepared = crate::cmd::layer::PreparedSql::from_output_for_test(SAMPLE_SQL, None, None, output.clone());
     let mut task_steps = std::collections::VecDeque::new();
     task_steps.push_back((1usize, prepared));
-    crate::cmd::reads::taking(&mut s_task, "task.run", crate::cmd::items::PreparedTaskSql(task_steps), |s| {
-        s.run("task.run", &json!({"task": "OfflineSqlTask"}))
-    })
+    crate::cmd::reads::taking(
+        &mut s_task,
+        "task.run",
+        crate::cmd::items::PreparedTaskSql { task_name: "OfflineSqlTask".into(), steps: task_steps },
+        |s| s.run("task.run", &json!({"task": "OfflineSqlTask"})),
+    )
     .unwrap();
     assert_eq!(s_task.undo_depth(), depth_before + 1, "task must record one Undo step");
     assert!(s_task.map().layer_by_name("Seed").is_some());
@@ -284,22 +296,93 @@ fn add_sql_prepared_result_is_used_only_for_matching_sql_and_database() {
     assert!(s_task.undo());
     assert!(s_task.map().layers.is_empty());
 
-    // Task mismatch: prepared SQL for SAMPLE_SQL is NOT reused when step 1 asks for OTHER_SQL.
-    s_task.project.tasks[0].steps[1].params["sql"] = json!(OTHER_SQL);
+    // Task mismatch: prepared SQL for SAMPLE_SQL is refused when step 1 asks for OTHER_SQL, and
+    // the transaction rolls back the earlier Seed step too.
+    s_task.run("task.remove", &json!({"task": "OfflineSqlTask"})).unwrap();
+    s_task
+        .run(
+            "task.new",
+            &json!({
+                "name": "OfflineSqlTask",
+                "steps": [
+                    {"title": "Seed", "command": "layer.template", "params": {"template": "points", "name": "Seed"}},
+                    {"title": "Query", "command": "layer.addSql", "params": {"sql": OTHER_SQL, "name": "SqlPts", "stream": false}},
+                    {"title": "Rename", "command": "layer.rename", "params": {"layer": "SqlPts", "name": "RenamedSql"}}
+                ]
+            }),
+        )
+        .unwrap();
     let prepared = crate::cmd::layer::PreparedSql::from_output_for_test(SAMPLE_SQL, None, None, output);
     let mut task_steps = std::collections::VecDeque::new();
     task_steps.push_back((1usize, prepared));
-    let res = crate::cmd::reads::taking(&mut s_task, "task.run", crate::cmd::items::PreparedTaskSql(task_steps), |s| {
-        s.run("task.run", &json!({"task": "OfflineSqlTask"}))
+    let err = crate::cmd::reads::taking(
+        &mut s_task,
+        "task.run",
+        crate::cmd::items::PreparedTaskSql { task_name: "OfflineSqlTask".into(), steps: task_steps },
+        |s| s.run("task.run", &json!({"task": "OfflineSqlTask"})),
+    )
+    .unwrap_err();
+    assert!(err.contains("changed since it was prepared"), "mismatched task SQL must refuse: {err}");
+    assert!(s_task.map().layers.is_empty(), "failed task must roll back Seed step too");
+
+    // 7. Default/null `task.run` pins the selected task at capture so deleting it before landing
+    // rejects instead of running a different task.
+    let mut s_pin = Session::new(Project::default());
+    s_pin
+        .run(
+            "task.new",
+            &json!({
+                "name": "First",
+                "steps": [{"title": "Seed", "command": "layer.template", "params": {"template": "points", "name": "WrongTask"}}]
+            }),
+        )
+        .unwrap();
+    s_pin
+        .run(
+            "task.new",
+            &json!({
+                "name": "Last",
+                "steps": [{"title": "Seed", "command": "layer.template", "params": {"template": "points", "name": "RightTask"}}]
+            }),
+        )
+        .unwrap();
+    let pinned = read_ahead(&mut s_pin, "task.run", &serde_json::Value::Null).unwrap().run(&Control::stoppable()).unwrap();
+    s_pin.run("task.remove", &json!({"task": "Last"})).unwrap();
+    let err = read_land(&mut s_pin, pinned).unwrap_err();
+    assert!(err.contains("no task 'Last'"), "removed default task must not fall back to First: {err}");
+    assert!(s_pin.map().layers.is_empty(), "First must never run when Last was pinned");
+
+    // 8. `prepare_sql_steps` stops after the first failing query instead of running later ones.
+    let bad_db = dir.join("missing.duckdb").display().to_string();
+    let specs = vec![
+        (0usize, crate::cmd::layer::sql_spec_from_params(&json!({"sql": SAMPLE_SQL, "database": bad_db})).unwrap()),
+        (1usize, crate::cmd::layer::sql_spec_from_params(&json!({"sql": OTHER_SQL})).unwrap()),
+    ];
+    let prepared_many = crate::cmd::workflows::prepare_sql_steps(specs);
+    assert_eq!(prepared_many.len(), 1, "must stop preparing subsequent SQL steps after the first error");
+    assert!(prepared_many[0].1.is_err());
+
+    // 9. `with_local_passwords` preserves remembered passwords across ordered worker queries
+    // without mutating the session's global password cache.
+    let dsn = format!("host=127.0.0.1 dbname=local_pw_test_{}", std::process::id());
+    assert!(!duckdb::has_password(&dsn));
+    duckdb::with_local_passwords(|| {
+        assert!(duckdb::has_local_passwords());
+        duckdb::remember_password(&dsn, "s3cr3t");
+        assert!(duckdb::has_password(&dsn));
     });
-    if duckdb::available() {
-        res.unwrap();
-        let renamed = s_task.map().layer_by_name("RenamedSql").unwrap();
-        assert_eq!(renamed.dataset.features.geometry(0), Some(&Geometry::Point(Coord::new(9.0, 8.0))));
-    } else {
-        assert!(res.is_err(), "mismatched task SQL must not reuse stale prepared output");
-        assert!(s_task.map().layers.is_empty(), "failed task must roll back Seed step too");
-    }
+    assert!(!duckdb::has_password(&dsn), "worker-local password must not leak globally");
+
+    // 10. A script whose copy-ahead prefix fails must not prepare trailing `layer.addSql` lines.
+    let mut s_fail_prefix = Session::new(Project::default());
+    let failing_script = format!(
+        "layer.rename {{\"layer\":\"NoSuchLayer\",\"name\":\"X\"}}\nlayer.template {{\"template\":\"points\",\"name\":\"Seed\"}}\nlayer.addSql {}",
+        json!({"sql": SAMPLE_SQL, "name": "Unreachable", "stream": false})
+    );
+    let read =
+        read_ahead(&mut s_fail_prefix, "script.run", &json!({"script": failing_script})).unwrap().run(&Control::stoppable()).unwrap();
+    let ran = crate::cmd::reads::prepared::<crate::cmd::gp::RanAheads>(&read).expect("script prepared RanAheads");
+    assert!(ran.sql_steps.is_empty(), "trailing SQL must not run when the copy prefix failed");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

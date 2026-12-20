@@ -855,9 +855,10 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     }
 
     // SQL queries run DuckDB off the window thread directly, in tasks, and in scripts (#4846).
-    // First-check coverage always runs (Cancel stops before launching duckdb); the boundary sweep
-    // runs whenever DuckDB is installed.
-    if !boundaries || rustgis_data::source::duckdb::test_runs().unwrap() {
+    // First-check coverage runs here (Cancel stops before launching duckdb); the full boundary
+    // sweep runs in `duckdb_add_sql_cancelling_at_each_check_leaves_nothing_behind` so PR CI's
+    // GDAL/DuckDB filter selects it directly.
+    if !boundaries {
         let sql_p = json!({"sql": "SELECT ST_Point(1, 2) AS geom, 1 AS id", "name": "SqlPoint", "stream": false});
         read(&s, "layer.addSql", &sql_p);
         let mut sql_task = Session::new(s.project.clone());
@@ -1518,4 +1519,42 @@ fn trace_memory_preflight_keeps_project_and_history_in_direct_and_background_run
         assert!(after == before);
         assert!(history(&s) == undo);
     }
+}
+
+/// Boundary cancellation sweep for `layer.addSql` directly, in `task.run`, and in `script.run`,
+/// gated directly on `duckdb::test_runs()` so PR CI's GDAL/DuckDB filter selects this test (#4846).
+#[test]
+fn duckdb_add_sql_cancelling_at_each_check_leaves_nothing_behind() {
+    if !rustgis_data::source::duckdb::test_runs().unwrap() {
+        return;
+    }
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-cancel-duckdb-sql-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+
+    let s = world();
+    let sql_p = json!({"sql": "SELECT ST_Point(1, 2) AS geom, 1 AS id", "name": "SqlPoint", "stream": false});
+    exercise(&s, "layer.addSql", &sql_p, Kind::Read, &dir.0, true);
+
+    let mut sql_task = Session::new(s.project.clone());
+    sql_task
+        .run(
+            "task.new",
+            &json!({
+                "name": "SqlCancelTask",
+                "steps": [
+                    {"title": "Query", "command": "layer.addSql", "params": sql_p},
+                    {"title": "Rename", "command": "layer.rename", "params": {"layer": "SqlPoint", "name": "SqlRenamed"}}
+                ]
+            }),
+        )
+        .unwrap();
+    exercise(&sql_task, "task.run", &json!({"task": "SqlCancelTask"}), Kind::Read, &dir.0, true);
+    exercise(&s, "script.run", &json!({"script": format!("layer.addSql {sql_p}")}), Kind::Read, &dir.0, true);
 }

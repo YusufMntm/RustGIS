@@ -203,16 +203,32 @@ pub fn with_isolated_passwords<T>(read: impl FnOnce() -> T) -> T {
     read()
 }
 
+/// Runs `work` on this thread with a private copy of the current password cache: passwords
+/// remembered during `work` stay available to later queries in the same ordered run (such as
+/// sequential `layer.addSql` steps in a task or script) without mutating global session state
+/// until the commands land (#4846).
+pub fn with_local_passwords<T>(work: impl FnOnce() -> T) -> T {
+    let scoped: Passwords = with_passwords(|all| {
+        all.iter().map(|(k, e)| (k.clone(), Entry { password: e.password.clone(), connection_id: e.connection_id.clone() })).collect()
+    });
+    let _restore = PasswordScope(Some(std::sync::Arc::new(std::sync::Mutex::new(scoped)))).enter();
+    work()
+}
+
+/// Whether this thread currently uses an isolated password cache ([`with_isolated_passwords`],
+/// [`with_local_passwords`], or [`with_given_password`]).
+pub fn has_local_passwords() -> bool {
+    ISOLATED_PASSWORDS.with(|cache| cache.borrow().is_some())
+}
+
 /// Runs `work` on this thread with `password` supplied for `dsn`, without adding it to the
 /// session's global password cache: a background `layer.addSql` read uses the command's password
 /// while leaving global session state unchanged until the command lands (#4846).
 pub fn with_given_password<T>(dsn: &str, password: &str, work: impl FnOnce() -> T) -> T {
-    let mut scoped: Passwords = with_passwords(|all| {
-        all.iter().map(|(k, e)| (k.clone(), Entry { password: e.password.clone(), connection_id: e.connection_id.clone() })).collect()
-    });
-    scoped.insert(dsn.to_string(), Entry { password: Secret::new(password), connection_id: None });
-    let _restore = PasswordScope(Some(std::sync::Arc::new(std::sync::Mutex::new(scoped)))).enter();
-    work()
+    with_local_passwords(|| {
+        remember_password(dsn, password);
+        work()
+    })
 }
 
 fn with_passwords<T>(use_cache: impl FnOnce(&mut Passwords) -> T) -> T {

@@ -6396,17 +6396,37 @@ pub fn database_param(p: &Value) -> Option<rustgis_data::source::duckdb::Databas
     Some(db)
 }
 
+/// Parses the SQL command's `database` and optional `password` without mutating the session's
+/// global password cache, refusing database engines that are read live instead of via DuckDB.
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_sql_database(p: &Value) -> Result<(Option<rustgis_data::source::duckdb::Database>, Option<String>), String> {
+    use rustgis_data::source::duckdb::Database;
+    let Some(d) = ps(p, "database").map(str::trim).filter(|d| !d.is_empty()) else {
+        return Ok((None, None));
+    };
+    let (db, inline) = Database::parse_secret(d);
+    match db {
+        Database::Mysql(_) | Database::Sqlserver(_) => {
+            Err("SQL queries don't run on MySQL, MariaDB or SQL Server databases: add their tables with Home › Add › Add Data › Database…"
+                .into())
+        }
+        Database::File(f) => Ok((Some(Database::File(std::path::absolute(&f).unwrap_or(f))), None)),
+        pg @ Database::Postgres(_) => {
+            let pw = ps(p, "password").filter(|pw| !pw.is_empty()).map(str::to_string).or(inline);
+            Ok((Some(pg), pw))
+        }
+    }
+}
+
 /// The database an SQL query names in `database` ([`database_param`]): a DuckDB file or a
 /// PostgreSQL connection, never a MySQL, MariaDB or SQL Server one (read live instead).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn sql_database_param(p: &Value) -> Result<Option<rustgis_data::source::duckdb::Database>, String> {
-    match database_param(p) {
-        Some(rustgis_data::source::duckdb::Database::Mysql(_) | rustgis_data::source::duckdb::Database::Sqlserver(_)) => {
-            Err("SQL queries don't run on MySQL, MariaDB or SQL Server databases: add their tables with Home › Add › Add Data › Database…"
-                .into())
-        }
-        db => Ok(db),
+    let (db, password) = parse_sql_database(p)?;
+    if let (Some(rustgis_data::source::duckdb::Database::Postgres(dsn)), Some(pw)) = (&db, password.as_deref()) {
+        rustgis_data::source::duckdb::remember_password(dsn, pw);
     }
+    Ok(db)
 }
 
 /// The tables of a database (a live connection or a DuckDB file) that have a geometry column.
@@ -7389,20 +7409,23 @@ fn land_live(
     Ok(out)
 }
 
+/// Read-ahead key for a prepared `layer.addSql` result (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const ADD_SQL_AHEAD: &str = "layer.addSql";
+
 /// Inputs extracted for a background `layer.addSql` read without mutating the session's global
 /// password cache (#4846).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct SqlSpec {
     sql: String,
     database: Option<rustgis_data::source::duckdb::Database>,
-    full: Option<String>,
     password: Option<String>,
     crs: Option<String>,
 }
 
 /// Prepared DuckDB query output carried from a read-ahead or script/task worker to `add_sql`,
-/// keyed by its SQL, normalized database label, and CRS so landing never reuses a mismatched
-/// query (#4846).
+/// checked against its SQL, normalized database label, and CRS so landing refuses a mismatched
+/// query rather than running DuckDB on the window thread (#4846).
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub(crate) struct PreparedSql {
@@ -7410,14 +7433,17 @@ pub(crate) struct PreparedSql {
     database: Option<String>,
     crs: Option<String>,
     result: Result<rustgis_data::source::duckdb::Output, String>,
-    created_layers: Vec<(u32, u64)>,
+    /// Worker-created layers from copy-ahead recording: `(map_instance, layer_id, layer_instance, features)`,
+    /// so live replay binds each layer and shares the exact `Features` allocation with later
+    /// copy-ahead steps (`analysis.route`, `gp.run`, etc.).
+    created_layers: Vec<(u64, u32, u64, rustgis_data::Features)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl PreparedSql {
-    /// Key matching `add_sql`'s lookup for this prepared result (#4846).
-    pub(crate) fn key(&self) -> String {
-        add_sql_key(&self.sql, self.database.as_deref(), self.crs.as_deref())
+    /// Whether this prepared query ended with an error.
+    pub(crate) fn is_err(&self) -> bool {
+        self.result.is_err()
     }
 
     #[cfg(test)]
@@ -7437,40 +7463,38 @@ impl PreparedSql {
     }
 }
 
-/// Key for a prepared `layer.addSql` read: holds the SQL, the password-free database label, and
-/// the CRS override so a prepared result lands only for the matching query and database (#4846).
-#[cfg(not(target_arch = "wasm32"))]
-fn add_sql_key(sql: &str, database: Option<&str>, crs: Option<&str>) -> String {
-    format!("addSql:{}", json!([sql, database, crs]))
-}
-
 /// Extracts `layer.addSql`'s DuckDB inputs without touching the session's global password cache.
 /// Returns `None` for SQL pane results (`"ran"`), missing `"sql"`, or live-only database engines
 /// so `add_sql` handles those inline (#4846).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn sql_spec_from_params(p: &Value) -> Option<SqlSpec> {
-    use rustgis_data::source::duckdb::Database;
     if p.get("ran").is_some_and(|v| !v.is_null()) {
         return None;
     }
     let sql = ps(p, "sql")?.to_string();
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
-    let (database, password) = match ps(p, "database").map(str::trim).filter(|d| !d.is_empty()) {
-        Some(d) => {
-            let (db, inline) = Database::parse_secret(d);
-            match db {
-                Database::Mysql(_) | Database::Sqlserver(_) => return None,
-                Database::File(f) => (Some(Database::File(std::path::absolute(&f).unwrap_or(f))), None),
-                pg @ Database::Postgres(_) => {
-                    let pw = ps(p, "password").filter(|pw| !pw.is_empty()).map(str::to_string).or(inline);
-                    (Some(pg), pw)
-                }
-            }
+    let (database, password) = parse_sql_database(p).ok()?;
+    Some(SqlSpec { sql, database, password, crs })
+}
+
+/// Runs `query` with an optional PostgreSQL password: inside a worker-local password scope
+/// (`with_local_passwords`), remembers the password in that worker-local scope so later ordered
+/// SQL steps inherit it without mutating global session state; outside one, isolates it to this
+/// single query (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+fn run_duckdb_with_password(
+    query: &rustgis_data::source::duckdb::Query<'_>,
+    password: Option<&str>,
+) -> rustgis_data::Result<rustgis_data::source::duckdb::Output> {
+    use rustgis_data::source::duckdb;
+    match (query.database, password) {
+        (Some(duckdb::Database::Postgres(dsn)), Some(pw)) if duckdb::has_local_passwords() => {
+            duckdb::remember_password(dsn, pw);
+            duckdb::run(query)
         }
-        None => (None, None),
-    };
-    let full = database.as_ref().map(|d| d.label());
-    Some(SqlSpec { sql, database, full, password, crs })
+        (Some(duckdb::Database::Postgres(dsn)), Some(pw)) => duckdb::with_given_password(dsn, pw, || duckdb::run(query)),
+        _ => duckdb::run(query),
+    }
 }
 
 /// Runs `spec` through DuckDB off the window thread, checking Cancel before and after the query
@@ -7478,15 +7502,12 @@ pub(crate) fn sql_spec_from_params(p: &Value) -> Option<SqlSpec> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn run_sql_spec(spec: SqlSpec) -> PreparedSql {
     use rustgis_data::source::duckdb;
-    let SqlSpec { sql, database, full, password, crs } = spec;
+    let SqlSpec { sql, database, password, crs } = spec;
+    let full = database.as_ref().map(|d| d.label());
     let result = (|| -> Result<duckdb::Output, String> {
         rustgis_data::progress::check().map_err(|e| super::data_error_message(&e))?;
         let query = duckdb::Query { sql: &sql, database: database.as_ref(), crs: crs.as_deref() };
-        let out = match (&database, &password) {
-            (Some(duckdb::Database::Postgres(dsn)), Some(pw)) => duckdb::with_given_password(dsn, pw, || duckdb::run(&query)),
-            _ => duckdb::run(&query),
-        }
-        .map_err(|e| super::data_error_message(&e))?;
+        let out = run_duckdb_with_password(&query, password.as_deref()).map_err(|e| super::data_error_message(&e))?;
         rustgis_data::progress::check().map_err(|e| super::data_error_message(&e))?;
         Ok(out)
     })();
@@ -7500,10 +7521,9 @@ fn prepare_add_sql(_s: &mut Session, p: &Value, _: super::reads::ReadContext) ->
     let Some(spec) = sql_spec_from_params(p) else {
         return Ok(super::reads::Preparation::default());
     };
-    let key = add_sql_key(&spec.sql, spec.full.as_deref(), spec.crs.as_deref());
-    let work = super::reads::ahead("Add Data From SQL", key, move || {
+    let work = super::reads::ahead("Add Data From SQL", ADD_SQL_AHEAD.into(), move || {
         rustgis_data::progress::begin(0);
-        run_sql_spec(spec)
+        rustgis_data::source::duckdb::with_local_passwords(|| run_sql_spec(spec))
     });
     Ok(Some(work).into())
 }
@@ -7514,6 +7534,13 @@ fn prepare_add_sql(s: &mut Session, p: &Value, c: super::reads::ReadContext) -> 
 }
 
 /// Runs a DuckDB query and adds its result as a layer (a layer per geometry type it mixes).
+///
+/// On the desktop, direct calls, tasks, and scripts prepare the DuckDB query off the window thread
+/// via [`prepare_add_sql`], `prepare_task`, or `script_ahead`, and landing refuses any prepared
+/// result whose SQL, database, or CRS changed rather than re-running DuckDB on the window thread.
+/// The inline `duckdb::run` path below serves direct synchronous callers (CLI, Python, tests),
+/// copy-ahead recording on a worker thread, and task or script steps after a file-writing command
+/// whose output file must exist before the query runs (#4846).
 fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
     let sql = s_req(p, "sql")?;
     #[cfg(target_arch = "wasm32")]
@@ -7535,32 +7562,13 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
         let (database, given_password) = if recording {
             // While recording on a script worker copy, avoid mutating global password state
             // before the live script lands (#4846).
-            match ps(p, "database").map(str::trim).filter(|d| !d.is_empty()) {
-                Some(d) => {
-                    let (db, inline) = duckdb::Database::parse_secret(d);
-                    match db {
-                        duckdb::Database::Mysql(_) | duckdb::Database::Sqlserver(_) => {
-                            return Err(
-                                "SQL queries don't run on MySQL, MariaDB or SQL Server databases: add their tables with Home › Add › Add Data › Database…"
-                                    .into(),
-                            );
-                        }
-                        duckdb::Database::File(f) => (Some(duckdb::Database::File(std::path::absolute(&f).unwrap_or(f))), None),
-                        pg @ duckdb::Database::Postgres(_) => {
-                            let pw = ps(p, "password").filter(|pw| !pw.is_empty()).map(str::to_string).or(inline);
-                            (Some(pg), pw)
-                        }
-                    }
-                }
-                None => (None, None),
-            }
+            parse_sql_database(p)?
         } else {
             (sql_database_param(p)?, None)
         };
         let full = database.as_ref().map(|d| d.label());
-        let map_instance = s.map().instance_id();
         let ran = p.get("ran").and_then(Value::as_u64);
-        let mut worker_created: Vec<(u32, u64)> = Vec::new();
+        let mut worker_created: Vec<(u64, u32, u64, rustgis_data::Features)> = Vec::new();
         let out = match ran {
             Some(id) => {
                 let (_, ran_sql, ran_db, out) =
@@ -7571,14 +7579,15 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
                 out.clone()
             }
             None => {
-                let key = add_sql_key(sql, full.as_deref(), crs);
-                let ahead = match super::reads::take::<PreparedSql>(s, &key) {
+                let ahead = match super::reads::take::<PreparedSql>(s, ADD_SQL_AHEAD) {
                     Some(ready) => Some(ready),
                     None => super::gp::take_read::<PreparedSql>(s, "layer.addSql", p)?,
-                }
-                .filter(|ready| ready.sql == sql && ready.database == full && ready.crs.as_deref() == crs);
+                };
                 match ahead {
                     Some(ready) => {
+                        if ready.sql != sql || ready.database != full || ready.crs.as_deref() != crs {
+                            return Err("the SQL query changed since it was prepared: run it again".into());
+                        }
                         worker_created = ready.created_layers;
                         ready.result?
                     }
@@ -7588,13 +7597,8 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
                                 rustgis_data::progress::check().map_err(|e| super::data_error_message(&e))?;
                             }
                             let query = duckdb::Query { sql, database: database.as_ref(), crs };
-                            let out = match (&database, &given_password) {
-                                (Some(duckdb::Database::Postgres(dsn)), Some(pw)) => {
-                                    duckdb::with_given_password(dsn, pw, || duckdb::run(&query))
-                                }
-                                _ => duckdb::run(&query),
-                            }
-                            .map_err(|e| super::data_error_message(&e))?;
+                            let out =
+                                run_duckdb_with_password(&query, given_password.as_deref()).map_err(|e| super::data_error_message(&e))?;
                             if recording {
                                 rustgis_data::progress::check().map_err(|e| super::data_error_message(&e))?;
                             }
@@ -7624,7 +7628,7 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
                 }
             }
         };
-        let recorded_out = recording.then(|| out.clone());
+        let recorded_out = (recording && ran.is_none()).then(|| out.clone());
         let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Query");
         let origin = |family| rustgis_map::source::DuckdbOrigin {
             sql: Some(sql.to_string()),
@@ -7640,19 +7644,24 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
             o.remove("name");
         }
         let added = add_converted(s, &q, "the query", full.as_deref().unwrap_or("DuckDB query"), parts)?;
-        let live_layers: Vec<(u32, u64)> = added["layers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_u64)
-            .filter_map(|i| u32::try_from(i).ok())
-            .filter_map(|id| s.map().layer(id).map(|l| (id, l.instance_id())))
-            .collect();
-        for ((worker_id, worker_instance), (live_id, live_instance)) in worker_created.into_iter().zip(&live_layers) {
-            super::gp::bind_replayed_layer(s, map_instance, worker_id, worker_instance, *live_id, *live_instance);
+        let landed_map = s.map().instance_id();
+        let live_ids: Vec<u32> =
+            added["layers"].as_array().into_iter().flatten().filter_map(Value::as_u64).filter_map(|i| u32::try_from(i).ok()).collect();
+        for ((worker_map, worker_id, worker_instance, worker_features), live_id) in worker_created.into_iter().zip(&live_ids) {
+            if let Some(layer) = s.map_mut().layer_mut(*live_id) {
+                if layer.dataset.features.len() == worker_features.len() {
+                    layer.dataset.features = worker_features;
+                }
+                let live_instance = layer.instance_id();
+                super::gp::bind_replayed_layer(s, worker_map, worker_id, worker_instance, *live_id, live_instance);
+            }
         }
         if let Some(out) = recorded_out {
-            let created: Vec<(u64, u32, u64)> = live_layers.iter().map(|&(lid, inst)| (map_instance, lid, inst)).collect();
+            let live_layers: Vec<(u64, u32, u64, rustgis_data::Features)> = live_ids
+                .iter()
+                .filter_map(|&id| s.map().layer(id).map(|l| (landed_map, id, l.instance_id(), l.dataset.features.clone())))
+                .collect();
+            let created: Vec<(u64, u32, u64)> = live_layers.iter().map(|&(m, lid, inst, _)| (m, lid, inst)).collect();
             super::gp::record_read_with_layers(
                 s,
                 "layer.addSql",

@@ -2001,35 +2001,51 @@ fn ahead_on_copy_with_sql(
         copy.grids_ahead = Some(crate::image_grid::Ahead::Recording(Vec::new()));
         copy.zones_ahead = Some(super::imagery::ZonesAhead::Recording(Vec::new()));
         copy.points_ahead = Some(super::imagery::PointsAhead::Recording(Vec::new()));
-        let _ = copy.run(command, &p);
-        let mut ran = super::gp::ran_ahead(&mut copy);
-        ran.retained = Some(retained);
-        if !trailing_sql.is_empty() {
-            ran.sql_steps = prepare_sql_steps(trailing_sql);
-        }
-        ran
+        rustgis_data::source::duckdb::with_local_passwords(|| {
+            let prefix = copy.run(command, &p);
+            let mut ran = super::gp::ran_ahead(&mut copy);
+            ran.retained = Some(retained);
+            // Only prepare trailing SQL when the copy prefix finished cleanly or stopped at the
+            // first non-copy line (`NOT_AHEAD`), never after an earlier prefix error (#4846).
+            let prefix_reached_tail = match &prefix {
+                Ok(_) => true,
+                Err(e) => e == super::gp::NOT_AHEAD,
+            };
+            if prefix_reached_tail && !trailing_sql.is_empty() {
+                ran.sql_steps = prepare_sql_steps(trailing_sql);
+            }
+            ran
+        })
     })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Runs prepared `layer.addSql` steps sequentially on a worker thread, checking Cancel between
-/// steps and advancing progress when multiple queries are queued (#4846).
+/// Runs prepared `layer.addSql` steps sequentially on a worker thread inside a worker-local
+/// password scope, checking Cancel between steps, stopping after the first failing query, and
+/// advancing progress when multiple queries are queued (#4846).
 pub(crate) fn prepare_sql_steps(
     specs: Vec<(usize, super::layer::SqlSpec)>,
 ) -> std::collections::VecDeque<(usize, super::layer::PreparedSql)> {
-    let total = if specs.len() > 1 { specs.len() } else { 0 };
-    rustgis_data::progress::begin(total);
-    let mut done = std::collections::VecDeque::with_capacity(specs.len());
-    for (idx, spec) in specs {
-        if rustgis_data::progress::check().is_err() {
-            break;
+    rustgis_data::source::duckdb::with_local_passwords(|| {
+        let total = if specs.len() > 1 { specs.len() } else { 0 };
+        rustgis_data::progress::begin(total);
+        let mut done = std::collections::VecDeque::with_capacity(specs.len());
+        for (idx, spec) in specs {
+            if rustgis_data::progress::check().is_err() {
+                break;
+            }
+            let prepared = super::layer::run_sql_spec(spec);
+            let failed = prepared.is_err();
+            done.push_back((idx, prepared));
+            if failed {
+                break;
+            }
+            if total > 0 && rustgis_data::progress::step(1).is_err() {
+                break;
+            }
         }
-        done.push_back((idx, super::layer::run_sql_spec(spec)));
-        if total > 0 && rustgis_data::progress::step(1).is_err() {
-            break;
-        }
-    }
-    done
+        done
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2042,6 +2058,8 @@ fn trailing_script_sql(s: &Session, lines: &[(usize, String, Value)], from: usiz
         if id == "layer.addSql" {
             if let Some(spec) = super::layer::sql_spec_from_params(params) {
                 specs.push((*line, spec));
+            } else if params.get("ran").is_none_or(Value::is_null) {
+                break;
             }
         } else if super::items::touches_files(s, id, params) {
             break;
@@ -2400,8 +2418,7 @@ fn run_script_here(s: &mut Session, p: &Value, prepared: bool, asked: bool) -> C
         } else if id == "layer.addSql"
             && let Some(sql_ready) = super::gp::take_script_sql(s, n)
         {
-            let key = sql_ready.key();
-            super::reads::taking(s, &key, sql_ready, invoke)
+            super::reads::taking(s, super::layer::ADD_SQL_AHEAD, sql_ready, invoke)
         } else {
             invoke(s)
         };

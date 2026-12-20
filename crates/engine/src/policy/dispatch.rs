@@ -268,6 +268,12 @@ impl Session {
                 params.insert("layer".into(), json!(id));
             }
         }
+        // A task run without an explicit task name lands on the task selected when the read
+        // started, never silently switching to a different last task if it is removed (#4846).
+        if command == "task.run" && crate::cmd::ps(&Value::Object(params.clone()), "task").is_none() && self.policy_user() {
+            let name = crate::cmd::items::task_ref(self, &Value::Object(params.clone()))?.name.clone();
+            params.insert("task".into(), json!(name));
+        }
         // A QGIS project's import runs on a copy that borrows the logins its services need: they
         // are opened here, before its approval and its read record the accounts they are checked
         // against (#2476).

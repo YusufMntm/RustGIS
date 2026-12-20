@@ -162,7 +162,11 @@ enum Completion {
     InfoChart(u64),
     DelimitedText(Box<crate::dialogs::CsvRetry>),
     #[cfg(not(target_arch = "wasm32"))]
-    TaskStep(usize),
+    TaskStep {
+        task: String,
+        step: usize,
+        request: u64,
+    },
 }
 impl Completion {
     fn deliver(self, app: &mut RustGisApp, result: Landed) {
@@ -181,7 +185,7 @@ impl Completion {
             Self::ImageGrid(request) => crate::annotation::landed(app, request, result),
             Self::DelimitedText(retry) => crate::dialogs::csv_add_landed(app, *retry, result),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::TaskStep(step) => crate::workspacepanes::task_step_ran(app, step, result),
+            Self::TaskStep { task, step, request } => crate::workspacepanes::task_step_ran(app, &task, step, request, result),
         }
     }
 }
@@ -280,10 +284,10 @@ pub(crate) fn run_service(app: &mut RustGisApp, p: Value, name: &str, origin: Op
 }
 
 /// Runs one step from the Tasks pane off the window thread when it prepares SQL work, updating
-/// the pane's current step and message once it lands (#4846).
+/// the pane's current step and message once it lands if that task and request still own it (#4846).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn run_task_step(app: &mut RustGisApp, p: Value, step: usize) -> Result<Value, String> {
-    run_presented(app, "task.run", p, Some(Completion::TaskStep(step)), None, None)
+pub(crate) fn run_task_step(app: &mut RustGisApp, p: Value, task: String, step: usize, request: u64) -> Result<Value, String> {
+    run_presented(app, "task.run", p, Some(Completion::TaskStep { task, step, request }), None, None)
 }
 
 /// Converts only the rows whose date interpretation the user previewed.
