@@ -2152,8 +2152,9 @@ impl Project {
                         let converted = opened && crate::cmd::tiles::cog_tile_is_raster(t);
                         if converted || kept_tiles < rustgis_map::tiles::MAX_TILE_LAYERS {
                             done.tile(repairs, &t.name);
-                            unread_tiles.add(usize::from(unbound), &t.name);
                         }
+                        // Count every unbound relative tile link, even past MAX_TILE_LAYERS (#4792).
+                        unread_tiles.add(usize::from(unbound), &t.name);
                         if !converted {
                             kept_tiles += 1;
                         }

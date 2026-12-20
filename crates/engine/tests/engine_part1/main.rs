@@ -15873,7 +15873,13 @@ fn streamed_source_recovery_between_notice_passes_reports_the_same_failure_again
             }
             session.notice_landed_rasters();
             session.notice_landed_rasters();
-            let notices: Vec<_> = session.notices_since(mark).iter().filter(|n| n.error && n.text.contains("Survey sites")).collect();
+            let notices: Vec<_> = session
+                .notices_since(mark)
+                .iter()
+                .filter(|n| {
+                    n.loss() == Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer) && !n.error && n.text.contains("Survey sites")
+                })
+                .collect();
             assert_eq!(notices.len(), if step == 0 { 1 } else { 2 }, "{ext}: {notices:?}");
         }
     }
@@ -16012,7 +16018,11 @@ fn missing_read_in_place_file_names_layer_and_path_once() {
                 session.map_mut().adopt_caches(&worker);
                 session.notice_landed_rasters();
             }
-            let notices: Vec<_> = session.notices_since(mark).iter().filter(|n| n.error).collect();
+            let notices: Vec<_> = session
+                .notices_since(mark)
+                .iter()
+                .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer) && !n.error)
+                .collect();
             assert_eq!(notices.len(), 1, "{ext}: {notices:?}");
             for detail in ["Survey sites", path.to_str().unwrap(), "moved or deleted", "Repair Data Source"] {
                 assert!(notices[0].text.contains(detail), "{ext}: missing {detail:?} in {notices:?}");
@@ -16037,7 +16047,11 @@ fn missing_read_in_place_file_names_layer_and_path_once() {
             for _ in 0..3 {
                 folder.notice_landed_rasters();
             }
-            let notices: Vec<_> = folder.notices_since(mark).iter().filter(|n| n.error).collect();
+            let notices: Vec<_> = folder
+                .notices_since(mark)
+                .iter()
+                .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer) && !n.error)
+                .collect();
             assert_eq!(notices.len(), 1, "{notices:?}");
             assert_eq!(rustgis_data::error::ErrorCode::from_message(&notices[0].text), Some(rustgis_data::error::ErrorCode::FileNotFound));
             assert!(notices[0].text.starts_with("[error.file-not-found] 7 linked layers"), "{notices:?}");

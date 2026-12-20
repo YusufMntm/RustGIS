@@ -1262,7 +1262,17 @@ fn an_unchecked_in_place_address_is_refused() {
     s.run("project.openText", &json!({"text": text})).unwrap();
     let rl = s.map().layers.iter().find(|l| l.name == "Odd").and_then(|l| l.raster.as_ref()).unwrap();
     assert!(rl.data.is_none() && rl.error.as_deref().is_some_and(|e| e.contains("tile addresses start with")), "{:?}", rl.error);
-    assert_eq!(s.notices.iter().filter(|n| n.error && n.text.contains("Odd: couldn't be read in place")).count(), 1);
+    assert_eq!(
+        s.notices
+            .iter()
+            .filter(|n| {
+                n.loss() == Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer)
+                    && !n.error
+                    && n.text.contains("Odd: couldn't be read in place")
+            })
+            .count(),
+        1
+    );
     // Added directly (the browser's path), refused before the reader is asked.
     let added = RasterLayer::opening_in_place(bad);
     assert!(added.error.is_some() && added.data.is_none());
@@ -1306,7 +1316,16 @@ fn an_in_place_layer_that_cant_be_read_says_so() {
     let text = serde_json::to_string(&s.project).unwrap();
     let mut s = new_session(Project::default());
     s.run("project.openText", &json!({"text": text})).unwrap();
-    let said = |s: &Session| s.notices.iter().filter(|n| n.error && n.text.contains("Gone: couldn't be read in place")).count();
+    let said = |s: &Session| {
+        s.notices
+            .iter()
+            .filter(|n| {
+                n.loss() == Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer)
+                    && !n.error
+                    && n.text.contains("Gone: couldn't be read in place")
+            })
+            .count()
+    };
     assert_eq!(said(&s), 1, "{:?}", s.notices.last());
     s.run("map.zoomIn", &Value::Null).unwrap();
     assert_eq!(said(&s), 1);
