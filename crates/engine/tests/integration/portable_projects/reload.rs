@@ -1337,9 +1337,21 @@ fn gone_duckdb_project(f: &Fixture, visible: bool) -> (std::path::PathBuf, std::
 
 /// The failures said since `mark` of the layer [`gone_duckdb_project`] saves.
 fn gone_failures(s: &Session, mark: u64) -> Vec<String> {
+    use rustgis_engine::data::{diagnostics::Severity, loss::LossCode::DroppedUnreadableLayer};
     // A layer left out of the map is said as a Warning coded `dropped.unreadable-layer` (#4792).
-    let dropped = |n: &rustgis_engine::Notice| n.error || n.loss() == Some(rustgis_engine::data::loss::LossCode::DroppedUnreadableLayer);
-    s.notices_since(mark).iter().filter(|n| dropped(n) && n.text.contains("gone.duckdb")).map(|n| n.text.to_string()).collect()
+    let matched: Vec<_> = s
+        .notices_since(mark)
+        .iter()
+        .filter(|n| (n.error || n.loss() == Some(DroppedUnreadableLayer)) && n.text.contains("gone.duckdb"))
+        .collect();
+    let records = s.diagnostics.records();
+    for n in &matched {
+        assert_eq!(n.loss(), Some(DroppedUnreadableLayer), "{n:?}");
+        assert!(!n.error, "{n:?}");
+        let rec = records.iter().find(|r| Some(r.id) == n.record());
+        assert_eq!(rec.map(|r| r.severity), Some(Severity::Warning), "{n:?}");
+    }
+    matched.into_iter().map(|n| n.text.to_string()).collect()
 }
 
 /// A window converts a DuckDB table again off the frame when the project's saved conversion is

@@ -53342,10 +53342,11 @@ fn a_preset_with_a_light_color_says_the_tones_went_once() {
 }
 
 /// Opening a project from text with no folder and more than `MAX_TILE_LAYERS` (32) unbound
-/// relative tile links counts all of them in the `dropped.unreadable-layer` notice while keeping
-/// the existing tile-cap handling; clean web tile links past the cap emit no unreadable notice (#4792).
+/// relative tile links counts only the retained 32 layers in the `dropped.unreadable-layer`
+/// notice, while the excess layers are removed and reported by the tile-cap notice; clean web tile
+/// links past the cap emit no unreadable notice (#4792).
 #[test]
-fn unbound_relative_tile_links_past_limit_are_all_counted_as_unreadable() {
+fn unbound_relative_tile_links_past_limit_count_only_kept_tiles() {
     use rustgis_data::diagnostics::Severity;
     use rustgis_data::loss::LossCode::DroppedUnreadableLayer;
     use rustgis_map::tiles::{MAX_TILE_LAYERS, TileKind, TileLayer};
@@ -53364,8 +53365,8 @@ fn unbound_relative_tile_links_past_limit_are_all_counted_as_unreadable() {
     assert_eq!(coded[0].severity, Severity::Warning, "{coded:?}");
     assert!(!coded[0].error, "{coded:?}");
     assert!(
-        coded[0].text.contains(&format!("{count} tile layers' files could not be opened")),
-        "expected all {count} unbound tile layers counted: {}",
+        coded[0].text.contains(&format!("{MAX_TILE_LAYERS} tile layers' files could not be opened")),
+        "expected only the {MAX_TILE_LAYERS} retained unbound tile layers counted: {}",
         coded[0].text
     );
     assert!(s.notices.iter().any(|n| n.text.contains("3 tile layer(s) beyond")), "existing tile cap handling must stay: {:?}", s.notices);

@@ -4342,6 +4342,7 @@ impl Session {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn notify_source_attention(&mut self, text: notice_text::NoticeText) {
         self.notify_text(notice_text::NoticeText::SourceAttention(Box::new(text)), true);
     }
