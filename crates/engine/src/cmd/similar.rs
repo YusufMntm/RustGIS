@@ -95,11 +95,15 @@ impl Input {
         let instance = self.instance == now.instance;
         #[cfg(not(target_arch = "wasm32"))]
         let instance = instance || super::gp::replay_created_layer(s, self.map, self.target.id, self.instance);
+        #[cfg(not(target_arch = "wasm32"))]
+        let map_identity = super::gp::replayed_map_matches(s, self.map, now.map);
+        #[cfg(target_arch = "wasm32")]
+        let map_identity = self.map == now.map;
         #[cfg(target_arch = "wasm32")]
         let _ = s;
         self.target == now.target
             && self.opened == now.opened
-            && self.map == now.map
+            && map_identity
             && instance
             && self.name == now.name
             && self.data.features.shares(&now.data.features)

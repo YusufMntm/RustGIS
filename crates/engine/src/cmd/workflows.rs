@@ -4805,6 +4805,8 @@ fn route(s: &mut Session, p: &Value) -> CmdResult {
         Some(ahead) => Some(ahead),
         None => super::gp::take_read::<RouteAhead>(s, "analysis.route", p)?,
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let worker_map = ahead.as_ref().map(|a| a.input.map);
     let (done, converted, worker_created) = match ahead {
         Some(a) if a.input.same(&input, s) => {
             #[cfg(not(target_arch = "wasm32"))]
@@ -4847,7 +4849,7 @@ fn route(s: &mut Session, p: &Value) -> CmdResult {
     if let (Some((worker_id, worker_instance)), Some(live_instance)) =
         (worker_created, s.map().layer(nid).map(rustgis_map::Layer::instance_id))
     {
-        super::gp::bind_replayed_layer(s, input.map, worker_id, worker_instance, nid, live_instance);
+        super::gp::bind_replayed_layer(s, worker_map.unwrap_or(input.map), worker_id, worker_instance, nid, live_instance);
     }
     #[cfg(not(target_arch = "wasm32"))]
     if recording {

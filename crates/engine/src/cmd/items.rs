@@ -1497,6 +1497,16 @@ pub fn task_reads_ahead(s: &Session, p: &Value) -> bool {
 /// Prepares `layer.addSql` steps of a native trusted task on a worker thread so DuckDB queries
 /// run off the window with progress and Cancel, then land in step order inside the task's
 /// transaction (#4846).
+///
+/// Steps that must stay inline (and why, per AGENTS.md "Never hold the window"):
+/// 1. Any `layer.addSql` step at or after a file-writing step (`touches_files`) cannot run before
+///    the earlier step creates or updates its output file; when all SQL steps sit after such a
+///    barrier, `task_reads_ahead` returns `false` and the task runs inline.
+/// 2. When a task mixes SQL steps before and after a file-writing barrier, only the pre-barrier
+///    SQL steps prepare ahead; post-barrier SQL steps run inline inside [`run_task_steps`].
+/// 3. An untrusted task (`!s.item_trusted`) skips preparation because [`run_task_steps`] refuses
+///    every `layer.addSql` step (`touches_files` is true) with `OperationNotPermitted` before
+///    DuckDB ever runs.
 #[cfg(not(target_arch = "wasm32"))]
 fn prepare_task(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     if !ctx.native {
@@ -1540,8 +1550,10 @@ fn run_task(s: &mut Session, p: &Value) -> CmdResult {
 
 /// Executes the selected task steps inside the caller's transaction and re-entry guard,
 /// retaining the existing direct task ban and imported-task restrictions. Any `layer.addSql`
-/// step prepared off the window thread by [`prepare_task`] lands in step order when its SQL and
-/// database still match (#4846).
+/// step before a file-writing barrier in a native trusted task is prepared off the window thread
+/// by [`prepare_task`] and lands in step order when the task and query are unchanged; SQL steps
+/// after a file-writing barrier run inline because they depend on the written file, and untrusted
+/// tasks refuse `layer.addSql` with `OperationNotPermitted` before running DuckDB (#4846).
 fn run_task_steps(s: &mut Session, p: &Value) -> CmdResult {
     let (t, steps) = selected_task_steps(s, p)?;
     #[cfg(not(target_arch = "wasm32"))]

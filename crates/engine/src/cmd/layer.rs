@@ -7656,14 +7656,16 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
         let landed_map = s.map().instance_id();
         let live_ids: Vec<u32> =
             added["layers"].as_array().into_iter().flatten().filter_map(Value::as_u64).filter_map(|i| u32::try_from(i).ok()).collect();
-        for ((worker_map, worker_id, worker_instance, worker_features, _), live_id) in worker_created.into_iter().zip(&live_ids) {
-            if let Some(layer) = s.map_mut().layer_mut(*live_id) {
-                if layer.dataset.features.len() == worker_features.len() {
-                    layer.dataset.features = worker_features;
+        if worker_created.len() == live_ids.len() {
+            for ((worker_map, worker_id, worker_instance, worker_features, _), live_id) in worker_created.into_iter().zip(&live_ids) {
+                if let Some(layer) = s.map_mut().layer_mut(*live_id) {
+                    if layer.dataset.features.len() == worker_features.len() {
+                        layer.dataset.features = worker_features;
+                    }
+                    let live_instance = layer.instance_id();
+                    super::gp::bind_replayed_map(s, worker_map, landed_map);
+                    super::gp::bind_replayed_layer(s, worker_map, worker_id, worker_instance, *live_id, live_instance);
                 }
-                let live_instance = layer.instance_id();
-                super::gp::bind_replayed_map(s, worker_map, landed_map);
-                super::gp::bind_replayed_layer(s, worker_map, worker_id, worker_instance, *live_id, live_instance);
             }
         }
         if let Some(out) = recorded_out {
