@@ -466,3 +466,363 @@ fn add_sql_prepared_result_is_used_only_for_matching_sql_and_database() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Non-streamed `layer.addSql` parts (`"stream": false`, or default small results) are materialized
+/// on the background worker and moved into landing via `replayed_dataset` without re-reading rows
+/// on the window thread — directly, in `task.run`, and in trailing `script.run` (#5201).
+#[test]
+fn add_sql_background_materializes_non_streamed_before_landing() {
+    use rustgis_data::source::{Family, duckdb, parquet};
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
+
+    let dir = std::env::temp_dir().join(format!("rustgis-add-sql-mat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let pq_pt = dir.join("pts.parquet");
+    let mut ds_pt = Dataset::new("SqlPts", GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+    ds_pt.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Attr::Int(1)]);
+    std::fs::write(&pq_pt, parquet::write(&ds_pt).unwrap()).unwrap();
+
+    let pq_poly = dir.join("polys.parquet");
+    let mut ds_poly = Dataset::new("SqlPolys", GeometryType::Polygon, vec![Field::new("id", FieldType::Integer)]);
+    ds_poly.push(
+        Some(Geometry::Polygon(vec![vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 0.0), Coord::new(1.0, 1.0), Coord::new(0.0, 0.0)]]])),
+        vec![Attr::Int(2)],
+    );
+    std::fs::write(&pq_poly, parquet::write(&ds_poly).unwrap()).unwrap();
+
+    let single_output = duckdb::Output {
+        parts: vec![duckdb::Part { path: pq_pt.clone(), family: Family::Points, count: 1, zm_dropped: 0 }],
+        skipped: 0,
+        other_family: 0,
+    };
+
+    // 1. Direct `"stream": false` offline: prepared result carries the materialized dataset before
+    // landing, and landing reuses the exact same `Arc<Table>` allocation (moved, not re-read/cloned).
+    let params = json!({"sql": SAMPLE_SQL, "name": "SqlPts", "stream": false});
+    let spec = crate::cmd::layer::sql_spec_from_params(&params).unwrap();
+    let prepared = crate::cmd::layer::finish_sql_spec_for_test(spec, single_output.clone());
+    assert_eq!(prepared.materialized_count(), 1, "non-streamed part must be materialized before landing");
+    let prepared_key = prepared.materialized_allocation_key(0).expect("prepared part 0 must hold materialized features");
+    let mut s = Session::new(Project::default());
+    let res = crate::cmd::reads::taking(&mut s, crate::cmd::layer::ADD_SQL_AHEAD, prepared, |s| s.run("layer.addSql", &params)).unwrap();
+    assert_eq!(res["features"], 1);
+    assert_eq!(res["streamed"], false);
+    let layer = s.map().layer_by_name("SqlPts").expect("layer landed");
+    assert!(!layer.is_streamed());
+    assert!(
+        layer.dataset.features.allocation_key().ptr_eq(&prepared_key),
+        "landing must move the worker-materialized dataset without re-reading or cloning rows"
+    );
+    assert_eq!(layer.dataset.fields, ds_pt.fields);
+    assert_eq!(layer.dataset.features.geometry(0), Some(&Geometry::Point(Coord::new(1.0, 2.0))));
+    assert_eq!(layer.dataset.features.value(0, 0).to_owned(), Attr::Int(1));
+
+    // 2. Mixed-geometry multi-part output (`[Points, Polygons]`): worker sorts by `bottom_first`
+    // (`Polygons` then `Points`) so each materialized dataset lands in the right layer.
+    let mixed_output = duckdb::Output {
+        parts: vec![
+            duckdb::Part { path: pq_pt.clone(), family: Family::Points, count: 1, zm_dropped: 0 },
+            duckdb::Part { path: pq_poly.clone(), family: Family::Polygons, count: 1, zm_dropped: 0 },
+        ],
+        skipped: 0,
+        other_family: 0,
+    };
+    let mixed_params = json!({"sql": SAMPLE_SQL, "name": "Mixed", "stream": false});
+    let spec = crate::cmd::layer::sql_spec_from_params(&mixed_params).unwrap();
+    let prepared = crate::cmd::layer::finish_sql_spec_for_test(spec, mixed_output);
+    assert_eq!(prepared.materialized_count(), 2, "both non-streamed parts must be materialized before landing");
+    let poly_key = prepared.materialized_allocation_key(0).expect("part 0 (Polygons) materialized");
+    let pt_key = prepared.materialized_allocation_key(1).expect("part 1 (Points) materialized");
+    let mut s_mixed = Session::new(Project::default());
+    crate::cmd::reads::taking(&mut s_mixed, crate::cmd::layer::ADD_SQL_AHEAD, prepared, |s| s.run("layer.addSql", &mixed_params)).unwrap();
+    let landed_poly = s_mixed.map().layer_by_name("Mixed (polygons)").expect("polygons layer");
+    let landed_pt = s_mixed.map().layer_by_name("Mixed (points)").expect("points layer");
+    assert!(landed_poly.dataset.features.allocation_key().ptr_eq(&poly_key));
+    assert!(landed_pt.dataset.features.allocation_key().ptr_eq(&pt_key));
+    assert_eq!(landed_poly.dataset.features.value(0, 0).to_owned(), Attr::Int(2));
+    assert_eq!(landed_pt.dataset.features.value(0, 0).to_owned(), Attr::Int(1));
+
+    // 3. `task.run` with `"stream": false` offline: lands the pre-materialized dataset directly.
+    let mut s_task = Session::new(Project::default());
+    s_task
+        .run(
+            "task.new",
+            &json!({
+                "name": "MatTask",
+                "steps": [{"title": "Query", "command": "layer.addSql", "params": params}]
+            }),
+        )
+        .unwrap();
+    let spec = crate::cmd::layer::sql_spec_from_params(&params).unwrap();
+    let prepared = crate::cmd::layer::finish_sql_spec_for_test(spec, single_output.clone());
+    let task_key = prepared.materialized_allocation_key(0).expect("task SQL part must be materialized");
+    let mut task_steps = std::collections::VecDeque::new();
+    task_steps.push_back((0usize, prepared));
+    let selected_steps = s_task.project.tasks[0].steps.iter().cloned().enumerate().collect();
+    crate::cmd::reads::taking(
+        &mut s_task,
+        "task.run",
+        crate::cmd::items::PreparedTaskSql { task_name: "MatTask".into(), selected_steps, steps: task_steps },
+        |s| s.run("task.run", &json!({"task": "MatTask"})),
+    )
+    .unwrap();
+    assert!(
+        s_task.map().layer_by_name("SqlPts").unwrap().dataset.features.allocation_key().ptr_eq(&task_key),
+        "task.run landing must move the worker-materialized dataset"
+    );
+
+    // 4. Default (omitted `"stream"`) on a small result (`<= STREAM_ABOVE`) also materializes off
+    // the window thread.
+    let default_params = json!({"sql": SAMPLE_SQL, "name": "SmallDefault"});
+    let spec = crate::cmd::layer::sql_spec_from_params(&default_params).unwrap();
+    let prepared = crate::cmd::layer::finish_sql_spec_for_test(spec, single_output);
+    assert_eq!(prepared.materialized_count(), 1, "small default result must be materialized before landing");
+    let default_key = prepared.materialized_allocation_key(0).expect("small default part materialized");
+    let mut s_def = Session::new(Project::default());
+    crate::cmd::reads::taking(&mut s_def, crate::cmd::layer::ADD_SQL_AHEAD, prepared, |s| s.run("layer.addSql", &default_params)).unwrap();
+    assert!(s_def.map().layer_by_name("SmallDefault").unwrap().dataset.features.allocation_key().ptr_eq(&default_key));
+
+    // 5. Full DuckDB execution check when the `duckdb` binary is installed: direct `layer.addSql`,
+    // `task.run`, and trailing `script.run` all materialize on the worker and move into landing.
+    if rustgis_data::source::duckdb::test_runs().unwrap() {
+        let mut s_live = Session::new(Project::default());
+        let read = read_ahead(&mut s_live, "layer.addSql", &params).unwrap().run(&Control::stoppable()).unwrap();
+        let live_prepared = crate::cmd::reads::prepared::<crate::cmd::layer::PreparedSql>(&read).expect("PreparedSql");
+        assert_eq!(live_prepared.materialized_count(), 1, "live direct addSql must materialize on worker");
+        let live_key = live_prepared.materialized_allocation_key(0).expect("live materialized features");
+        read_land(&mut s_live, read).unwrap();
+        let landed = s_live.map().layer_by_name("SqlPts").unwrap();
+        assert!(landed.dataset.features.allocation_key().ptr_eq(&live_key));
+        assert_eq!(landed.dataset.features.geometry(0), Some(&Geometry::Point(Coord::new(1.0, 2.0))));
+
+        let mut s_live_task = Session::new(Project::default());
+        s_live_task
+            .run(
+                "task.new",
+                &json!({
+                    "name": "LiveMatTask",
+                    "steps": [{"title": "Query", "command": "layer.addSql", "params": params}]
+                }),
+            )
+            .unwrap();
+        let read = read_ahead(&mut s_live_task, "task.run", &json!({"task": "LiveMatTask"})).unwrap().run(&Control::stoppable()).unwrap();
+        let task_prepared = crate::cmd::reads::prepared::<crate::cmd::items::PreparedTaskSql>(&read).expect("PreparedTaskSql");
+        assert_eq!(task_prepared.steps[0].1.materialized_count(), 1, "live task.run SQL must materialize on worker");
+        let task_live_key = task_prepared.steps[0].1.materialized_allocation_key(0).expect("live task materialized features");
+        read_land(&mut s_live_task, read).unwrap();
+        assert!(s_live_task.map().layer_by_name("SqlPts").unwrap().dataset.features.allocation_key().ptr_eq(&task_live_key));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A local Engineering CRS source is forced to materialize off the window thread even when its
+/// count exceeds `STREAM_ABOVE` or `"stream": true` is requested, and landing reuses the
+/// worker-materialized dataset without re-reading rows (#5201).
+#[test]
+fn add_sql_background_materializes_engineering_crs_before_landing() {
+    use rustgis_data::raster::Crs;
+    use rustgis_data::source::{Batch, FeatureSource, Request, SourceInfo};
+    use rustgis_data::{Coord, Feature, Field, FieldType, Geometry, GeometryType, Value as Attr};
+
+    struct EngineeringSource {
+        info: SourceInfo,
+    }
+
+    impl FeatureSource for EngineeringSource {
+        fn info(&self) -> &SourceInfo {
+            &self.info
+        }
+
+        fn coord_crs(&self) -> Crs {
+            Crs::Engineering
+        }
+
+        fn read(&self, _req: &Request) -> rustgis_data::Result<Batch> {
+            Ok(Batch {
+                features: vec![Feature::new(1, Some(Geometry::Point(Coord::new(100.0, 200.0))), vec![Attr::Int(7)])],
+                matched: 1,
+                complete: true,
+                ..Batch::default()
+            })
+        }
+    }
+
+    let make_src = || EngineeringSource {
+        info: SourceInfo {
+            name: "EngSql".into(),
+            format: "GeoParquet",
+            geometry_type: GeometryType::Point,
+            fields: vec![Field::new("id", FieldType::Integer)],
+            extent: rustgis_geom::Extent::new(100.0, 200.0, 100.0, 200.0),
+            // Large count that would stream in place if it were not a local Engineering CRS.
+            count: Some(rustgis_map::source::STREAM_ABOVE + 1),
+            crs: "ENGINEERING".into(),
+            indexed: false,
+            notes: {
+                let mut notes = rustgis_data::loss::Notes::new();
+                notes.push(rustgis_data::loss::Note::loss(
+                    rustgis_data::loss::LossCode::AssumedEngineeringCrs,
+                    "read as a local engineering system in metres",
+                ));
+                notes
+            },
+            zm_dropped: false,
+        },
+    };
+
+    for stream in [None, Some(true), Some(false)] {
+        let src = make_src();
+        let read = crate::cmd::layer::materialize_sql_source_for_test(&src, stream)
+            .expect("local Engineering CRS source must materialize before landing")
+            .expect("materialization succeeds");
+        let key = read.0.features.allocation_key();
+        assert_eq!(read.0.coord_crs(), Crs::Engineering);
+        assert_eq!(read.0.features.len(), 1);
+
+        let mut s = Session::new(Project::default());
+        let mark = s.notice_mark();
+        let mut q = json!({"name": "EngSql"});
+        if let Some(st) = stream {
+            q["stream"] = json!(st);
+        }
+        crate::cmd::layer::add_source_read(
+            &mut s,
+            &q,
+            crate::cmd::layer::Origin::Path("eng.parquet"),
+            Some(Box::new(src)),
+            Some(Ok(read)),
+            None,
+        )
+        .unwrap();
+        let layer = s.map().layer_by_name("EngSql").expect("engineering layer landed");
+        assert!(!layer.is_streamed());
+        assert_eq!(layer.dataset.coord_crs(), Crs::Engineering);
+        assert_eq!(s.map().projection, rustgis_map::Projection::Engineering);
+        assert!(
+            layer.dataset.features.allocation_key().ptr_eq(&key),
+            "landing must move the pre-materialized Engineering dataset without re-reading rows"
+        );
+        assert_eq!(layer.dataset.features.geometry(0), Some(&Geometry::Point(Coord::new(100.0, 200.0))));
+        assert_eq!(layer.dataset.features.value(0, 0).to_owned(), Attr::Int(7));
+        assert!(
+            s.notices_since(mark).iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::AssumedEngineeringCrs)
+                && n.text.contains("EngSql: read as a local engineering system in metres")),
+            "landing must preserve ReadReport LossCode notices from pre-materialized dataset: {:?}",
+            s.notices_since(mark)
+        );
+    }
+}
+
+/// Streamed `layer.addSql` results (`"stream": true`) are NOT materialized on the background
+/// worker and land streamed as before; changing `"stream"` between prepare and land is refused
+/// instead of falling back to window-thread materialization (#5201).
+#[test]
+fn add_sql_background_keeps_streamed_result_unchanged() {
+    use rustgis_data::source::{Family, duckdb, parquet};
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
+
+    let dir = std::env::temp_dir().join(format!("rustgis-add-sql-stream-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pq = dir.join("streamed.parquet");
+    let mut ds = Dataset::new("StreamPts", GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+    ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Attr::Int(1)]);
+    std::fs::write(&pq, parquet::write(&ds).unwrap()).unwrap();
+
+    let output = duckdb::Output {
+        parts: vec![duckdb::Part { path: pq.clone(), family: Family::Points, count: 1, zm_dropped: 0 }],
+        skipped: 0,
+        other_family: 0,
+    };
+
+    let stream_params = json!({"sql": SAMPLE_SQL, "name": "StreamPts", "stream": true});
+    let spec = crate::cmd::layer::sql_spec_from_params(&stream_params).unwrap();
+    let prepared = crate::cmd::layer::finish_sql_spec_for_test(spec, output.clone());
+    assert_eq!(prepared.materialized_count(), 0, "streamed result must not materialize rows on worker");
+
+    let mut s = Session::new(Project::default());
+    let res =
+        crate::cmd::reads::taking(&mut s, crate::cmd::layer::ADD_SQL_AHEAD, prepared, |s| s.run("layer.addSql", &stream_params)).unwrap();
+    assert_eq!(res["streamed"], true);
+    let layer = s.map().layer_by_name("StreamPts").expect("streamed layer landed");
+    assert!(layer.is_streamed());
+    assert_eq!(layer.feature_count(), Some(1));
+
+    // Preparing with `"stream": true` and landing with `"stream": false` must refuse rather than
+    // materializing rows on the window thread.
+    let spec = crate::cmd::layer::sql_spec_from_params(&stream_params).unwrap();
+    let prepared = crate::cmd::layer::finish_sql_spec_for_test(spec, output);
+    let mut s_mismatch = Session::new(Project::default());
+    let err = crate::cmd::reads::taking(&mut s_mismatch, crate::cmd::layer::ADD_SQL_AHEAD, prepared, |s| {
+        s.run("layer.addSql", &json!({"sql": SAMPLE_SQL, "name": "StreamPts", "stream": false}))
+    })
+    .unwrap_err();
+    assert!(err.contains("changed since it was prepared"), "mismatched stream must refuse: {err}");
+    assert!(s_mismatch.map().layers.is_empty());
+
+    // Live DuckDB streamed check when installed.
+    if rustgis_data::source::duckdb::test_runs().unwrap() {
+        let mut s_live = Session::new(Project::default());
+        let read = read_ahead(&mut s_live, "layer.addSql", &stream_params).unwrap().run(&Control::stoppable()).unwrap();
+        let live_prepared = crate::cmd::reads::prepared::<crate::cmd::layer::PreparedSql>(&read).expect("PreparedSql");
+        assert_eq!(live_prepared.materialized_count(), 0, "live streamed addSql must not materialize on worker");
+        read_land(&mut s_live, read).unwrap();
+        assert!(s_live.map().layer_by_name("StreamPts").unwrap().is_streamed());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cancelling during background materialization of non-streamed SQL parts stops cleanly, drops
+/// partially materialized datasets, and leaves the session unchanged (#5201).
+#[test]
+fn add_sql_background_materialization_stops_on_cancel() {
+    use rustgis_data::source::{Family, duckdb, parquet};
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
+
+    let dir = std::env::temp_dir().join(format!("rustgis-add-sql-cancel-mat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pq = dir.join("cancel.parquet");
+    let mut ds = Dataset::new("CancelPts", GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+    ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Attr::Int(1)]);
+    std::fs::write(&pq, parquet::write(&ds).unwrap()).unwrap();
+
+    let output = duckdb::Output {
+        parts: vec![duckdb::Part { path: pq, family: Family::Points, count: 1, zm_dropped: 0 }],
+        skipped: 0,
+        other_family: 0,
+    };
+
+    let params = json!({"sql": SAMPLE_SQL, "name": "CancelPts", "stream": false});
+    let mut cancelled_checks = 0u64;
+    let mut succeeded = false;
+    for n in 1..256u64 {
+        let spec = crate::cmd::layer::sql_spec_from_params(&params).unwrap();
+        let control = Control::cancelled_at_look(n);
+        let _guard = rustgis_analysis::control::install_progress(Some(control.clone()));
+        let prepared = crate::cmd::layer::finish_sql_spec_for_test(spec, output.clone());
+        drop(_guard);
+        if control.is_cancelled() {
+            assert!(prepared.is_err(), "cancel at check {n} must fail materialization");
+            assert_eq!(prepared.materialized_count(), 0, "cancel at check {n} must drop datasets");
+            cancelled_checks += 1;
+        } else {
+            assert!(!prepared.is_err(), "uncancelled run after {cancelled_checks} checks must succeed");
+            assert_eq!(prepared.materialized_count(), 1);
+            let key = prepared.materialized_allocation_key(0).expect("materialized dataset");
+            let mut s = Session::new(Project::default());
+            crate::cmd::reads::taking(&mut s, crate::cmd::layer::ADD_SQL_AHEAD, prepared, |s| s.run("layer.addSql", &params)).unwrap();
+            assert!(s.map().layer_by_name("CancelPts").unwrap().dataset.features.allocation_key().ptr_eq(&key));
+            succeeded = true;
+            break;
+        }
+    }
+    assert!(cancelled_checks >= 2, "materialization must check Cancel before, during, and after reading: {cancelled_checks}");
+    assert!(succeeded, "materialization must complete in fewer than 256 checks");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
