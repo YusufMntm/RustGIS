@@ -373,6 +373,41 @@ mod desktop {
         Ok((path, false, cut, entry))
     }
 
+    /// The collection's web address when `item` sits at a STAC API item path
+    /// (`/collections/<collection>/items/<item id>`), without query or fragment: STAC 1.0.0
+    /// requires a `collection` link whenever an item names its `collection`, so without a known
+    /// collection address both are left out.
+    fn collection_href(item: &stac::Item) -> Option<String> {
+        if item.collection.is_empty() || item.id.is_empty() {
+            return None;
+        }
+        let addr = item.url.as_deref().filter(|u| !u.is_empty()).or(item.origin.as_deref())?;
+        let plain = logins::inner(addr);
+        let base = plain.split(['?', '#']).next().unwrap_or_default();
+        if !is_web_href(base) {
+            return None;
+        }
+        let (scheme, rest) = base.split_once("://")?;
+        let path_start = rest.find('/')?;
+        let (authority, path) = (rest.get(..path_start)?, rest.get(path_start..)?);
+        if authority.is_empty() || authority.contains('@') {
+            return None;
+        }
+        let (before_id, item_seg) = path.rsplit_once('/')?;
+        if item_seg != item.id && rustgis_data::address::percent_decode(item_seg) != item.id {
+            return None;
+        }
+        let collection_path = before_id.strip_suffix("/items")?;
+        let (before_coll, coll_seg) = collection_path.rsplit_once('/')?;
+        if !before_coll.ends_with("/collections") {
+            return None;
+        }
+        if coll_seg != item.collection && rustgis_data::address::percent_decode(coll_seg) != item.collection {
+            return None;
+        }
+        Some(format!("{scheme}://{authority}{collection_path}"))
+    }
+
     /// The item as a list gives it: a STAC item whose one asset is the file saved, by its name in
     /// the folder (the list is saved there), so the folder can be moved.
     fn list_entry(item: &stac::Item, key: &str, media: &str, file: &str) -> Value {
@@ -380,15 +415,28 @@ mod desktop {
         if !media.is_empty() {
             asset["type"] = json!(media);
         }
+        let datetime = (item.own_datetime && !item.datetime.is_empty()).then_some(item.datetime.as_str());
+        let collection = collection_href(item);
+        let links: Vec<Value> = collection.as_ref().map(|href| json!({"rel": "collection", "href": href})).into_iter().collect();
         let mut entry = json!({
             "type": "Feature",
             "stac_version": "1.0.0",
             "id": item.id,
             "geometry": item.geometry,
-            "properties": {"datetime": (item.own_datetime && !item.datetime.is_empty()).then_some(&item.datetime)},
-            "links": [],
+            "properties": {"datetime": datetime},
+            "links": links,
             "assets": {key: asset},
         });
+        // STAC 1.0.0 requires a range (`start_datetime` and `end_datetime`) when `datetime` is null.
+        if datetime.is_none() {
+            let prop = |k: &str| item.properties.as_ref().and_then(|p| p.get(k)).and_then(Value::as_str).filter(|s| !s.is_empty());
+            if let Some(start) = prop("start_datetime").or_else(|| (!item.datetime.is_empty()).then_some(item.datetime.as_str())) {
+                entry["properties"]["start_datetime"] = json!(start);
+            }
+            if let Some(end) = prop("end_datetime") {
+                entry["properties"]["end_datetime"] = json!(end);
+            }
+        }
         if let Some(bbox) = item.bbox {
             entry["bbox"] = json!(bbox);
         }
@@ -396,7 +444,7 @@ mod desktop {
         if let Some(count) = item.properties.as_ref().and_then(|p| p.get("pc:count")).and_then(Value::as_u64) {
             entry["properties"]["pc:count"] = json!(count);
         }
-        if !item.collection.is_empty() {
+        if collection.is_some() {
             entry["collection"] = json!(item.collection);
         }
         entry
@@ -828,6 +876,55 @@ mod desktop {
             assert_eq!(asset_ceiling(Reach::Forbidden, local_url), Reach::Forbidden);
             assert_eq!(asset_ceiling(Reach::Public, local_url), Reach::Public);
             assert_eq!(asset_ceiling(Reach::Local, local_url), Reach::Local);
+        }
+
+        /// Direct `list_entry` coverage for cases an HTTP fixture cannot produce: an item with no
+        /// address at all, a range item whose `start_datetime` fell past `item.properties`'s cap,
+        /// `origin` fallback when `url` is absent, and a login-wrapped STAC API address.
+        #[test]
+        fn list_entry_handles_missing_address_origin_fallback_and_start_fallback() {
+            let mut base = stac::item_from_json(
+                &json!({
+                    "type": "Feature", "id": "tile1", "collection": "s2",
+                    "properties": {"datetime": null},
+                    "assets": {"data": {"href": "https://example.org/tile1.tif"}},
+                }),
+                None,
+            )
+            .unwrap();
+            // No url and no origin: collection is omitted and links are empty.
+            let entry = list_entry(&base, "data", "image/tiff", "tile1.tif");
+            assert!(entry.get("collection").is_none(), "{entry}");
+            assert_eq!(entry["links"], json!([]), "{entry}");
+            // Range item whose start_datetime is only in `item.datetime` (not in `item.properties`).
+            base.datetime = "2025-06-01T00:00:00Z".into();
+            base.properties = None;
+            let entry = list_entry(&base, "data", "image/tiff", "tile1.tif");
+            assert_eq!(entry["properties"]["datetime"], Value::Null, "{entry}");
+            assert_eq!(entry["properties"]["start_datetime"], "2025-06-01T00:00:00Z", "{entry}");
+            assert!(entry["properties"].get("end_datetime").is_none(), "{entry}");
+            // Derived from `origin` when `url` is absent.
+            base.origin = Some("https://api.example.org/v1/collections/s2/items/tile1?token=1#frag".into());
+            let entry = list_entry(&base, "data", "image/tiff", "tile1.tif");
+            assert_eq!(entry["collection"], "s2", "{entry}");
+            assert_eq!(entry["links"], json!([{"rel": "collection", "href": "https://api.example.org/v1/collections/s2"}]), "{entry}");
+            // Login-bound address is unwrapped so the wrapper never enters the saved list.
+            let bound = rustgis_data::login_address::bind(
+                "0123456789abcdef",
+                "https://api.example.org",
+                "https://api.example.org/collections/s2/items/tile1",
+            )
+            .unwrap();
+            base.url = Some(bound);
+            base.origin = None;
+            let entry = list_entry(&base, "data", "image/tiff", "tile1.tif");
+            assert_eq!(entry["collection"], "s2", "{entry}");
+            assert_eq!(entry["links"], json!([{"rel": "collection", "href": "https://api.example.org/collections/s2"}]), "{entry}");
+            // Path segment ending in `collections` without a slash boundary does not match.
+            base.url = Some("https://api.example.org/notcollections/s2/items/tile1".into());
+            let entry = list_entry(&base, "data", "image/tiff", "tile1.tif");
+            assert!(entry.get("collection").is_none(), "{entry}");
+            assert_eq!(entry["links"], json!([]), "{entry}");
         }
     }
 }
