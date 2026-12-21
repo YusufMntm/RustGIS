@@ -208,6 +208,24 @@ fn surfaces() -> Vec<Surface> {
             app.ui.resolved_attention.geometry_open.insert(layer);
         }),
     );
+    // Excluding: the row's reason field open, some features excluded (Show excluded) and a layer
+    // with exclusions not checked since the project opened.
+    all.push(
+        Surface::new("Messages, Needs attention tab excluding with a reason", vec![("ui.pane.diagnosticLog", Value::Null)], |a, _| {
+            a.ui.right == Some(RightPane::DiagnosticLog)
+                && a.ui.messages_tab == Some(crate::diagnosticlog::Tab::NeedsAttention)
+                && a.ui.resolved_attention.excluding.is_some()
+        })
+        .then(|app, _| {
+            app.ui.messages_tab = Some(crate::diagnosticlog::Tab::NeedsAttention);
+            let layer = crate::diagnosticlog::flag_invalid_parcels(app, 25);
+            crate::diagnosticlog::exclude_some(app, layer, 5);
+            app.ui.resolved_attention.geometry_open.insert(layer);
+            app.ui.resolved_attention.excluded_open = true;
+            app.ui.resolved_attention.excluding =
+                Some(crate::diagnosticlog::Excluding::new(layer, crate::diagnosticlog::ExcludeTarget::Row));
+        }),
+    );
     for tab in ["general", "source", "display", "query", "time"] {
         let topic = crate::layerprops::Topic::parse(tab);
         all.push(Surface::new(
@@ -423,6 +441,14 @@ fn surfaces() -> Vec<Surface> {
         })
         .then(select_legend),
     );
+    // A text with a background and a shadow (#3458), so its Background and Shadow rows are checked.
+    let blank = ("layout.new", json!({"page": "a4", "template": "blank"}));
+    all.push(
+        Surface::new("view layout, shadow format", vec![blank, ("ui.pane.format", Value::Null)], |a, _| {
+            a.ui.right == Some(RightPane::Format) && a.layout.selected.is_some()
+        })
+        .then(select_shadowed_text),
+    );
     all.push(Surface::new("view designer", vec![designer.clone()], |a, _| a.mb.shown()));
     all.push(Surface::new("view designer, pane", vec![designer, cities, symbology], move |a, _| a.mb.shown() && with_pane(a)));
     for page in START_PAGES {
@@ -499,6 +525,14 @@ fn select_legend(app: &mut RustGisApp, _: &egui::Context) {
     let legend = json!({"kind": "legend", "fit": "adjustColumnsAndSize", "sizes": "nested",
         "wrapWidth": 22.5, "titleBold": false, "layerNameBold": false, "labelBold": false});
     let added = app.run("layout.addElement", legend).expect("a legend is added");
+    app.layout.selected = added["element"].as_u64().map(|id| id as u32);
+}
+
+/// Adds a text with a background and a shadow and selects it, so its Shadow rows are checked
+/// (#3458).
+fn select_shadowed_text(app: &mut RustGisApp, _: &egui::Context) {
+    let text = json!({"kind": "text", "text": "Title", "background": {}, "shadow": {}});
+    let added = app.run("layout.addElement", text).expect("a text is added");
     app.layout.selected = added["element"].as_u64().map(|id| id as u32);
 }
 
