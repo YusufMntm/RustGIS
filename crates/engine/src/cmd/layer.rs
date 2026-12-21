@@ -7435,12 +7435,13 @@ pub(crate) struct PreparedSql {
     crs: Option<String>,
     result: Result<rustgis_data::source::duckdb::Output, String>,
     /// Worker-created layers from copy-ahead recording:
-    /// `(map_instance, layer_id, layer_instance, features, materialized_dataset)`.
-    /// Both `features` and `materialized_dataset` share the worker's `Arc`-backed row storage
-    /// (0x extra row copy), letting live script replay reuse the materialized dataset without
-    /// re-reading GeoParquet on the window thread and preserving `Features::shares` for later
-    /// copy-ahead steps (`analysis.route`, `gp.run`, etc.). Empty for direct/task/trailing SQL.
-    created_layers: Vec<(u64, u32, u64, rustgis_data::Features, Option<rustgis_data::Dataset>)>,
+    /// `(map_instance, layer_id, layer_instance, features, materialized_dataset_and_report)`.
+    /// Both `features` and the materialized dataset share the worker's `Arc`-backed row storage
+    /// (0x extra row copy), letting live script replay reuse the materialized dataset and its
+    /// [`rustgis_data::ReadReport`] notices without re-reading GeoParquet on the window thread and
+    /// preserving `Features::shares` for later copy-ahead steps (`analysis.route`, `gp.run`, etc.).
+    /// Empty for direct/task/trailing SQL.
+    created_layers: Vec<(u64, u32, u64, rustgis_data::Features, Option<(rustgis_data::Dataset, rustgis_data::ReadReport)>)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -7572,7 +7573,8 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
         };
         let full = database.as_ref().map(|d| d.label());
         let ran = p.get("ran").and_then(Value::as_u64);
-        let mut worker_created: Vec<(u64, u32, u64, rustgis_data::Features, Option<rustgis_data::Dataset>)> = Vec::new();
+        let mut worker_created: Vec<(u64, u32, u64, rustgis_data::Features, Option<(rustgis_data::Dataset, rustgis_data::ReadReport)>)> =
+            Vec::new();
         let out = match ran {
             Some(id) => {
                 let (_, ran_sql, ran_db, out) =
@@ -7652,7 +7654,15 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
         if let Some(o) = q.as_object_mut() {
             o.remove("name");
         }
-        let added = add_converted(s, &q, "the query", full.as_deref().unwrap_or("DuckDB query"), parts)?;
+        let mut recorded_reports: Vec<Option<rustgis_data::ReadReport>> = Vec::new();
+        let added = add_converted_inner(
+            s,
+            &q,
+            "the query",
+            full.as_deref().unwrap_or("DuckDB query"),
+            parts,
+            recorded_out.is_some().then_some(&mut recorded_reports),
+        )?;
         let landed_map = s.map().instance_id();
         let live_ids: Vec<u32> =
             added["layers"].as_array().into_iter().flatten().filter_map(Value::as_u64).filter_map(|i| u32::try_from(i).ok()).collect();
@@ -7669,15 +7679,18 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
             }
         }
         if let Some(out) = recorded_out {
-            let live_layers: Vec<(u64, u32, u64, rustgis_data::Features, Option<rustgis_data::Dataset>)> = live_ids
-                .iter()
-                .filter_map(|&id| {
-                    s.map().layer(id).map(|l| {
-                        let ds = (!l.is_streamed()).then(|| l.dataset.clone());
-                        (landed_map, id, l.instance_id(), l.dataset.features.clone(), ds)
+            let mut reports = recorded_reports.into_iter();
+            let live_layers: Vec<(u64, u32, u64, rustgis_data::Features, Option<(rustgis_data::Dataset, rustgis_data::ReadReport)>)> =
+                live_ids
+                    .iter()
+                    .filter_map(|&id| {
+                        let report = reports.next().flatten();
+                        s.map().layer(id).map(|l| {
+                            let ds = (!l.is_streamed()).then(|| (l.dataset.clone(), report.unwrap_or_default()));
+                            (landed_map, id, l.instance_id(), l.dataset.features.clone(), ds)
+                        })
                     })
-                })
-                .collect();
+                    .collect();
             let created: Vec<(u64, u32, u64)> = live_layers.iter().map(|&(m, lid, inst, _, _)| (m, lid, inst)).collect();
             super::gp::record_read_with_layers(
                 s,
@@ -7753,9 +7766,10 @@ pub(crate) struct Converted {
     /// says so too.
     zm_dropped: bool,
     origin: ConvertedOrigin,
-    /// Pre-materialized dataset from a script copy-ahead recording, reused during live replay so
-    /// rows are shared via `Arc` without a second Parquet read or allocation (#4846).
-    replayed_dataset: Option<rustgis_data::Dataset>,
+    /// Pre-materialized dataset and its [`rustgis_data::ReadReport`] notices from a script
+    /// copy-ahead recording, reused during live replay so rows are shared via `Arc` without a
+    /// second Parquet read or lost notices (#4846).
+    replayed_dataset: Option<(rustgis_data::Dataset, rustgis_data::ReadReport)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -7769,6 +7783,18 @@ enum ConvertedOrigin {
 /// the layers' source.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn add_converted(s: &mut Session, p: &Value, label: &str, original: &str, converted: Vec<Converted>) -> CmdResult {
+    add_converted_inner(s, p, label, original, converted, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn add_converted_inner(
+    s: &mut Session,
+    p: &Value,
+    label: &str,
+    original: &str,
+    converted: Vec<Converted>,
+    mut recorded_reports: Option<&mut Vec<Option<rustgis_data::ReadReport>>>,
+) -> CmdResult {
     let empty_before = super::map_is_empty(s);
     let parts = converted.len();
     let single = parts == 1;
@@ -7787,6 +7813,7 @@ pub(crate) fn add_converted(s: &mut Session, p: &Value, label: &str, original: &
             q["stream"] = v.clone();
         }
         let file = c.path.display().to_string();
+        let mut part_report: Option<rustgis_data::ReadReport> = None;
         // One layer that can't be added doesn't stop the others.
         let added = match &c.origin {
             ConvertedOrigin::Gdal(_) => {
@@ -7802,14 +7829,20 @@ pub(crate) fn add_converted(s: &mut Session, p: &Value, label: &str, original: &
                     _ => None,
                 };
                 ParquetSource::open_converted_path(&c.path, &c.name, original, None).map_err(|e| e.with_context(&file)).and_then(|opened| {
-                    add_source_read(
-                        s,
-                        &q,
-                        Origin::Path(&file),
-                        Some(Box::new(opened)),
-                        c.replayed_dataset.map(|ds| Ok((ds, rustgis_data::ReadReport::default()))),
-                        None,
-                    )
+                    let whole = match c.replayed_dataset {
+                        Some(replayed) => Some(Ok(replayed)),
+                        None if recorded_reports.is_some() && matches!(streams_source(&opened, &q), Some((false, _))) => {
+                            let materialized = rustgis_data::source::split::materialize(&opened);
+                            if let Ok((_, r)) = &materialized {
+                                let mut kept = r.clone();
+                                kept.split.clear();
+                                part_report = Some(kept);
+                            }
+                            Some(materialized)
+                        }
+                        None => None,
+                    };
+                    add_source_read(s, &q, Origin::Path(&file), Some(Box::new(opened)), whole, None)
                 })
             }
         };
@@ -7824,6 +7857,9 @@ pub(crate) fn add_converted(s: &mut Session, p: &Value, label: &str, original: &
         features = features.saturating_add(r["features"].as_u64().unwrap_or(0));
         streamed |= r["streamed"].as_bool().unwrap_or(false);
         for id in r["layers"].as_array().into_iter().flatten().filter_map(Value::as_u64).filter_map(|i| u32::try_from(i).ok()) {
+            if let Some(reports) = recorded_reports.as_deref_mut() {
+                reports.push(part_report.clone());
+            }
             if let Some(l) = s.map_mut().layer_mut(id) {
                 l.dataset.source = Some(original.to_string());
                 l.dataset.zm_dropped |= c.zm_dropped;

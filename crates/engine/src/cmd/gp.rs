@@ -1096,13 +1096,6 @@ pub(crate) fn take_read<T: 'static>(s: &mut Session, command: &str, params: &Val
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Whether this typed replay created the worker's layer identity. Callers must still compare
-/// map, row storage and metadata with the live output; this never authorizes an existing layer.
-pub(super) fn replay_created_layer(s: &Session, map: u64, layer: u32, instance: u64) -> bool {
-    matches!(&s.tools_ahead, Some(Ahead::Taking(_, created, _, _)) if created.contains(&(map, layer, instance)))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 /// Records the live map identity created when a replayed read creates a new map (such as a
 /// geographic SQL result added from an Engineering map), so follow-up script steps match it (#4846).
 pub(super) fn bind_replayed_map(s: &mut Session, worker_map: u64, live_map: u64) {
