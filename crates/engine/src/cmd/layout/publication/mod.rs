@@ -166,8 +166,11 @@ fn push_credit_warnings(warnings: &mut Vec<String>, info: &crate::render::MapCre
 /// Mercator, the two moved up and down)
 /// (#1379; the whole command took about 0.7 s on a 14 MB geology map, 0.2 s before the search, and
 /// 0.9 s with its layers read in place). When a sheet fills Sources from layer credits by default
-/// (#5081) and fitting or legend placement crosses a layer's scale threshold, the layout pass
-/// retries with the settled credits (at most twice; tile credit lookups are non-blocking).
+/// (#5081), fitting reconciles credits before `sync_to_frame` or `frame_coverage` runs (pure
+/// layout math); only if legend placement shifts scale across a layer's scale threshold (or a
+/// cold local archive finishes reading during layout) does a second full render pass run (at most
+/// twice total, roughly doubling the single-pass cost in that rare case; tile credit lookups
+/// themselves are non-blocking).
 pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResult {
     let mut settled = None;
     for pass in 0..3 {
@@ -370,22 +373,24 @@ fn publication_inner(
         None if !sheet => Vec::new(),
         None => match settled_sources {
             Some(credits) => credits,
+            None if mosaic => {
+                // Start mosaics with empty provisional Sources so layers outside every frame's
+                // scale range cannot overflow the footer before `fit_frame` and `panel_views`
+                // settle the real per-frame scales below.
+                Vec::new()
+            }
             None => {
-                let sources_scale = if mosaic {
-                    None
-                } else {
-                    // Initial frame estimate for the first page-layout pass (mirrors Classic/Panel/Edge
-                    // margins below); reconciled against the fitted frame right after `fit_frame` and
-                    // again after surround placement settles.
-                    let texts_h = if style == Style::Panel { 50.0 } else { 100.0 } * k;
-                    let sides_w = if style == Style::Edge { 0.0 } else { 30.0 * k };
-                    let est_w =
-                        (if style.has_column() { 0.68 * (page_w - sides_w) } else { page_w - sides_w } - ring_l - ring_r - 2.0 * room_side)
-                            .max(1.0);
-                    let est_h = (page_h - texts_h - ring_t - ring_b - 2.0 * room_end).max(1.0);
-                    fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (est_w, est_h))
-                        .map(|(c, fitted)| crate::render::layout::frame_render_scale(s.map(), c, fixed_scale.unwrap_or(fitted)))
-                };
+                // Initial frame estimate for the first page-layout pass (mirrors Classic/Panel/Edge
+                // margins below); reconciled against the fitted frame right after `fit_frame` and
+                // again after surround placement settles.
+                let texts_h = if style == Style::Panel { 50.0 } else { 100.0 } * k;
+                let sides_w = if style == Style::Edge { 0.0 } else { 30.0 * k };
+                let est_w =
+                    (if style.has_column() { 0.68 * (page_w - sides_w) } else { page_w - sides_w } - ring_l - ring_r - 2.0 * room_side)
+                        .max(1.0);
+                let est_h = (page_h - texts_h - ring_t - ring_b - 2.0 * room_end).max(1.0);
+                let sources_scale = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (est_w, est_h))
+                    .map(|(c, fitted)| crate::render::layout::frame_render_scale(s.map(), c, fixed_scale.unwrap_or(fitted)));
                 collect_default_sources(s.map(), sources_scale.as_ref().map(std::slice::from_ref)).0.credits
             }
         },

@@ -3613,6 +3613,8 @@ pub struct MapCredits {
 /// Collects the distinct credits of `map`'s visible layers (layer credits in layer order, then
 /// tile basemap and overlay attributions) and names the visible layers whose credits are missing,
 /// pending or unreadable, reusing the same visibility and credit rules as exported frames.
+/// Tile layers with a recorded `error` (skipped by `TileLayer::draws`) draw nothing on the map
+/// or frame, so they are intentionally omitted here as well.
 pub fn map_credits(map: &Map, scales: Option<&[f64]>) -> MapCredits {
     let mut credits = Vec::new();
     add_layer_credits(&mut credits, map, scales, |_| true);
