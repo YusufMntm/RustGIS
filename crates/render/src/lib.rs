@@ -3583,15 +3583,48 @@ enum Labels<'a> {
 const LABEL_MIN_DEPTH_SCALE: f64 = 0.3;
 
 /// Adds to `attribution` the credits (`Layer::credit_shown`) of `map`'s layers that `which` takes
-/// and draw at `scale`, each once and on one line: a credit typed or read with line breaks is
-/// drawn as its words.
-fn add_layer_credits(attribution: &mut Vec<String>, map: &Map, scale: f64, which: impl Fn(&rustgis_map::Layer) -> bool) {
-    for credit in map.layers.iter().filter(|l| which(l) && map.draws_at(l, scale)).filter_map(rustgis_map::Layer::credit_shown) {
+/// and draw (at `scale` when given, else any shown layer), each once and on one line: a credit
+/// typed or read with line breaks is drawn as its words.
+fn add_layer_credits(attribution: &mut Vec<String>, map: &Map, scale: Option<f64>, which: impl Fn(&rustgis_map::Layer) -> bool) {
+    let shown = |l: &rustgis_map::Layer| scale.map_or_else(|| map.shows(l), |s| map.draws_at(l, s));
+    for credit in map.layers.iter().filter(|l| which(l) && shown(l)).filter_map(rustgis_map::Layer::credit_shown) {
         let credit = credit.split_whitespace().collect::<Vec<_>>().join(" ");
         if !attribution.contains(&credit) {
             attribution.push(credit);
         }
     }
+}
+
+/// Distinct credits of a map's visible layers (layer credits first, basemap/tile attributions last)
+/// and the names of visible layers that have no credit.
+pub struct MapCredits {
+    pub credits: Vec<String>,
+    pub uncredited: Vec<String>,
+}
+
+/// Collects the distinct credits of `map`'s visible layers (layer credits in layer order, then
+/// basemap/tile attributions) and names the visible layers that have no credit, reusing the same
+/// visibility and credit rules as the map's credit line.
+pub fn map_credits(map: &Map, scale: Option<f64>) -> MapCredits {
+    let mut credits = Vec::new();
+    add_layer_credits(&mut credits, map, scale, |_| true);
+    let shown = |l: &rustgis_map::Layer| scale.map_or_else(|| map.shows(l), |s| map.draws_at(l, s));
+    let mut uncredited: Vec<String> =
+        map.layers.iter().filter(|l| shown(l) && l.credit_shown().is_none()).map(|l| l.name.clone()).collect();
+    for i in map.tiles_in_draw_order() {
+        let Some(t) = map.tiles.get(i).filter(|t| t.draws() && t.opacity > 0.0) else { continue };
+        let tile_credits = tiles::known_attributions(t);
+        if tile_credits.is_empty() {
+            uncredited.push(t.name.clone());
+        } else {
+            for credit in tile_credits {
+                if !credits.contains(&credit) {
+                    credits.push(credit);
+                }
+            }
+        }
+    }
+    MapCredits { credits, uncredited }
 }
 
 /// A tilted view, on the CPU: the ground it shows is drawn flat in bands
@@ -3726,7 +3759,7 @@ fn render_tilted(
     }
     // Upright markers and extrusions draw at the view's centre scale, not a band's: the credits of
     // the layers drawn at that scale too.
-    add_layer_credits(&mut attribution, map, map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M, |_| true);
+    add_layer_credits(&mut attribution, map, Some(map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M), |_| true);
     let label_layers = LabelLayers::of(&placed, full_res_rasters);
     let unplaced = if map.label_display.show_unplaced { placed.unplaced } else { Vec::new() };
     let absent = absences.finish();
@@ -4351,7 +4384,7 @@ fn gpu_turned(
     }
     // Upright markers and extrusions draw at the view's centre scale, not a band's: the credits of
     // the layers drawn at that scale too.
-    add_layer_credits(&mut attribution, map, map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M, |_| true);
+    add_layer_credits(&mut attribution, map, Some(map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M), |_| true);
     let unplaced = if map.label_display.show_unplaced { placed.unplaced } else { Vec::new() };
     Some(GpuScene {
         clear,
@@ -10807,7 +10840,7 @@ fn render_frame_attempt(
     }
     // The credits of the map's tile layers, then those of its other layers drawn at this scale.
     let mut attribution = tile_out.attribution;
-    add_layer_credits(&mut attribution, map, scale, |_| true);
+    add_layer_credits(&mut attribution, map, Some(scale), |_| true);
     let tiles_pending = tile_out.pending;
     let absent = tile_out.absent;
     let tile_errors: Vec<String> = tile_out.errors.into_iter().chain(absent.iter().cloned()).collect();

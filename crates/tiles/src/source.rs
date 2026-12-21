@@ -203,6 +203,33 @@ pub fn cached_zoom_error(spec: &Spec) -> Option<String> {
     cached_notices(spec, Source::zoom_error)
 }
 
+/// Attribution lines known for `spec` without starting network fetches: from its cached resolution
+/// when already drawn, else `spec.attribution`, else a local archive's metadata when available.
+pub fn known_attribution(spec: &Spec) -> Vec<String> {
+    if let Some(r) = resolved().lock().unwrap_or_else(|e| e.into_inner()).get(&spec.key()).cloned() {
+        return r.attribution.clone();
+    }
+    let own = plain_text(&spec.attribution);
+    if !own.is_empty() {
+        return vec![own];
+    }
+    let archive = match spec.kind {
+        Kind::MbTiles => mbtiles::info_ready(&spec.url, web_time::Duration::from_millis(500)).ok().flatten().map(|i| i.attribution.clone()),
+        Kind::PmTiles if pmtiles::is_local(&spec.url) => pmtiles::info(&spec.url).ok().flatten().map(|i| i.attribution()).or_else(|| {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                pmtiles::info_blocking(&spec.url, std::time::Duration::from_millis(500)).ok().map(|i| i.attribution())
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                None
+            }
+        }),
+        _ => None,
+    };
+    archive.map(|a| plain_text(&a)).filter(|a| !a.is_empty()).into_iter().collect()
+}
+
 /// The most resolved styles kept.
 const MAX_RESOLVED: usize = 64;
 

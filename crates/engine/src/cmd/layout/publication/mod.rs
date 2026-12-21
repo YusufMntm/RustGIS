@@ -139,7 +139,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let plane = rectangle.unwrap_or_else(|| projected_extent(s, &extent));
     let one = |k: &str| texts_of(p, k).map(|t| t.map(|t| t.join(" ")).filter(|t| !t.trim().is_empty()));
     let (title, subtitle, note) = (one("title")?, one("subtitle")?, one("note")?);
-    let sources = texts_of(p, "sources")?.unwrap_or_default();
+    let sources_given = texts_of(p, "sources")?;
     let reference = texts_of(p, "reference")?;
     // The language its own words are written in (#3740): what is given is written as given.
     let language = sheet_language(p)?.unwrap_or(SheetLanguage::ENGLISH);
@@ -273,6 +273,36 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let (ring_l, ring_r) = (ring(labelled.left, ring_side), ring(labelled.right, ring_side));
     let (ring_t, ring_b) = (ring(labelled.top, ring_end), ring(labelled.bottom, ring_end));
     let reference = reference.unwrap_or_else(|| language.reference(step.is_some()).map(Into::into).to_vec());
+    // Without an explicit `sources` key, a sheet fills Sources from the visible layers' distinct
+    // credits (basemap/tile attributions last) and warns about visible layers without a credit (#5081).
+    let (sources, uncredited_layers, sources_cut_loss) = match sources_given {
+        Some(given) => (given, Vec::new(), None),
+        None if !sheet => (Vec::new(), Vec::new(), None),
+        None => {
+            let sources_scale = if mosaic {
+                None
+            } else {
+                let texts_h = if style == Style::Panel { 50.0 } else { 100.0 } * k;
+                let sides_w = if style == Style::Edge { 0.0 } else { 30.0 * k };
+                let est_w =
+                    (if style.has_column() { 0.68 * (page_w - sides_w) } else { page_w - sides_w } - 2.0 * LABEL_ROOM_SIDE * k).max(1.0);
+                let est_h = (page_h - texts_h - 2.0 * LABEL_ROOM_END * k).max(1.0);
+                fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (est_w, est_h))
+                    .map(|(c, fitted)| crate::render::layout::frame_render_scale(s.map(), c, fixed_scale.unwrap_or(fitted)))
+            };
+            let crate::render::MapCredits { mut credits, uncredited } = crate::render::map_credits(s.map(), sources_scale);
+            let cut_loss = (credits.len() > MAX_PUBLICATION_LINES).then(|| {
+                let total = credits.len();
+                let dropped = total - MAX_PUBLICATION_LINES;
+                credits.truncate(MAX_PUBLICATION_LINES);
+                rustgis_data::loss::Note::loss(
+                    rustgis_data::loss::LossCode::DroppedCopyright,
+                    format!("{dropped} of {total} credits left out of Sources, which holds at most {MAX_PUBLICATION_LINES}"),
+                )
+            });
+            (credits, uncredited, cut_loss)
+        }
+    };
     let step_said = step.map_or_else(
         || "—".to_string(),
         |x| match step_y {
@@ -346,6 +376,16 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let soft = Rgba::rgb(0x5E, 0x55, 0x47);
     let clear = Rgba::new(0, 0, 0, 0);
     let mut warnings: Vec<String> = Vec::new();
+    if !uncredited_layers.is_empty() {
+        let n = uncredited_layers.len();
+        let names = crate::names_said(&uncredited_layers);
+        let msg = if n == 1 {
+            format!("1 visible layer has no credit ({names}): set one with layer.credit, or give \"sources\"")
+        } else {
+            format!("{n} visible layers have no credit ({names}): set credits with layer.credit, or give \"sources\"")
+        };
+        warnings.push(msg);
+    }
     // A sheet's default locator would show the globe again, smaller; one asked for still comes,
     // and "none" asked for is no news.
     if sheet && whole_globe && p.get("locator").is_none_or(Value::is_null) {
@@ -2448,6 +2488,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         s.notify(cut, false);
     }
     for note in locator_losses {
+        s.say(note);
+    }
+    if let Some(note) = sources_cut_loss {
         s.say(note);
     }
     if mosaic {
