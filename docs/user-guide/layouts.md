@@ -36,7 +36,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     with nothing in it is left out, the other taking the width) with a note and the authorship
     under them. Without an explicit `"sources"` list, a sheet fills Sources with the distinct
     credits of the visible layers (basemap and tile attributions last) and warns about any visible
-    layer that has no credit; pass `"sources": []` to leave Sources empty. When the legend sits at the right of the map (its right edge in the frame's
+    layer that has no credit (or whose tile metadata isn't read yet); pass `"sources": []` to leave
+    Sources empty. When the legend sits at the right of the map (its right edge in the frame's
     right tenth), starting between 45 % and 70 % of the frame's width, the right column starts
     where the legend does, unless its texts would then need a taller box. Text sizes follow the
     sheet's short side: an A3's are 1.41 times an A4's, an A0's four times. So do the legend's

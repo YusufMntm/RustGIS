@@ -196,8 +196,8 @@ pub fn fetch_error(t: &TileLayer) -> Option<String> {
     rustgis_tiles::fetch_error(&spec(t))
 }
 
-/// Attribution lines known for a tile layer without starting network fetches.
-pub(crate) fn known_attributions(t: &TileLayer) -> Vec<String> {
+/// Attribution known for a tile layer without starting network fetches or waiting on disk I/O.
+pub(crate) fn known_attributions(t: &TileLayer) -> rustgis_tiles::source::KnownAttribution {
     let _guard = t.open_guard.enter();
     rustgis_tiles::source::known_attribution(&spec(t))
 }

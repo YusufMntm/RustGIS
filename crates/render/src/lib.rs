@@ -3596,35 +3596,60 @@ fn add_layer_credits(attribution: &mut Vec<String>, map: &Map, scale: Option<f64
 }
 
 /// Distinct credits of a map's visible layers (layer credits first, basemap/tile attributions last)
-/// and the names of visible layers that have no credit.
+/// and visible layers whose credits are missing, not yet read or unreadable.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MapCredits {
     pub credits: Vec<String>,
-    pub uncredited: Vec<String>,
+    /// Visible dataset layers that have no credit.
+    pub uncredited_layers: Vec<String>,
+    /// Visible tile layers known to have no attribution.
+    pub uncredited_tiles: Vec<String>,
+    /// Visible tile layers whose style, TileJSON or local archive metadata has not been read yet.
+    pub pending_tiles: Vec<String>,
+    /// Visible tile layers whose archive metadata failed to read: `(name, reason)`.
+    pub failed_tiles: Vec<(String, String)>,
 }
 
 /// Collects the distinct credits of `map`'s visible layers (layer credits in layer order, then
-/// basemap/tile attributions) and names the visible layers that have no credit, reusing the same
-/// visibility and credit rules as the map's credit line.
+/// basemap/tile attributions) and names the visible layers whose credits are missing, pending or
+/// unreadable, reusing the same visibility and credit rules as the map's credit line.
 pub fn map_credits(map: &Map, scale: Option<f64>) -> MapCredits {
     let mut credits = Vec::new();
     add_layer_credits(&mut credits, map, scale, |_| true);
     let shown = |l: &rustgis_map::Layer| scale.map_or_else(|| map.shows(l), |s| map.draws_at(l, s));
-    let mut uncredited: Vec<String> =
+    let uncredited_layers: Vec<String> =
         map.layers.iter().filter(|l| shown(l) && l.credit_shown().is_none()).map(|l| l.name.clone()).collect();
+    let mut uncredited_tiles = Vec::new();
+    let mut pending_tiles = Vec::new();
+    let mut failed_tiles = Vec::new();
     for i in map.tiles_in_draw_order() {
         let Some(t) = map.tiles.get(i).filter(|t| t.draws() && t.opacity > 0.0) else { continue };
-        let tile_credits = tiles::known_attributions(t);
-        if tile_credits.is_empty() {
-            uncredited.push(t.name.clone());
-        } else {
-            for credit in tile_credits {
-                if !credits.contains(&credit) {
-                    credits.push(credit);
+        match tiles::known_attributions(t) {
+            rustgis_tiles::source::KnownAttribution::Known(tile_credits) => {
+                if tile_credits.is_empty() {
+                    uncredited_tiles.push(t.name.clone());
+                } else {
+                    for credit in tile_credits {
+                        if !credits.contains(&credit) {
+                            credits.push(credit);
+                        }
+                    }
                 }
+            }
+            rustgis_tiles::source::KnownAttribution::Pending(own) => {
+                for credit in own {
+                    if !credits.contains(&credit) {
+                        credits.push(credit);
+                    }
+                }
+                pending_tiles.push(t.name.clone());
+            }
+            rustgis_tiles::source::KnownAttribution::Failed(err) => {
+                failed_tiles.push((t.name.clone(), err));
             }
         }
     }
-    MapCredits { credits, uncredited }
+    MapCredits { credits, uncredited_layers, uncredited_tiles, pending_tiles, failed_tiles }
 }
 
 /// A tilted view, on the CPU: the ground it shows is drawn flat in bands

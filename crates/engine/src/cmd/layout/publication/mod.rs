@@ -96,7 +96,90 @@ pub(in crate::cmd::layout) fn landscape_suits(aspect: f64, short: f64, long: f64
 /// Mercator, the two moved up and down)
 /// (#1379; the whole command took about 0.7 s on a 14 MB geology map, 0.2 s before the search, and
 /// 0.9 s with its layers read in place).
+enum PublicationOutcome {
+    Done(Value),
+    RetrySources(crate::render::MapCredits, Option<rustgis_data::loss::Note>),
+}
+
+/// Default Sources for a publication sheet at `scale` (or all shown layers when `None`), capped at
+/// [`MAX_PUBLICATION_LINES`] with a `dropped.copyright` notice when credits are left out.
+fn collect_default_sources(map: &rustgis_map::Map, scale: Option<f64>) -> (crate::render::MapCredits, Option<rustgis_data::loss::Note>) {
+    let mut info = crate::render::map_credits(map, scale);
+    let cut_loss = (info.credits.len() > MAX_PUBLICATION_LINES).then(|| {
+        let total = info.credits.len();
+        let dropped = total - MAX_PUBLICATION_LINES;
+        info.credits.truncate(MAX_PUBLICATION_LINES);
+        rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedCopyright,
+            format!("{dropped} of {total} credits left out of Sources, which holds at most {MAX_PUBLICATION_LINES}"),
+        )
+    });
+    (info, cut_loss)
+}
+
+/// Warnings for visible layers whose credits are missing, not yet read or unreadable when Sources
+/// was filled by default (#5081).
+fn push_credit_warnings(warnings: &mut Vec<String>, info: &crate::render::MapCredits) {
+    if !info.uncredited_layers.is_empty() {
+        let n = info.uncredited_layers.len();
+        let names = crate::names_said(&info.uncredited_layers);
+        let msg = if n == 1 {
+            format!("1 visible layer has no credit ({names}): set one with layer.credit, or give \"sources\"")
+        } else {
+            format!("{n} visible layers have no credit ({names}): set credits with layer.credit, or give \"sources\"")
+        };
+        warnings.push(msg);
+    }
+    if !info.uncredited_tiles.is_empty() {
+        let n = info.uncredited_tiles.len();
+        let names = crate::names_said(&info.uncredited_tiles);
+        let msg = if n == 1 {
+            format!("1 visible tile layer has no credit ({names}): give \"sources\"")
+        } else {
+            format!("{n} visible tile layers have no credit ({names}): give \"sources\"")
+        };
+        warnings.push(msg);
+    }
+    if !info.pending_tiles.is_empty() {
+        let n = info.pending_tiles.len();
+        let names = crate::names_said(&info.pending_tiles);
+        let msg = if n == 1 {
+            format!("1 visible tile layer's credit isn't known yet ({names}): draw the map first, or give \"sources\"")
+        } else {
+            format!("{n} visible tile layers' credits aren't known yet ({names}): draw the map first, or give \"sources\"")
+        };
+        warnings.push(msg);
+    }
+    if !info.failed_tiles.is_empty() {
+        let n = info.failed_tiles.len();
+        let msg = if let [(name, err)] = info.failed_tiles.as_slice() {
+            let name = crate::names_said(std::slice::from_ref(name));
+            format!("1 visible tile layer's credit couldn't be read ({name}: {err}): give \"sources\"")
+        } else {
+            let names: Vec<String> = info.failed_tiles.iter().map(|(name, _)| name.clone()).collect();
+            format!("{n} visible tile layers' credits couldn't be read ({}): give \"sources\"", crate::names_said(&names))
+        };
+        warnings.push(msg);
+    }
+}
+
 pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResult {
+    let mut settled = None;
+    for pass in 0..3 {
+        match publication_inner(s, p, settled, pass < 2)? {
+            PublicationOutcome::Done(out) => return Ok(out),
+            PublicationOutcome::RetrySources(info, cut_loss) => settled = Some((info, cut_loss)),
+        }
+    }
+    Err("layout.publication could not settle its default Sources".into())
+}
+
+fn publication_inner(
+    s: &mut Session,
+    p: &Value,
+    settled_sources: Option<(crate::render::MapCredits, Option<rustgis_data::loss::Note>)>,
+    can_retry_sources: bool,
+) -> Result<PublicationOutcome, String> {
     let (auto, profile) = publication_profile(p)?;
     let (sheet, page_w, page_h) = (profile.sheet, profile.width, profile.height);
     let slide = rustgis_map::layout::is_slide_page(profile.id);
@@ -275,33 +358,32 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let reference = reference.unwrap_or_else(|| language.reference(step.is_some()).map(Into::into).to_vec());
     // Without an explicit `sources` key, a sheet fills Sources from the visible layers' distinct
     // credits (basemap/tile attributions last) and warns about visible layers without a credit (#5081).
-    let (sources, uncredited_layers, sources_cut_loss) = match sources_given {
-        Some(given) => (given, Vec::new(), None),
-        None if !sheet => (Vec::new(), Vec::new(), None),
-        None => {
-            let sources_scale = if mosaic {
-                None
-            } else {
-                let texts_h = if style == Style::Panel { 50.0 } else { 100.0 } * k;
-                let sides_w = if style == Style::Edge { 0.0 } else { 30.0 * k };
-                let est_w =
-                    (if style.has_column() { 0.68 * (page_w - sides_w) } else { page_w - sides_w } - 2.0 * LABEL_ROOM_SIDE * k).max(1.0);
-                let est_h = (page_h - texts_h - 2.0 * LABEL_ROOM_END * k).max(1.0);
-                fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (est_w, est_h))
-                    .map(|(c, fitted)| crate::render::layout::frame_render_scale(s.map(), c, fixed_scale.unwrap_or(fitted)))
-            };
-            let crate::render::MapCredits { mut credits, uncredited } = crate::render::map_credits(s.map(), sources_scale);
-            let cut_loss = (credits.len() > MAX_PUBLICATION_LINES).then(|| {
-                let total = credits.len();
-                let dropped = total - MAX_PUBLICATION_LINES;
-                credits.truncate(MAX_PUBLICATION_LINES);
-                rustgis_data::loss::Note::loss(
-                    rustgis_data::loss::LossCode::DroppedCopyright,
-                    format!("{dropped} of {total} credits left out of Sources, which holds at most {MAX_PUBLICATION_LINES}"),
-                )
-            });
-            (credits, uncredited, cut_loss)
-        }
+    let sources_auto = sources_given.is_none() && sheet;
+    let (sources, mut default_credits, mut sources_cut_loss) = match sources_given {
+        Some(given) => (given, None, None),
+        None if !sheet => (Vec::new(), None, None),
+        None => match settled_sources {
+            Some((info, cut_loss)) => (info.credits.clone(), Some(info), cut_loss),
+            None => {
+                let sources_scale = if mosaic {
+                    None
+                } else {
+                    // Initial frame estimate for the first page-layout pass (mirrors Classic/Panel/Edge
+                    // margins below); reconciled against the fitted frame right after `fit_frame` and
+                    // again if legend placement later changes the map's scale.
+                    let texts_h = if style == Style::Panel { 50.0 } else { 100.0 } * k;
+                    let sides_w = if style == Style::Edge { 0.0 } else { 30.0 * k };
+                    let est_w =
+                        (if style.has_column() { 0.68 * (page_w - sides_w) } else { page_w - sides_w } - ring_l - ring_r - 2.0 * room_side)
+                            .max(1.0);
+                    let est_h = (page_h - texts_h - ring_t - ring_b - 2.0 * room_end).max(1.0);
+                    fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (est_w, est_h))
+                        .map(|(c, fitted)| crate::render::layout::frame_render_scale(s.map(), c, fixed_scale.unwrap_or(fitted)))
+                };
+                let (info, cut_loss) = collect_default_sources(s.map(), sources_scale);
+                (info.credits.clone(), Some(info), cut_loss)
+            }
+        },
     };
     let step_said = step.map_or_else(
         || "—".to_string(),
@@ -317,10 +399,11 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // A layer statistic (#2853) by the figure it shows now, as `{map}` is by the map's name: the
     // layers are in the project, so the box is sized for what is drawn, not for the token written.
     let stats = {
+        let explicit_sources = if sources_auto { &[][..] } else { sources.as_slice() };
         let texts: Vec<&str> = [&kicker, &title, &subtitle, &note, &author]
             .into_iter()
             .filter_map(|t| t.as_deref())
-            .chain(sources.iter().chain(&reference).chain(&headings).map(String::as_str))
+            .chain(explicit_sources.iter().chain(&reference).chain(&headings).map(String::as_str))
             .chain(headlines.iter().flat_map(|(value, label)| [Some(value), label.as_ref()]).flatten().map(String::as_str))
             .chain(panels.iter().filter_map(|panel| panel.label.as_deref()))
             .collect();
@@ -371,21 +454,16 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     };
     let wrap_as = |t: &str, w: f64, pt: f64, bold: bool| broken(t, w, pt, bold, TextAlign::Left, FontFamily::Sans);
     let wrap = |t: &str, w: f64, pt: f64| wrap_as(t, w, pt, false);
+    let wrap_literal = |t: &str, w: f64, pt: f64| {
+        let w = w.max(1.0);
+        let width = |x: &str| crate::render::report::width_mm(x, pt as f32, false);
+        Broken::from(crate::render::report::wrap_with(t, w, width))
+    };
     let pitch = crate::render::layout::line_pitch_mm;
     let ink = Rgba::rgb(0x2B, 0x26, 0x20);
     let soft = Rgba::rgb(0x5E, 0x55, 0x47);
     let clear = Rgba::new(0, 0, 0, 0);
     let mut warnings: Vec<String> = Vec::new();
-    if !uncredited_layers.is_empty() {
-        let n = uncredited_layers.len();
-        let names = crate::names_said(&uncredited_layers);
-        let msg = if n == 1 {
-            format!("1 visible layer has no credit ({names}): set one with layer.credit, or give \"sources\"")
-        } else {
-            format!("{n} visible layers have no credit ({names}): set credits with layer.credit, or give \"sources\"")
-        };
-        warnings.push(msg);
-    }
     // A sheet's default locator would show the globe again, smaller; one asked for still comes,
     // and "none" asked for is no news.
     if sheet && whole_globe && p.get("locator").is_none_or(Value::is_null) {
@@ -410,7 +488,11 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 // Filled first, so `{projection}` reads in capitals too; the live tokens left keep
                 // their case (wrap_as fills again, which then finds nothing).
                 let head = wrap_as(&capitals(&fill(&head)), tw, head_pt, true);
-                let parts: Vec<Broken> = texts.iter().map(|t| wrap(t, tw, body_pt)).filter(|b| !b.lines.is_empty()).collect();
+                let parts: Vec<Broken> = if sources_auto && name == "Sources" {
+                    texts.iter().map(|t| wrap_literal(t, tw, body_pt)).filter(|b| !b.lines.is_empty()).collect()
+                } else {
+                    texts.iter().map(|t| wrap(t, tw, body_pt)).filter(|b| !b.lines.is_empty()).collect()
+                };
                 let text = parts.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join("\n");
                 // One of them wrapping as drawn wraps their element, so all are measured so.
                 let body = if parts.iter().any(|b| b.wrap) {
@@ -1202,6 +1284,15 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let (center, fitted) = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (inner_w, inner_h))
         .ok_or("the extent can't be drawn on the map's projection")?;
     let scale = fixed_scale.unwrap_or(fitted);
+    if sources_auto && !mosaic {
+        let fitted_render_scale = crate::render::layout::frame_render_scale(s.map(), center, scale);
+        let (fitted_info, fitted_cut_loss) = collect_default_sources(s.map(), Some(fitted_render_scale));
+        if fitted_info.credits != sources && can_retry_sources {
+            return Ok(PublicationOutcome::RetrySources(fitted_info, fitted_cut_loss));
+        }
+        default_credits = Some(fitted_info);
+        sources_cut_loss = fitted_cut_loss;
+    }
     // A scale asked for that shows less than the extent (or the globe seen whole) is kept, and
     // said with the one that would show it whole (#3739): nothing is cut without a word.
     if let Some(asked) = fixed_scale {
@@ -1322,6 +1413,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     };
     let mut locator_cut = None;
     let mut locator_losses: Vec<rustgis_data::loss::Note> = Vec::new();
+    let mut globe_map: Option<(Option<usize>, rustgis_map::Map)> = None;
     let globe_locator = match locators.contains(&Locator::Globe) {
         false => None,
         true => {
@@ -1447,13 +1539,10 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 }
             }
             let name = m.name.clone();
-            match orphan.and_then(|i| s.project.maps.get_mut(i)) {
-                Some(old) => {
-                    *old = m;
-                    warnings.push(format!("the map '{name}', which no layout showed, is replaced by this sheet's globe"));
-                }
-                None => s.project.maps.push(m),
+            if orphan.and_then(|i| s.project.maps.get(i)).is_some() {
+                warnings.push(format!("the map '{name}', which no layout showed, is replaced by this sheet's globe"));
             }
+            globe_map = Some((orphan, m));
             Some((name, globe, FrameShape::Circle, center))
         }
     };
@@ -1613,6 +1702,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // legend (a short one sits over the map as well as ever), what is outside the extent is veiled,
     // and counts as room; and failing that, the map is drawn at up to half the scale, for a band of
     // it. Failing all those, it stays as it was (#1379).
+    let (initial_center, initial_scale) = (center, scale);
     let (mut center, mut scale, mut coverage, mut map_shift) = (center, scale, coverage, (0.0, 0.0));
     let mut veiled: Option<Rect> = None;
     // The bands of the veil around an extent's place on the page, the widest first, short of the
@@ -1915,6 +2005,20 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     (entry.1, entry.2) = (w.min(fw * 0.45), h.min(fh * LEGEND_MAX_FRAME));
                 }
             }
+        }
+    }
+    if sources_auto {
+        if !mosaic && (center != initial_center || scale != initial_scale) {
+            let final_render_scale = crate::render::layout::frame_render_scale(s.map(), center, scale);
+            let (final_info, final_cut_loss) = collect_default_sources(s.map(), Some(final_render_scale));
+            if final_info.credits != sources && can_retry_sources {
+                return Ok(PublicationOutcome::RetrySources(final_info, final_cut_loss));
+            }
+            default_credits = Some(final_info);
+            sources_cut_loss = final_cut_loss;
+        }
+        if let Some(info) = &default_credits {
+            push_credit_warnings(&mut warnings, info);
         }
     }
     if !context.is_empty() {
@@ -2481,6 +2585,12 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     }
     // Every element by name and id, for `layout.update`.
     let elements = element_list(&l);
+    if let Some((orphan, m)) = globe_map {
+        match orphan.and_then(|idx| s.project.maps.get_mut(idx)) {
+            Some(old) => *old = m,
+            None => s.project.maps.push(m),
+        }
+    }
     s.project.layouts.push(l);
     let i = s.project.layouts.len() - 1;
     s.active_layout = Some(i);
@@ -2519,9 +2629,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // One locator's map by name; two, both names, the inset's first.
     let mut named_maps: Vec<String> = locator_maps.into_iter().map(|(_, (map, ..))| map).collect();
     let locator = if named_maps.len() > 1 { json!(named_maps) } else { json!(named_maps.pop()) };
-    Ok(
+    Ok(PublicationOutcome::Done(
         json!({"layout": i, "name": name, "profile": profile.id, "page": [w, h], "scale": scale, "grid": step, "locator": locator, "style": style.code(), "arrangement": arrangement_used, "legendColumns": legend.as_ref().map(|_| legend_cols), "mapShift": [map_shift.0, map_shift.1], "veiled": veiled.is_some(), "legendBox": legend_rect.is_some() && !legend_bare, "elements": elements, "moved": moved, "coverage": coverage_written, "warnings": warnings}),
-    )
+    ))
 }
 
 /// What a publication's legend shows on a frame, and the room it asks for.

@@ -122,7 +122,8 @@ fn default_sources_cap_credits_and_uncredited_layer_names() {
         .map(|n| n.text.clone())
         .collect();
     assert_eq!(losses.len(), 1, "{losses:?}");
-    assert!(losses[0].contains("3") && losses[0].contains("Sources"), "{losses:?}");
+    let expected = format!("3 of {} credits", limit + 3);
+    assert!(losses[0].contains(&expected) && losses[0].contains("Sources"), "{losses:?}");
 
     let warned = credit_warnings(&r);
     assert_eq!(warned.len(), 1, "{r}");
@@ -153,4 +154,79 @@ fn scale_range_and_figure_profiles_behave_cleanly() {
     let warnings = r["warnings"].to_string();
     assert!(!warnings.contains("sources goes in the figure's caption"), "{r}");
     assert_eq!(credit_warnings(&r), Vec::<&str>::new(), "{r}");
+}
+
+/// With `grid: "none"`, the frame has no label strips and is wider than a gridded sheet; a layer
+/// whose `min_scale` falls between the gridded estimate and the real frame's render scale is drawn
+/// and credited in Sources without being dropped.
+#[test]
+fn default_sources_follow_fitted_scale_without_grid_label_strips() {
+    let mut s = world();
+    s.run("layer.credit", &json!({"layer": "Countries", "credit": "A"})).unwrap();
+    s.run("layer.credit", &json!({"layer": "Lakes", "credit": "B"})).unwrap();
+    s.run("layer.visibility", &json!({"layer": "Cities", "visible": false})).unwrap();
+    s.run("layer.visibility", &json!({"layer": "Rivers", "visible": false})).unwrap();
+
+    // First discover the actual render scale of an A4 portrait sheet with `grid: "none"`.
+    let base = s.run("layout.publication", &json!({"profile": "a4-portrait", "extent": AREA, "grid": "none", "sources": []})).unwrap();
+    let l0 = s.project.layouts.last().unwrap();
+    let (center, scale) = l0
+        .elements
+        .iter()
+        .find_map(|e| match e.kind {
+            ElementKind::MapFrame { center, scale, .. } => Some((center, scale)),
+            _ => None,
+        })
+        .expect("MapFrame");
+    let final_render_scale = crate::render::layout::frame_render_scale(s.map(), center, scale);
+    // Set Lakes' min_scale slightly above the final render scale (about +3%), which is below the
+    // narrower gridded estimate's render scale (+10%).
+    let min_scale = (final_render_scale * 1.03).round();
+    s.run("layer.scaleRange", &json!({"layer": "Lakes", "min": min_scale})).unwrap();
+
+    let r = s.run("layout.publication", &json!({"profile": "a4-portrait", "extent": AREA, "grid": "none"})).unwrap();
+    let l = s.project.layouts.last().unwrap();
+    assert_eq!(sources_text(l), Some("B\nA"), "base={base}, min_scale={min_scale}, r={r}");
+    assert_eq!(credit_warnings(&r), Vec::<&str>::new(), "{r}");
+}
+
+/// Uncredited tile layers get a tile-specific warning naming `"sources"` (not `layer.credit`),
+/// undrawn remote styles/TileJSONs warn that their credits aren't known yet rather than "no credit",
+/// and unreadable local archives report the read error rather than "no credit".
+#[test]
+fn tile_layer_credit_warnings_distinguish_uncredited_pending_and_failed() {
+    let mut s = world();
+    for name in ["Cities", "Rivers", "Lakes", "Countries"] {
+        s.run("layer.credit", &json!({"layer": name, "credit": "Base"})).unwrap();
+    }
+
+    // 1. Direct raster tile template with no attribution -> uncredited tile warning (no layer.credit advice).
+    s.map_mut().tiles.push(rustgis_map::TileLayer::new("PlainRaster", rustgis_map::TileKind::Raster, "http://127.0.0.1:9/{z}/{x}/{y}.png"));
+    let r = s.run("layout.publication", &json!({"profile": "a4-portrait", "extent": AREA})).unwrap();
+    let warned = credit_warnings(&r);
+    assert_eq!(warned.len(), 1, "{r}");
+    assert!(warned[0].contains("PlainRaster") && warned[0].contains("tile layer"), "{warned:?}");
+    assert!(!warned[0].contains("layer.credit"), "layer.credit does not apply to tile layers: {warned:?}");
+
+    // 2. Undrawn remote style with no explicit attribution -> pending warning, not "no credit".
+    s.map_mut().tiles.clear();
+    s.map_mut().tiles.push(rustgis_map::TileLayer::new("RemoteStyle", rustgis_map::TileKind::Style, "https://example.invalid/style.json"));
+    let r = s.run("layout.publication", &json!({"profile": "a4-portrait", "extent": AREA})).unwrap();
+    assert_eq!(credit_warnings(&r), Vec::<&str>::new(), "pending style must not warn no credit: {r}");
+    let all_warnings: Vec<&str> = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert!(
+        all_warnings.iter().any(|w| w.contains("RemoteStyle") && w.contains("isn't known yet")),
+        "expected pending credit warning: {all_warnings:?}"
+    );
+
+    // 3. Invalid MBTiles path -> failed warning, not "no credit".
+    s.map_mut().tiles.clear();
+    s.map_mut().tiles.push(rustgis_map::TileLayer::new("BadArchive", rustgis_map::TileKind::MbTiles, "relative-not-allowed.mbtiles"));
+    let r = s.run("layout.publication", &json!({"profile": "a4-portrait", "extent": AREA})).unwrap();
+    assert_eq!(credit_warnings(&r), Vec::<&str>::new(), "failed archive must not warn no credit: {r}");
+    let all_warnings: Vec<&str> = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert!(
+        all_warnings.iter().any(|w| w.contains("BadArchive") && w.contains("couldn't be read")),
+        "expected failed credit warning: {all_warnings:?}"
+    );
 }
