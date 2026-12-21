@@ -19351,10 +19351,11 @@ fn stac_download_list_keeps_range_dates_when_datetime_is_null() {
     s.run("stac.download", &json!({"items": items, "folder": dir, "list": "mosaic.json"})).unwrap();
     let list: Value = serde_json::from_slice(&std::fs::read(dir.join("mosaic.json")).unwrap()).unwrap();
     let features = list["features"].as_array().unwrap();
-    assert_eq!(features[0]["properties"]["datetime"], Value::Null, "{list}");
+    assert_eq!(features.len(), 2, "{list}");
+    assert_eq!(features[0]["properties"].get("datetime"), Some(&Value::Null), "{list}");
     assert_eq!(features[0]["properties"]["start_datetime"], "2025-01-01T00:00:00Z", "{list}");
     assert_eq!(features[0]["properties"]["end_datetime"], "2025-01-31T23:59:59Z", "{list}");
-    assert_eq!(features[1]["properties"]["datetime"], Value::Null, "{list}");
+    assert_eq!(features[1]["properties"].get("datetime"), Some(&Value::Null), "{list}");
     assert_eq!(features[1]["properties"]["start_datetime"], "2025-02-01T00:00:00Z", "{list}");
     assert!(features[1]["properties"].get("end_datetime").is_none(), "{list}");
     let _ = std::fs::remove_dir_all(dir);
@@ -19385,13 +19386,16 @@ fn stac_download_list_links_collection_from_stac_api_address() {
         ("/v1/collections/my%20coll/items/tile2.tif".into(), b"t2".to_vec()),
     ]);
     let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
     let items = json!([
         {"url": format!("{base}/v1/collections/sentinel-2/items/tile1?f=json#top")},
         {"url": format!("{base}/v1/collections/my%20coll/items/tile%202")},
     ]);
     s.run("stac.download", &json!({"items": items, "folder": dir, "list": "mosaic.json"})).unwrap();
+    assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()), "{:?}", s.notices_since(mark));
     let list: Value = serde_json::from_slice(&std::fs::read(dir.join("mosaic.json")).unwrap()).unwrap();
     let features = list["features"].as_array().unwrap();
+    assert_eq!(features.len(), 2, "{list}");
     assert_eq!(features[0]["collection"], "sentinel-2", "{list}");
     assert_eq!(features[0]["links"], json!([{"rel": "collection", "href": format!("{base}/v1/collections/sentinel-2")}]), "{list}");
     assert_eq!(features[1]["collection"], "my coll", "{list}");
@@ -19428,12 +19432,23 @@ fn stac_download_list_omits_collection_without_api_address() {
         {"url": format!("{base}/a.json")},
         {"url": format!("{base}/v1/collections/other/items/b")},
     ]);
+    let mark = s.notice_mark();
     s.run("stac.download", &json!({"items": items, "folder": dir, "list": "mosaic.json"})).unwrap();
+    let notices = s.notices_since(mark);
+    let dropped: Vec<_> = notices.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedReference)).collect();
+    assert!(dropped.len() == 1 && dropped[0].text.contains("2 item(s)") && dropped[0].text.contains("mosaic.json"), "{notices:?}");
     let list: Value = serde_json::from_slice(&std::fs::read(dir.join("mosaic.json")).unwrap()).unwrap();
-    for feature in list["features"].as_array().unwrap() {
+    let features = list["features"].as_array().unwrap();
+    let ids: Vec<_> = features.iter().map(|f| f["id"].as_str()).collect();
+    assert_eq!(ids, [Some("a"), Some("b")], "{list}");
+    for feature in features {
         assert!(feature.get("collection").is_none(), "{feature}");
         assert_eq!(feature["links"], json!([]), "{feature}");
     }
+    // Without `list`, no list is written and no DroppedReference notice is emitted.
+    let mark = s.notice_mark();
+    s.run("stac.download", &json!({"items": items, "folder": dir})).unwrap();
+    assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()), "{:?}", s.notices_since(mark));
     let _ = std::fs::remove_dir_all(dir);
 }
 
