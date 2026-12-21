@@ -3761,14 +3761,15 @@ fn permission_policy_assistant_project_folder_refuses_hard_links() {
 /// A Shapefile Project folder access linked from its folder stays kept to it: a part swapped
 /// afterwards for a link out of the folder is refused as the layer reads it again, though the
 /// file it leads to is an ordinary one, and a hard link is too. Added by the user, it is read.
-#[cfg(unix)]
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn permission_policy_assistant_project_folder_keeps_a_linked_shapefile_to_the_folder() {
     let (mut s, root) = saved_in_a_folder("kept");
     let (project, outside) = (root.join("project"), root.join("outside"));
     let folder = assistant(35693).0.with_access(AssistantAccess::ProjectFolder);
     let add = |name: &str| Call::command("layer.addData", json!({"path": project.join("cities.shp"), "name": name, "stream": true}));
-    for name in ["Linked", "Hard"] {
+    let names: &[&str] = if cfg!(unix) { &["Linked", "Hard"] } else { &["Hard"] };
+    for name in names {
         assert!(matches!(s.review(&folder, &add(name)), Outcome::Allowed));
         s.run_scoped(folder.clone(), &add(name)).unwrap();
         assert!(s.map().layer_by_name(name).is_some_and(rustgis_map::Layer::is_streamed), "{name}");
@@ -3776,14 +3777,19 @@ fn permission_policy_assistant_project_folder_keeps_a_linked_shapefile_to_the_fo
     s.run("layer.addData", &json!({"path": project.join("cities.shp"), "name": "Own", "stream": true})).unwrap();
     let dbf = project.join("cities.dbf");
     std::fs::rename(&dbf, outside.join("cities.dbf")).unwrap();
-    std::os::unix::fs::symlink(outside.join("cities.dbf"), &dbf).unwrap();
-    let error = s.run("layer.loadAll", &json!({"layer": "Linked"})).unwrap_err();
-    assert!(error.contains(&format!("{} is no longer a plain file in the project folder", dbf.display())), "{error}");
-    s.run("layer.loadAll", &json!({"layer": "Own"})).unwrap();
-    std::fs::remove_file(&dbf).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.join("cities.dbf"), &dbf).unwrap();
+        let error = s.run("layer.loadAll", &json!({"layer": "Linked"})).unwrap_err();
+        assert!(error.contains(&format!("{} is no longer a plain file in the project folder", dbf.display())), "{error}");
+        s.run("layer.loadAll", &json!({"layer": "Own"})).unwrap();
+        std::fs::remove_file(&dbf).unwrap();
+    }
     std::fs::hard_link(outside.join("cities.dbf"), &dbf).unwrap();
     let error = s.run("layer.loadAll", &json!({"layer": "Hard"})).unwrap_err();
     assert!(error.contains("no longer a plain file in the project folder"), "{error}");
+    #[cfg(not(unix))]
+    s.run("layer.loadAll", &json!({"layer": "Own"})).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 

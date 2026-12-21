@@ -275,41 +275,7 @@ fn visible_metadata(metadata: &std::fs::Metadata) -> bool {
 
 /// A regular visible file with no other hard link.
 fn visible_file(path: &Path, metadata: &std::fs::Metadata) -> bool {
-    if !metadata.is_file() || !visible_metadata(metadata) {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        let _ = path;
-        use std::os::unix::fs::MetadataExt;
-        metadata.nlink() == 1
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE: query attributes even while
-        // another handle holds the file open.
-        const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
-        // Open the entry itself without following a link or reparse point.
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        // Re-check attributes on the opened handle in case the entry changed after symlink_metadata.
-        const HIDDEN: u64 = 0x2;
-        const DIRECTORY: u64 = 0x10;
-        const REPARSE_POINT: u64 = 0x400;
-        std::fs::OpenOptions::new()
-            .access_mode(0)
-            .share_mode(SHARE_ALL)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .and_then(|file| winapi_util::file::information(&file))
-            .is_ok_and(|info| info.number_of_links() == 1 && info.file_attributes() & (HIDDEN | DIRECTORY | REPARSE_POINT) == 0)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-        true
-    }
+    rustgis_data::open_guard::is_plain_file(path, metadata)
 }
 
 /// Looks at the file and those of the same name beside it:
