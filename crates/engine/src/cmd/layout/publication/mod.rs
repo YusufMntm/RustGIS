@@ -81,30 +81,18 @@ pub(in crate::cmd::layout) fn landscape_suits(aspect: f64, short: f64, long: f64
     map_w(long, short) > 1.03 * map_w(short, long)
 }
 
-/// `layout.publication`: a finished sheet or figure of the active map, its extent fitted at a
-/// round scale, with a graticule, legend, scale bar and north arrow; a sheet adds a frame, title,
-/// subtitle and a footer of two boxed columns (sources, cartographic reference) with a note and
-/// authorship under them, each text wrapped to its box with the layout's own font.
-///
-/// It runs on the UI thread, with no Cancel, as it did before the veil: none of the background
-/// paths (tools, exports, commands that make a raster, models and scripts on a copy) takes a
-/// command that adds a layout, and a locator map, to the project yet. Its cost grows with the
-/// map's features: placing the surrounds draws the frame once on a grid of 384 cells, and when no
-/// shape of the legend fits, the search draws it at most four times more, once per scale it tries,
-/// each time on a view wider than the frame that a streamed layer is read for, waited for here,
-/// and where the projection stretches, up to four moved frames per scale on their own (in Web
-/// Mercator, the two moved up and down)
-/// (#1379; the whole command took about 0.7 s on a 14 MB geology map, 0.2 s before the search, and
-/// 0.9 s with its layers read in place).
 enum PublicationOutcome {
     Done(Value),
-    RetrySources(crate::render::MapCredits, Option<rustgis_data::loss::Note>),
+    RetrySources(Vec<String>),
 }
 
-/// Default Sources for a publication sheet at `scale` (or all shown layers when `None`), capped at
+/// Default Sources for a publication sheet at `scales` (or all shown layers when `None`), capped at
 /// [`MAX_PUBLICATION_LINES`] with a `dropped.copyright` notice when credits are left out.
-fn collect_default_sources(map: &rustgis_map::Map, scale: Option<f64>) -> (crate::render::MapCredits, Option<rustgis_data::loss::Note>) {
-    let mut info = crate::render::map_credits(map, scale);
+fn collect_default_sources(
+    map: &rustgis_map::Map,
+    scales: Option<&[f64]>,
+) -> (crate::render::MapCredits, Option<rustgis_data::loss::Note>) {
+    let mut info = crate::render::map_credits(map, scales);
     let cut_loss = (info.credits.len() > MAX_PUBLICATION_LINES).then(|| {
         let total = info.credits.len();
         let dropped = total - MAX_PUBLICATION_LINES;
@@ -163,21 +151,38 @@ fn push_credit_warnings(warnings: &mut Vec<String>, info: &crate::render::MapCre
     }
 }
 
+/// `layout.publication`: a finished sheet or figure of the active map, its extent fitted at a
+/// round scale, with a graticule, legend, scale bar and north arrow; a sheet adds a frame, title,
+/// subtitle and a footer of two boxed columns (sources, cartographic reference) with a note and
+/// authorship under them, each text wrapped to its box with the layout's own font.
+///
+/// It runs on the UI thread, with no Cancel, as it did before the veil: none of the background
+/// paths (tools, exports, commands that make a raster, models and scripts on a copy) takes a
+/// command that adds a layout, and a locator map, to the project yet. Its cost grows with the
+/// map's features: placing the surrounds draws the frame once on a grid of 384 cells, and when no
+/// shape of the legend fits, the search draws it at most four times more, once per scale it tries,
+/// each time on a view wider than the frame that a streamed layer is read for, waited for here,
+/// and where the projection stretches, up to four moved frames per scale on their own (in Web
+/// Mercator, the two moved up and down)
+/// (#1379; the whole command took about 0.7 s on a 14 MB geology map, 0.2 s before the search, and
+/// 0.9 s with its layers read in place). When a sheet fills Sources from layer credits by default
+/// (#5081) and fitting or legend placement crosses a layer's scale threshold, the layout pass
+/// retries with the settled credits (at most twice; tile credit lookups are non-blocking).
 pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResult {
     let mut settled = None;
     for pass in 0..3 {
         match publication_inner(s, p, settled, pass < 2)? {
             PublicationOutcome::Done(out) => return Ok(out),
-            PublicationOutcome::RetrySources(info, cut_loss) => settled = Some((info, cut_loss)),
+            PublicationOutcome::RetrySources(credits) => settled = Some(credits),
         }
     }
-    Err("layout.publication could not settle its default Sources".into())
+    Err("layout.publication could not settle its default Sources: give \"sources\"".into())
 }
 
 fn publication_inner(
     s: &mut Session,
     p: &Value,
-    settled_sources: Option<(crate::render::MapCredits, Option<rustgis_data::loss::Note>)>,
+    settled_sources: Option<Vec<String>>,
     can_retry_sources: bool,
 ) -> Result<PublicationOutcome, String> {
     let (auto, profile) = publication_profile(p)?;
@@ -357,20 +362,21 @@ fn publication_inner(
     let (ring_t, ring_b) = (ring(labelled.top, ring_end), ring(labelled.bottom, ring_end));
     let reference = reference.unwrap_or_else(|| language.reference(step.is_some()).map(Into::into).to_vec());
     // Without an explicit `sources` key, a sheet fills Sources from the visible layers' distinct
-    // credits (basemap/tile attributions last) and warns about visible layers without a credit (#5081).
+    // credits (tile basemap and overlay attributions last) and warns about visible layers without
+    // a credit (#5081).
     let sources_auto = sources_given.is_none() && sheet;
-    let (sources, mut default_credits, mut sources_cut_loss) = match sources_given {
-        Some(given) => (given, None, None),
-        None if !sheet => (Vec::new(), None, None),
+    let sources = match sources_given {
+        Some(given) => given,
+        None if !sheet => Vec::new(),
         None => match settled_sources {
-            Some((info, cut_loss)) => (info.credits.clone(), Some(info), cut_loss),
+            Some(credits) => credits,
             None => {
                 let sources_scale = if mosaic {
                     None
                 } else {
                     // Initial frame estimate for the first page-layout pass (mirrors Classic/Panel/Edge
                     // margins below); reconciled against the fitted frame right after `fit_frame` and
-                    // again if legend placement later changes the map's scale.
+                    // again after surround placement settles.
                     let texts_h = if style == Style::Panel { 50.0 } else { 100.0 } * k;
                     let sides_w = if style == Style::Edge { 0.0 } else { 30.0 * k };
                     let est_w =
@@ -380,11 +386,11 @@ fn publication_inner(
                     fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (est_w, est_h))
                         .map(|(c, fitted)| crate::render::layout::frame_render_scale(s.map(), c, fixed_scale.unwrap_or(fitted)))
                 };
-                let (info, cut_loss) = collect_default_sources(s.map(), sources_scale);
-                (info.credits.clone(), Some(info), cut_loss)
+                collect_default_sources(s.map(), sources_scale.as_ref().map(std::slice::from_ref)).0.credits
             }
         },
     };
+    let mut sources_cut_loss = None;
     let step_said = step.map_or_else(
         || "—".to_string(),
         |x| match step_y {
@@ -399,11 +405,10 @@ fn publication_inner(
     // A layer statistic (#2853) by the figure it shows now, as `{map}` is by the map's name: the
     // layers are in the project, so the box is sized for what is drawn, not for the token written.
     let stats = {
-        let explicit_sources = if sources_auto { &[][..] } else { sources.as_slice() };
         let texts: Vec<&str> = [&kicker, &title, &subtitle, &note, &author]
             .into_iter()
             .filter_map(|t| t.as_deref())
-            .chain(explicit_sources.iter().chain(&reference).chain(&headings).map(String::as_str))
+            .chain(sources.iter().chain(&reference).chain(&headings).map(String::as_str))
             .chain(headlines.iter().flat_map(|(value, label)| [Some(value), label.as_ref()]).flatten().map(String::as_str))
             .chain(panels.iter().filter_map(|panel| panel.label.as_deref()))
             .collect();
@@ -435,8 +440,8 @@ fn publication_inner(
     // holding it is wider than the box with the name in it, the text is stored as it is and its
     // element wraps to the box when drawn, so it still follows a rename of the map; its box is
     // sized by the lines the page draws it in, which measures a line's ink.
-    let broken = |t: &str, w: f64, pt: f64, bold: bool, align: TextAlign, font: FontFamily| {
-        let (t, w) = (fill(t), w.max(1.0));
+    let broken_inner = |t: &str, w: f64, pt: f64, bold: bool, align: TextAlign, font: FontFamily, expand_sheet: bool| {
+        let (t, w) = (if expand_sheet { fill(t) } else { t.to_string() }, w.max(1.0));
         let width = |x: &str| match font {
             FontFamily::Serif => crate::render::report::serif_width_mm(&drawn(x), pt as f32, bold),
             FontFamily::Sans => crate::render::report::width_mm(&drawn(x), pt as f32, bold),
@@ -452,13 +457,10 @@ fn publication_inner(
             Broken::from(crate::render::report::wrap_with(&t, w, width))
         }
     };
+    let broken = |t: &str, w: f64, pt: f64, bold: bool, align: TextAlign, font: FontFamily| broken_inner(t, w, pt, bold, align, font, true);
     let wrap_as = |t: &str, w: f64, pt: f64, bold: bool| broken(t, w, pt, bold, TextAlign::Left, FontFamily::Sans);
     let wrap = |t: &str, w: f64, pt: f64| wrap_as(t, w, pt, false);
-    let wrap_literal = |t: &str, w: f64, pt: f64| {
-        let w = w.max(1.0);
-        let width = |x: &str| crate::render::report::width_mm(x, pt as f32, false);
-        Broken::from(crate::render::report::wrap_with(t, w, width))
-    };
+    let wrap_auto_source = |t: &str, w: f64, pt: f64| broken_inner(t, w, pt, false, TextAlign::Left, FontFamily::Sans, false);
     let pitch = crate::render::layout::line_pitch_mm;
     let ink = Rgba::rgb(0x2B, 0x26, 0x20);
     let soft = Rgba::rgb(0x5E, 0x55, 0x47);
@@ -489,7 +491,7 @@ fn publication_inner(
                 // their case (wrap_as fills again, which then finds nothing).
                 let head = wrap_as(&capitals(&fill(&head)), tw, head_pt, true);
                 let parts: Vec<Broken> = if sources_auto && name == "Sources" {
-                    texts.iter().map(|t| wrap_literal(t, tw, body_pt)).filter(|b| !b.lines.is_empty()).collect()
+                    texts.iter().map(|t| wrap_auto_source(t, tw, body_pt)).filter(|b| !b.lines.is_empty()).collect()
                 } else {
                     texts.iter().map(|t| wrap(t, tw, body_pt)).filter(|b| !b.lines.is_empty()).collect()
                 };
@@ -1284,15 +1286,6 @@ fn publication_inner(
     let (center, fitted) = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (inner_w, inner_h))
         .ok_or("the extent can't be drawn on the map's projection")?;
     let scale = fixed_scale.unwrap_or(fitted);
-    if sources_auto && !mosaic {
-        let fitted_render_scale = crate::render::layout::frame_render_scale(s.map(), center, scale);
-        let (fitted_info, fitted_cut_loss) = collect_default_sources(s.map(), Some(fitted_render_scale));
-        if fitted_info.credits != sources && can_retry_sources {
-            return Ok(PublicationOutcome::RetrySources(fitted_info, fitted_cut_loss));
-        }
-        default_credits = Some(fitted_info);
-        sources_cut_loss = fitted_cut_loss;
-    }
     // A scale asked for that shows less than the extent (or the globe seen whole) is kept, and
     // said with the one that would show it whole (#3739): nothing is cut without a word.
     if let Some(asked) = fixed_scale {
@@ -1333,6 +1326,24 @@ fn publication_inner(
             }
         }
         panel_views.push((panel_center, panel.scale.unwrap_or(fitted)));
+    }
+    let frame_render_scales = |map: &rustgis_map::Map, center: Coord, scale: f64| -> Vec<f64> {
+        let mut scales = Vec::with_capacity(1 + panel_views.len());
+        scales.push(crate::render::layout::frame_render_scale(map, center, scale));
+        for &(panel_center, panel_scale) in &panel_views {
+            scales.push(crate::render::layout::frame_render_scale(map, panel_center, panel_scale));
+        }
+        scales
+    };
+    if sources_auto {
+        let scales = frame_render_scales(s.map(), center, scale);
+        let (fitted_info, _) = collect_default_sources(s.map(), Some(&scales));
+        if fitted_info.credits != sources {
+            if !can_retry_sources {
+                return Err("layout.publication could not settle its default Sources: give \"sources\"".into());
+            }
+            return Ok(PublicationOutcome::RetrySources(fitted_info.credits));
+        }
     }
     warnings.extend(panels_warning(
         &too_small,
@@ -1702,7 +1713,6 @@ fn publication_inner(
     // legend (a short one sits over the map as well as ever), what is outside the extent is veiled,
     // and counts as room; and failing that, the map is drawn at up to half the scale, for a band of
     // it. Failing all those, it stays as it was (#1379).
-    let (initial_center, initial_scale) = (center, scale);
     let (mut center, mut scale, mut coverage, mut map_shift) = (center, scale, coverage, (0.0, 0.0));
     let mut veiled: Option<Rect> = None;
     // The bands of the veil around an extent's place on the page, the widest first, short of the
@@ -2008,18 +2018,19 @@ fn publication_inner(
         }
     }
     if sources_auto {
-        if !mosaic && (center != initial_center || scale != initial_scale) {
-            let final_render_scale = crate::render::layout::frame_render_scale(s.map(), center, scale);
-            let (final_info, final_cut_loss) = collect_default_sources(s.map(), Some(final_render_scale));
-            if final_info.credits != sources && can_retry_sources {
-                return Ok(PublicationOutcome::RetrySources(final_info, final_cut_loss));
+        // Re-collect unconditionally at the settled frame scales so both legend-driven scale
+        // changes and background local archive metadata reads that completed during layout are
+        // reflected in Sources and warnings.
+        let scales = frame_render_scales(s.map(), center, scale);
+        let (final_info, final_cut_loss) = collect_default_sources(s.map(), Some(&scales));
+        if final_info.credits != sources {
+            if !can_retry_sources {
+                return Err("layout.publication could not settle its default Sources: give \"sources\"".into());
             }
-            default_credits = Some(final_info);
-            sources_cut_loss = final_cut_loss;
+            return Ok(PublicationOutcome::RetrySources(final_info.credits));
         }
-        if let Some(info) = &default_credits {
-            push_credit_warnings(&mut warnings, info);
-        }
+        sources_cut_loss = final_cut_loss;
+        push_credit_warnings(&mut warnings, &final_info);
     }
     if !context.is_empty() {
         warnings.push(format!(

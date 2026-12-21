@@ -208,11 +208,12 @@ pub fn cached_zoom_error(spec: &Spec) -> Option<String> {
 pub enum KnownAttribution {
     /// Attribution is known; an empty list means the source carries no credit.
     Known(Vec<String>),
-    /// The source's style, TileJSON or local archive metadata has not been read yet; any
-    /// layer-level attribution already set on `spec` is carried alongside.
+    /// The source's style, TileJSON or local archive metadata has not been read yet (or a cached
+    /// style still has a pending elevation source); any credits already known are carried alongside.
     Pending(Vec<String>),
-    /// Reading the archive's metadata failed.
-    Failed(String),
+    /// Reading the archive's metadata or a style source failed; any credits already known are
+    /// carried alongside the failure reason.
+    Failed(Vec<String>, String),
 }
 
 /// Attribution known for `spec` without starting network fetches or waiting on disk I/O: from its
@@ -220,6 +221,13 @@ pub enum KnownAttribution {
 /// metadata when ready.
 pub fn known_attribution(spec: &Spec) -> KnownAttribution {
     if let Some(r) = resolved().lock().unwrap_or_else(|e| e.into_inner()).get(&spec.key()).cloned() {
+        if r.waiting {
+            return KnownAttribution::Pending(r.attribution.clone());
+        }
+        if r.retry {
+            let reason = if r.left_out.is_empty() { "a source failed to resolve".to_string() } else { r.left_out.join("; ") };
+            return KnownAttribution::Failed(r.attribution.clone(), reason);
+        }
         return KnownAttribution::Known(r.attribution.clone());
     }
     let own = plain_text(&spec.attribution);
@@ -236,12 +244,12 @@ pub fn known_attribution(spec: &Spec) -> KnownAttribution {
         Kind::MbTiles => match mbtiles::info_ready(&spec.url, web_time::Duration::ZERO) {
             Ok(Some(i)) => archive_credit(&i.attribution),
             Ok(None) => KnownAttribution::Pending(Vec::new()),
-            Err(e) => KnownAttribution::Failed(e),
+            Err(e) => KnownAttribution::Failed(Vec::new(), e),
         },
         Kind::PmTiles if pmtiles::is_local(&spec.url) => match pmtiles::info(&spec.url) {
             Ok(Some(i)) => archive_credit(&i.attribution()),
             Ok(None) => KnownAttribution::Pending(Vec::new()),
-            Err(e) => KnownAttribution::Failed(e),
+            Err(e) => KnownAttribution::Failed(Vec::new(), e),
         },
         // Remote styles, remote PMTiles and TileJSON documents carry attribution in metadata that
         // has not been fetched yet: do not misreport them as having no credit.

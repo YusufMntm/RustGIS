@@ -230,3 +230,33 @@ fn tile_layer_credit_warnings_distinguish_uncredited_pending_and_failed() {
         "expected failed credit warning: {all_warnings:?}"
     );
 }
+
+/// On a mosaic sheet, default Sources use the union of the key map and detail panels' render
+/// scales, so a layer outside its scale range on every frame is neither credited nor warned as
+/// uncredited.
+#[test]
+fn mosaic_default_sources_respect_frame_scale_ranges() {
+    let mut s = world();
+    s.run("layer.credit", &json!({"layer": "Countries", "credit": "A"})).unwrap();
+    s.run("layer.credit", &json!({"layer": "Lakes", "credit": "B"})).unwrap();
+    // Lakes only draws at scales >= 1:100,000,000; Rivers has no credit and also only draws >= 1:100M.
+    s.run("layer.scaleRange", &json!({"layer": "Lakes", "max": 100_000_000})).unwrap();
+    s.run("layer.scaleRange", &json!({"layer": "Rivers", "max": 100_000_000})).unwrap();
+    s.run("layer.visibility", &json!({"layer": "Cities", "visible": false})).unwrap();
+
+    let r = s
+        .run(
+            "layout.publication",
+            &json!({
+                "profile": "a4-portrait",
+                "style": "mosaic",
+                "extent": AREA,
+                "scale": 1_000_000,
+                "panels": [{"extent": AREA, "scale": 1_000_000}]
+            }),
+        )
+        .unwrap();
+    let l = s.project.layouts.last().unwrap();
+    assert_eq!(sources_text(l), Some("A"), "{r}");
+    assert_eq!(credit_warnings(&r), Vec::<&str>::new(), "{r}");
+}
