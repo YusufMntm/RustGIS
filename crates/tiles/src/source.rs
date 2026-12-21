@@ -127,6 +127,16 @@ impl Resolved {
         crate::sprite::load_from(&self.sprites, hi_dpi, self.from.as_ref())
     }
 
+    /// Whether this style has a shown symbol layer that draws from one of its sources (for vector
+    /// sources, with a `source-layer`).
+    pub fn draws_labels(&self) -> bool {
+        self.style.layers.iter().any(|l| {
+            l.visible
+                && l.kind == LayerKind::Symbol
+                && l.source.as_deref().and_then(|id| self.style.source(id)).is_some_and(|src| draws_from(l, src))
+        })
+    }
+
     /// Whether it may still be used as it is.
     fn current(&self) -> bool {
         !self.waiting && (!self.retry || self.made.lock().unwrap_or_else(|e| e.into_inner()).elapsed() < cache::RETRY)
