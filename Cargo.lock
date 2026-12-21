@@ -5468,6 +5468,7 @@ dependencies = [
  "tiny-skia 0.12.0",
  "url",
  "web-time",
+ "winapi-util",
 ]
 
 [[package]]

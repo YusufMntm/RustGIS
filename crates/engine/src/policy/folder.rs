@@ -179,7 +179,7 @@ pub(super) fn stays_inside(s: &Session, node: &Node, folder: &Path) -> bool {
             return false;
         }
         match std::fs::symlink_metadata(place) {
-            Ok(metadata) => (place != path || matches!(how, Use::Read)) && visible_file(&metadata),
+            Ok(metadata) => (place != path || matches!(how, Use::Read)) && visible_file(place, &metadata),
             Err(error) => error.kind() == std::io::ErrorKind::NotFound && (place != path || matches!(how, Use::Create)),
         }
     })
@@ -273,16 +273,43 @@ fn visible_metadata(metadata: &std::fs::Metadata) -> bool {
     }
 }
 
-/// A regular visible file with no other hard link on Unix.
-fn visible_file(metadata: &std::fs::Metadata) -> bool {
+/// A regular visible file with no other hard link.
+fn visible_file(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    if !metadata.is_file() || !visible_metadata(metadata) {
+        return false;
+    }
     #[cfg(unix)]
     {
+        let _ = path;
         use std::os::unix::fs::MetadataExt;
-        if metadata.nlink() != 1 {
-            return false;
-        }
+        metadata.nlink() == 1
     }
-    metadata.is_file() && visible_metadata(metadata)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE: query attributes even while
+        // another handle holds the file open.
+        const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+        // Open the entry itself without following a link or reparse point.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        // Re-check attributes on the opened handle in case the entry changed after symlink_metadata.
+        const HIDDEN: u64 = 0x2;
+        const DIRECTORY: u64 = 0x10;
+        const REPARSE_POINT: u64 = 0x400;
+        std::fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .and_then(|file| winapi_util::file::information(&file))
+            .is_ok_and(|info| info.number_of_links() == 1 && info.file_attributes() & (HIDDEN | DIRECTORY | REPARSE_POINT) == 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        true
+    }
 }
 
 /// Looks at the file and those of the same name beside it:
@@ -306,7 +333,7 @@ fn siblings_allow(parent: &Path, name: &str, how: Use) -> bool {
             continue;
         }
         // The entry's own type: a link is not followed.
-        if matches!(how, Use::Create) || !entry.metadata().is_ok_and(|metadata| visible_file(&metadata)) {
+        if matches!(how, Use::Create) || !entry.metadata().is_ok_and(|metadata| visible_file(&entry.path(), &metadata)) {
             return false;
         }
         found |= other == name;
@@ -416,6 +443,36 @@ mod tests {
             std::fs::remove_file(&link).unwrap();
             std::os::unix::fs::symlink(&second, &link).unwrap();
             assert_eq!(s.assistant_project_folder(), Err(NoProjectFolder::Unsaved));
+        }
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn visible_file_allows_plain_and_exclusively_opened_files() {
+        let base = std::env::temp_dir().join(format!("rustgis-visible-file-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let plain = base.join("b.csv");
+        std::fs::write(&plain, b"name,lon,lat\na,1,2\n").unwrap();
+        assert!(visible_file(&plain, &std::fs::symlink_metadata(&plain).unwrap()));
+        assert!(!visible_file(&base, &std::fs::symlink_metadata(&base).unwrap()));
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Hold the file open with no sharing: a normal read open fails, while visible_file's
+            // attribute-only open still queries its link count and allows the single-link file.
+            let _held = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&plain).unwrap();
+            assert!(std::fs::File::open(&plain).is_err());
+            assert!(visible_file(&plain, &std::fs::symlink_metadata(&plain).unwrap()));
+
+            let hidden = base.join("hidden.csv");
+            std::fs::write(&hidden, b"name,lon,lat\na,1,2\n").unwrap();
+            assert!(std::process::Command::new("attrib").arg("+h").arg(&hidden).status().unwrap().success());
+            assert!(!visible_file(&hidden, &std::fs::symlink_metadata(&hidden).unwrap()));
         }
 
         std::fs::remove_dir_all(&base).unwrap();
