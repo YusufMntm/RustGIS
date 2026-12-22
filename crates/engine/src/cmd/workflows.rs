@@ -2019,23 +2019,81 @@ fn ahead_on_copy_with_sql(
     })
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// Memory budget override for queued SQL step preparation under test so small fixtures can
+    /// exercise the cap without allocating tens of megabytes (#5201).
+    pub(crate) static SQL_PREPARE_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Runs `f` with the queued SQL preparation memory budget set to `limit` bytes on this thread;
+/// restores the previous setting on return or unwind (#5201).
+pub(crate) fn with_sql_prepare_budget<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SQL_PREPARE_BUDGET.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = SQL_PREPARE_BUDGET.with(|cell| cell.replace(Some(limit)));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// Memory budget for materialized non-streamed `layer.addSql` datasets held simultaneously while
+/// preparing queued script or task SQL steps off the window thread (#5201).
+///
+/// Uses a 64 MiB floor (enough for typical small multi-query scripts even under memory pressure)
+/// and a 1 GiB ceiling (bounding queued worker retention on large machines so a script of many
+/// non-streamed queries cannot exhaust RAM before landing).
+#[cfg(not(target_arch = "wasm32"))]
+fn sql_prepare_budget() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = SQL_PREPARE_BUDGET.with(std::cell::Cell::get) {
+        return limit;
+    }
+    rustgis_data::memory::planned(64 << 20, 1 << 30, 1)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// Runs prepared `layer.addSql` steps sequentially on a worker thread inside a worker-local
-/// password scope, checking Cancel between steps, stopping after the first failing query, and
-/// advancing progress when multiple queries are queued (#4846).
+/// password scope, checking Cancel between steps, stopping after the first failing query,
+/// refusing once already-prepared materialized datasets reach [`sql_prepare_budget`], and
+/// advancing progress when multiple queries are queued (#4846, #5201).
 pub(crate) fn prepare_sql_steps(
     specs: Vec<(usize, super::layer::SqlSpec)>,
+) -> std::collections::VecDeque<(usize, super::layer::PreparedSql)> {
+    prepare_sql_steps_with(specs, super::layer::run_sql_spec)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn prepare_sql_steps_with(
+    specs: Vec<(usize, super::layer::SqlSpec)>,
+    mut run_spec: impl FnMut(super::layer::SqlSpec) -> super::layer::PreparedSql,
 ) -> std::collections::VecDeque<(usize, super::layer::PreparedSql)> {
     rustgis_data::source::duckdb::with_local_passwords(|| {
         let total = if specs.len() > 1 { specs.len() } else { 0 };
         rustgis_data::progress::begin(total);
+        let budget = sql_prepare_budget();
+        let mut held_bytes = 0usize;
         let mut done = std::collections::VecDeque::with_capacity(specs.len());
         for (idx, spec) in specs {
             if rustgis_data::progress::check().is_err() {
                 break;
             }
-            let prepared = super::layer::run_sql_spec(spec);
+            if held_bytes > 0 && held_bytes >= budget {
+                let err = rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
+                    "queued SQL queries have already materialized {} MiB, reaching the {} MiB preparation limit; use \"stream\": true or filter the query first",
+                    super::exports::mib(held_bytes),
+                    super::exports::mib(budget),
+                ));
+                done.push_back((idx, super::layer::PreparedSql::refused(spec, err)));
+                break;
+            }
+            let prepared = run_spec(spec);
             let failed = prepared.is_err();
+            held_bytes = held_bytes.saturating_add(prepared.materialized_bytes());
             done.push_back((idx, prepared));
             if failed {
                 break;
