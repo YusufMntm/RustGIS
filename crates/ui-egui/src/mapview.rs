@@ -11173,8 +11173,9 @@ mod tests {
         held: std::sync::Mutex<bool>,
         freed: std::sync::Condvar,
         fails: std::sync::atomic::AtomicBool,
-        /// The reads of a view started, and the times the whole file was drawn.
+        /// The reads of a view started, finished, and the times the whole file was drawn.
         reads: std::sync::atomic::AtomicUsize,
+        finished: std::sync::atomic::AtomicUsize,
         drawn: std::sync::atomic::AtomicUsize,
     }
 
@@ -11185,6 +11186,9 @@ mod tests {
         }
         fn reads(&self) -> usize {
             self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn finished(&self) -> usize {
+            self.finished.load(std::sync::atomic::Ordering::SeqCst)
         }
         fn drawn(&self) -> usize {
             self.drawn.load(std::sync::atomic::Ordering::SeqCst)
@@ -11219,9 +11223,12 @@ mod tests {
             let held = self.state.held.lock().unwrap();
             drop(self.state.freed.wait_while(held, |held| *held).unwrap());
             if self.state.fails.load(std::sync::atomic::Ordering::SeqCst) {
+                self.state.finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 return Err(rustgis_engine::data::DataError::Format("the server went away".into()));
             }
-            Ok(self.batch(self.rows.clone()))
+            let batch = self.batch(self.rows.clone());
+            self.state.finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(batch)
         }
         fn streams_chunks(&self) -> bool {
             self.whole
@@ -11568,12 +11575,13 @@ mod tests {
         assert!(reading(&app) && !app.map.drawing(), "drawn stale frame while read still pending");
         assert!(!crate::relayshot::map_drawn(&app), "not settled after STREAM_WAIT_S while read is pending");
 
-        // Once the read finishes on its background thread (`generation()` bumps), `settled` stays
-        // false until the UI installs and draws the rows.
+        // Once this read finishes on its background thread (`state.finished()` and `generation()`
+        // both advance), `settled` stays false until the UI installs and draws the rows.
+        let finished_before = state.finished();
         let shown_sources = app.map.key.expect("frame key").sources;
         state.hold(false);
         let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while rustgis_engine::map::source::generation() == shown_sources {
+        while state.finished() == finished_before || rustgis_engine::map::source::generation() == shown_sources {
             assert!(std::time::Instant::now() < end, "background read never finished");
             std::thread::yield_now();
         }
