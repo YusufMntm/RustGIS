@@ -7518,6 +7518,27 @@ pub(crate) struct SqlSpec {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl SqlSpec {
+    /// Whether this query explicitly asked to stream in place (`"stream": true`, #5201).
+    pub(crate) fn asks_stream(&self) -> bool {
+        self.stream == Some(true)
+    }
+
+    /// Copies the query identity fields needed to build a [`PreparedSql::refused`] after running
+    /// `self`, without retaining any database password (#5201).
+    pub(crate) fn for_refusal(&self) -> Self {
+        Self {
+            sql: self.sql.clone(),
+            database: self.database.clone(),
+            password: None,
+            crs: self.crs.clone(),
+            name: String::new(),
+            stream: self.stream,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 type MaterializedDataset = rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)>;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -7557,8 +7578,8 @@ impl PreparedSql {
         self.result.is_err()
     }
 
-    /// A prepared step that failed or was refused before DuckDB produced output (for example,
-    /// when earlier queued steps already reached the materialization memory budget, #5201).
+    /// A prepared step that failed or was refused (for example, when queued steps exceed the
+    /// materialization memory budget, #5201).
     pub(crate) fn refused(spec: SqlSpec, err: String) -> Self {
         let full = spec.database.as_ref().map(|d| d.label());
         Self {

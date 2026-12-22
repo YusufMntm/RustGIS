@@ -934,8 +934,10 @@ fn add_sql_worker_open_error_does_not_materialize_at_landing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Queued `layer.addSql` preparation bounds peak memory across steps: once already-prepared
-/// non-streamed datasets reach the preparation budget, the next step is refused with
+/// Queued `layer.addSql` preparation bounds peak memory across steps: the check runs before each
+/// step so the first step and the step that crosses the budget are still kept in full (admitted
+/// materialized data can reach the budget plus one step), and once already-prepared non-streamed
+/// datasets reach the preparation budget, the next non-streamed step is refused with
 /// `MemoryBudgetExceeded` (naming `"stream": true` and filtering) instead of accumulating uncapped
 /// datasets or falling back to window-thread materialization. Steps that fit within the budget, or
 /// streamed steps, all prepare ahead and land cleanly (#5201).
@@ -1091,6 +1093,165 @@ fn add_sql_prepare_steps_refuses_past_materialization_budget() {
         assert!(err.contains("\"stream\": true") && err.contains("filter"), "{err}");
         assert!(s_live.map().layers.is_empty());
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Shared fixture for queued `layer.addSql` preparation budget tests: writes a 1-point GeoParquet
+/// file and returns `(temp_dir, output, one_materialized_bytes)` (#5201).
+fn make_sql_budget_fixture(tag: &str) -> (std::path::PathBuf, rustgis_data::source::duckdb::Output, usize) {
+    use rustgis_data::source::{Family, duckdb, parquet};
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
+
+    let dir = std::env::temp_dir().join(format!("rustgis-add-sql-budget-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let pq = dir.join("pts.parquet");
+    let mut ds = Dataset::new("SqlPts", GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+    ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Attr::Int(1)]);
+    std::fs::write(&pq, parquet::write(&ds).unwrap()).unwrap();
+
+    let output = duckdb::Output {
+        parts: vec![duckdb::Part { path: pq, family: Family::Points, count: 1, zm_dropped: 0 }],
+        skipped: 0,
+        other_family: 0,
+    };
+    let probe_params = json!({"sql": SAMPLE_SQL, "name": "Probe", "stream": false});
+    let probe =
+        crate::cmd::layer::finish_sql_spec_for_test(crate::cmd::layer::sql_spec_from_params(&probe_params).unwrap(), output.clone());
+    let one_bytes = probe.materialized_bytes();
+    assert!(one_bytes > 0, "non-empty materialized dataset must report nonzero held_bytes");
+    (dir, output, one_bytes)
+}
+
+/// A `"stream": true` step queued after a budget-reaching non-streamed step still prepares ahead
+/// and lands streamed, while any later non-streamed step is still refused before running (#5201).
+#[test]
+fn add_sql_prepare_steps_allows_streamed_step_after_budget_reached() {
+    use rustgis_data::error::ErrorCode;
+
+    let (dir, output, one_bytes) = make_sql_budget_fixture("stream-after-cap");
+    let p1 = json!({"sql": SAMPLE_SQL, "name": "Q1", "stream": false});
+    let s2 = json!({"sql": SAMPLE_SQL, "name": "S2", "stream": true});
+    let s3 = json!({"sql": SAMPLE_SQL, "name": "S3", "stream": true});
+    let p4 = json!({"sql": SAMPLE_SQL, "name": "Q4", "stream": false});
+    let make_specs = |params: &[&serde_json::Value]| -> Vec<(usize, crate::cmd::layer::SqlSpec)> {
+        params.iter().enumerate().map(|(i, p)| (i + 2, crate::cmd::layer::sql_spec_from_params(p).unwrap())).collect()
+    };
+
+    // 1. Non-streamed step reaches budget; following `"stream": true` steps still prepare and land.
+    let mut ran_count = 0usize;
+    let prepared = crate::cmd::workflows::with_sql_prepare_budget(one_bytes, || {
+        crate::cmd::workflows::prepare_sql_steps_with(make_specs(&[&p1, &s2, &s3]), |spec| {
+            ran_count += 1;
+            crate::cmd::layer::finish_sql_spec_for_test(spec, output.clone())
+        })
+    });
+    assert_eq!(ran_count, 3, "streamed steps after a budget-reaching step must still run");
+    assert_eq!(prepared.len(), 3);
+    assert!(!prepared[0].1.is_err());
+    assert_eq!(prepared[0].1.materialized_count(), 1);
+    let q1_key = prepared[0].1.materialized_allocation_key(0).expect("Q1 materialized");
+    assert!(!prepared[1].1.is_err());
+    assert_eq!(prepared[1].1.materialized_count(), 0);
+    assert!(!prepared[2].1.is_err());
+    assert_eq!(prepared[2].1.materialized_count(), 0);
+
+    let script =
+        format!("layer.template {{\"template\":\"points\",\"name\":\"Seed\"}}\nlayer.addSql {p1}\nlayer.addSql {s2}\nlayer.addSql {s3}");
+    let mut s = Session::new(Project::default());
+    crate::cmd::reads::taking(&mut s, "script.run", crate::cmd::gp::RanAheads::from_sql_steps(prepared), |s| {
+        s.run("script.run", &json!({"script": script}))
+    })
+    .unwrap();
+    let q1 = s.map().layer_by_name("Q1").expect("Q1 landed");
+    assert!(!q1.is_streamed());
+    assert!(q1.dataset.features.allocation_key().ptr_eq(&q1_key));
+    assert!(s.map().layer_by_name("S2").expect("S2 landed").is_streamed());
+    assert!(s.map().layer_by_name("S3").expect("S3 landed").is_streamed());
+
+    // 2. A non-streamed step after that streamed step is still refused before running.
+    let mut ran_mixed = 0usize;
+    let prepared_mixed = crate::cmd::workflows::with_sql_prepare_budget(one_bytes, || {
+        crate::cmd::workflows::prepare_sql_steps_with(make_specs(&[&p1, &s2, &p4]), |spec| {
+            ran_mixed += 1;
+            crate::cmd::layer::finish_sql_spec_for_test(spec, output.clone())
+        })
+    });
+    assert_eq!(ran_mixed, 2, "streamed S2 runs, then non-streamed Q4 is refused before running");
+    assert_eq!(prepared_mixed.len(), 3);
+    assert!(!prepared_mixed[0].1.is_err());
+    assert!(!prepared_mixed[1].1.is_err());
+    assert!(prepared_mixed[2].1.is_err());
+    let mixed_script =
+        format!("layer.template {{\"template\":\"points\",\"name\":\"Seed\"}}\nlayer.addSql {p1}\nlayer.addSql {s2}\nlayer.addSql {p4}");
+    let mut s_mixed = Session::new(Project::default());
+    let err = crate::cmd::reads::taking(&mut s_mixed, "script.run", crate::cmd::gp::RanAheads::from_sql_steps(prepared_mixed), |s| {
+        s.run("script.run", &json!({"script": mixed_script}))
+    })
+    .unwrap_err();
+    assert_eq!(ErrorCode::from_message(&err), Some(ErrorCode::MemoryBudgetExceeded), "{err}");
+    assert!(s_mixed.map().layers.is_empty(), "refused script must roll back cleanly");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `"stream": true` step queued after the budget is reached that materializes anyway (for
+/// example, an Engineering CRS source where `streams_source` disables streaming) and pushes the
+/// total past the budget is refused with `MemoryBudgetExceeded`, drops its materialized dataset,
+/// and stops later steps from running (#5201).
+#[test]
+fn add_sql_prepare_steps_refuses_streamed_step_that_still_materializes_past_budget() {
+    use rustgis_data::error::ErrorCode;
+
+    let (dir, output, one_bytes) = make_sql_budget_fixture("stream-forced-mat");
+    let p1 = json!({"sql": SAMPLE_SQL, "name": "Q1", "stream": false});
+    let s2 = json!({"sql": SAMPLE_SQL, "name": "EngS2", "stream": true});
+    let s2_forced_mat = json!({"sql": SAMPLE_SQL, "name": "EngS2", "stream": false});
+    let s3 = json!({"sql": SAMPLE_SQL, "name": "S3", "stream": true});
+    let make_specs = |params: &[&serde_json::Value]| -> Vec<(usize, crate::cmd::layer::SqlSpec)> {
+        params.iter().enumerate().map(|(i, p)| (i + 2, crate::cmd::layer::sql_spec_from_params(p).unwrap())).collect()
+    };
+
+    let mut ran_count = 0usize;
+    let mut forced_key = None;
+    let prepared = crate::cmd::workflows::with_sql_prepare_budget(one_bytes, || {
+        crate::cmd::workflows::prepare_sql_steps_with(make_specs(&[&p1, &s2, &s3]), |spec| {
+            ran_count += 1;
+            if ran_count == 2 {
+                // Simulate a `"stream": true` step whose source still materializes anyway.
+                let forced = crate::cmd::layer::finish_sql_spec_for_test(
+                    crate::cmd::layer::sql_spec_from_params(&s2_forced_mat).unwrap(),
+                    output.clone(),
+                );
+                forced_key = forced.materialized_allocation_key(0);
+                forced
+            } else {
+                crate::cmd::layer::finish_sql_spec_for_test(spec, output.clone())
+            }
+        })
+    });
+    assert_eq!(ran_count, 2, "Q1 and EngS2 run; S3 after the refusal must not run");
+    assert_eq!(prepared.len(), 2, "Q1 plus refused EngS2; S3 skipped");
+    assert!(!prepared[0].1.is_err());
+    assert!(prepared[1].1.is_err(), "streamed step that materialized past the budget must be refused");
+    assert_eq!(prepared[1].1.materialized_count(), 0, "refused step must drop its materialized parts");
+    assert!(
+        forced_key.expect("simulated step produced materialized data").upgrade().is_none(),
+        "refused step must drop and free its materialized dataset"
+    );
+
+    let script =
+        format!("layer.template {{\"template\":\"points\",\"name\":\"Seed\"}}\nlayer.addSql {p1}\nlayer.addSql {s2}\nlayer.addSql {s3}");
+    let mut s = Session::new(Project::default());
+    let err = crate::cmd::reads::taking(&mut s, "script.run", crate::cmd::gp::RanAheads::from_sql_steps(prepared), |s| {
+        s.run("script.run", &json!({"script": script}))
+    })
+    .unwrap_err();
+    assert_eq!(ErrorCode::from_message(&err), Some(ErrorCode::MemoryBudgetExceeded), "{err}");
+    assert!(err.contains("\"stream\": true") && err.contains("filter"), "{err}");
+    assert!(s.map().layers.is_empty(), "refused script must roll back cleanly");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

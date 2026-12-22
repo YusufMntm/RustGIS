@@ -2044,6 +2044,12 @@ pub(crate) fn with_sql_prepare_budget<T>(limit: usize, f: impl FnOnce() -> T) ->
 /// Memory budget for materialized non-streamed `layer.addSql` datasets held simultaneously while
 /// preparing queued script or task SQL steps off the window thread (#5201).
 ///
+/// The check runs before each step without pre-estimating query output size, so the first step is
+/// never capped and the step that crosses the budget is still kept in full: admitted materialized
+/// data can reach the budget plus one step. Steps asking for `"stream": true` still run after the
+/// budget is reached, but are refused and dropped if they materialize anyway (for example, a local
+/// Engineering CRS source) and push the total past the budget.
+///
 /// Uses a 64 MiB floor (enough for typical small multi-query scripts even under memory pressure)
 /// and a 1 GiB ceiling (bounding queued worker retention on large machines so a script of many
 /// non-streamed queries cannot exhaust RAM before landing).
@@ -2058,9 +2064,15 @@ fn sql_prepare_budget() -> usize {
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Runs prepared `layer.addSql` steps sequentially on a worker thread inside a worker-local
-/// password scope, checking Cancel between steps, stopping after the first failing query,
-/// refusing once already-prepared materialized datasets reach [`sql_prepare_budget`], and
+/// password scope, checking Cancel between steps, stopping after the first failing query, and
 /// advancing progress when multiple queries are queued (#4846, #5201).
+///
+/// Before each step, once already-prepared materialized datasets reach [`sql_prepare_budget`] (so
+/// the first step and the step that crosses the budget are still kept in full, up to the budget
+/// plus one step), non-streamed steps are refused with `MemoryBudgetExceeded`. Steps asking for
+/// `"stream": true` still run and land if they stream; if one materializes anyway (for example,
+/// an Engineering CRS source) and pushes the total past the budget, its materialized data is
+/// dropped and that step is refused.
 pub(crate) fn prepare_sql_steps(
     specs: Vec<(usize, super::layer::SqlSpec)>,
 ) -> std::collections::VecDeque<(usize, super::layer::PreparedSql)> {
@@ -2076,24 +2088,37 @@ pub(crate) fn prepare_sql_steps_with(
         let total = if specs.len() > 1 { specs.len() } else { 0 };
         rustgis_data::progress::begin(total);
         let budget = sql_prepare_budget();
+        let budget_error = |bytes: usize| {
+            rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
+                "queued SQL queries have already materialized {} MiB, at or past the {} MiB preparation limit (the query that crosses it is still kept); use \"stream\": true or filter the query first",
+                super::exports::mib(bytes),
+                super::exports::mib(budget),
+            ))
+        };
         let mut held_bytes = 0usize;
         let mut done = std::collections::VecDeque::with_capacity(specs.len());
         for (idx, spec) in specs {
             if rustgis_data::progress::check().is_err() {
                 break;
             }
-            if held_bytes > 0 && held_bytes >= budget {
-                let err = rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
-                    "queued SQL queries have already materialized {} MiB, reaching the {} MiB preparation limit; use \"stream\": true or filter the query first",
-                    super::exports::mib(held_bytes),
-                    super::exports::mib(budget),
-                ));
-                done.push_back((idx, super::layer::PreparedSql::refused(spec, err)));
+            let budget_reached = held_bytes > 0 && held_bytes >= budget;
+            if budget_reached && !spec.asks_stream() {
+                done.push_back((idx, super::layer::PreparedSql::refused(spec, budget_error(held_bytes))));
                 break;
             }
+            let refusal_spec = budget_reached.then(|| spec.for_refusal());
             let prepared = run_spec(spec);
             let failed = prepared.is_err();
-            held_bytes = held_bytes.saturating_add(prepared.materialized_bytes());
+            let added = prepared.materialized_bytes();
+            held_bytes = held_bytes.saturating_add(added);
+            if let Some(refusal_spec) = refusal_spec
+                && added > 0
+                && held_bytes > budget
+            {
+                drop(prepared);
+                done.push_back((idx, super::layer::PreparedSql::refused(refusal_spec, budget_error(held_bytes))));
+                break;
+            }
             done.push_back((idx, prepared));
             if failed {
                 break;
