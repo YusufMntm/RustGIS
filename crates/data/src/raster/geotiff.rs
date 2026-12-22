@@ -2279,6 +2279,19 @@ pub fn stored_at(path: &std::path::Path) -> Option<Stored> {
     stored_as(std::io::BufReader::new(crate::provenance::open(path).ok()?))
 }
 
+/// Uncompressed pixel bytes of the TIFF's first image (`width × height × bands × sample_bytes`,
+/// at least 4 bytes per sample because RustGIS holds each decoded band as `f32`), read from the
+/// header alone without decoding pixels; `None` when the header can't be read.
+pub fn decoded_bytes<R: Read + Seek>(input: R) -> Option<u64> {
+    let mut l = Limits::default();
+    l.ifd_value_size = 1 << 20;
+    let mut dec = Decoder::new(reader(input).ok()?).ok()?.with_limits(l);
+    let (w, h) = dec.dimensions().ok()?;
+    let bands = samples(&mut dec) as u64;
+    let per_sample = sample_bytes(&mut dec).max(std::mem::size_of::<f32>()) as u64;
+    Some(u64::from(w).saturating_mul(u64::from(h)).saturating_mul(bands).saturating_mul(per_sample))
+}
+
 /// [`read`] from a file, decoding its strips or tiles on several threads.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_file(path: &std::path::Path, name: &str) -> Result<Raster> {

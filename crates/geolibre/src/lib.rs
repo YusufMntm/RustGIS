@@ -2150,7 +2150,10 @@ fn load(
     match ext.as_str() {
         "tif" | "tiff" | "asc" => match rustgis_data::raster::read_bytes(file_name, bytes) {
             Ok(grey) => {
-                let bytes = if ext == "asc" { bytes.to_vec() } else { colours_split(&grey, bytes, layer_name, messages, losses) };
+                // `bytes` always covers the whole `file` for raster extensions (never BOM-stripped),
+                // so moving `file` avoids duplicating unchanged encoded buffers.
+                let raw = std::mem::take(file);
+                let bytes = if ext == "asc" { raw } else { colours_split(&grey, raw, layer_name, messages, losses) };
                 Some(OutputLayer::Raster { name: layer_name.to_string(), file_name: file_name.to_string(), bytes })
             }
             Err(e) => {
@@ -2397,13 +2400,13 @@ fn hold_in_lonlat_in_place(ds: &mut Dataset) -> rustgis_data::Result<()> {
 /// any other as the tool wrote it. `grey` is the file as read.
 fn colours_split(
     grey: &rustgis_data::raster::Raster,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     layer_name: &str,
     messages: &mut Vec<String>,
     losses: &mut Vec<LossMessage>,
 ) -> Vec<u8> {
     use rustgis_data::raster::geotiff;
-    match geotiff::unpack_rgba(grey, bytes).and_then(|r| r.map(|r| geotiff::write_all(&r)).transpose()) {
+    match geotiff::unpack_rgba(grey, &bytes).and_then(|r| r.map(|r| geotiff::write_all(&r)).transpose()) {
         Ok(Some(rgba)) => {
             messages.push(format!(
                 "{layer_name}: its one band of packed colours (alpha, blue, green and red bytes) was split into red, green and blue bands, see-through where alpha is 0 or the pixel is no-data"
@@ -2418,19 +2421,19 @@ fn colours_split(
             }
             rgba
         }
-        Ok(None) => bytes.to_vec(),
+        Ok(None) => bytes,
         // Undecided: the band may not be colour at all, so no loss is claimed.
         Err(rustgis_data::DataError::Unsupported(why)) => {
             messages.push(format!(
                 "{layer_name}: its one band couldn't be checked for packed colours ({why}): it is kept as written; if it holds packed colours, their red byte is lost"
             ));
-            bytes.to_vec()
+            bytes
         }
         Err(e) => {
             messages.push(format!(
                 "{layer_name}: its one band of packed colours couldn't be split into red, green and blue bands ({e}): it is kept as one band of 32-bit floats, which lose the red byte"
             ));
-            bytes.to_vec()
+            bytes
         }
     }
 }
@@ -2819,7 +2822,7 @@ fn numeric_text_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 /// Turns a finished run into layers and messages. `files` are the new files in the working
 /// folder (by file name), `lines` what the runner printed (its last line, if JSON, holds the
 /// tool's structured results), `dir` the native working folder if there is one. A file's bytes
-/// may be rewritten in their buffer as they are read ([`load`]).
+/// may be rewritten or moved out of their buffer as they are read ([`load`]).
 pub fn finish(job: &Job, files: &mut [(String, Vec<u8>)], lines: &[String], dir: Option<&Path>) -> ToolResult {
     let mut lines: Vec<&str> = lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
     let outputs = match lines.last().map(|l| serde_json::from_str::<Value>(l)) {
@@ -2952,7 +2955,7 @@ fn run(spec: &ToolSpec, inputs: &dyn Inputs, params: &Value) -> Result<ToolResul
     let job = prepare(spec, inputs, params)?;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        native::run(&job).map_err(|e| format!("{}: {e}", spec.name))
+        native::run(&job).map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, spec.name))
     }
     #[cfg(target_arch = "wasm32")]
     {
