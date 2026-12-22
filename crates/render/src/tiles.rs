@@ -2552,6 +2552,7 @@ pub(crate) mod tests {
                 assert!(std::time::Instant::now() < end, "the style was never read");
                 std::thread::yield_now();
             }
+            assert!(matches!(super::style_view(t), Ok(Some(_))), "the style must be read before its labels are judged");
             super::draws_labels(t)
         };
         let missing_source = style(

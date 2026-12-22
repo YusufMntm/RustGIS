@@ -6570,7 +6570,7 @@ fn take_lock(app: &mut RustGisApp, key: Key, drawn: &rustgis_engine::map::Map, c
 /// while it holds, or an archive or style read at last after a failed read (one still loading is
 /// named at once). A layer is told by its runtime identity (`TileLayer::instance_id`), so two of
 /// one name are named apart, while renaming it or stepping its dated URL with the time slider does
-/// not name it again. State is kept per map (`Map::instance_id`, pruned to live maps), so
+/// not name it again. State is kept per map (`Map::instance_id`, pruned to live locked maps), so
 /// switching to another map and back while the lock holds does not name its layers again. Looked
 /// for again when the revision or the frame shown changes (a style read, tiles drawn, the camera
 /// moved), not each paint; forgotten for that map when its lock goes, so the next lock names them
@@ -6583,21 +6583,18 @@ fn say_locked_tile_labels(app: &mut RustGisApp) {
 
 fn say_locked_tile_labels_for(app: &mut RustGisApp, map_index: usize, frame: LockTilesFrame) {
     use rustgis_engine::data::loss::{LossCode, Note};
+    if !app.map.lock_tiles.is_empty() {
+        app.map.lock_tiles.retain(|id, _| app.session.project.maps.iter().any(|m| m.instance_id() == *id && m.label_lock.is_some()));
+    }
     let Some(map) = app.session.project.maps.get(map_index) else { return };
     let map_id = map.instance_id();
     if map.label_lock.is_none() {
-        app.map.lock_tiles.remove(&map_id);
-        if !app.map.lock_tiles.is_empty() {
-            app.map.lock_tiles.retain(|id, _| app.session.project.maps.iter().any(|m| m.instance_id() == *id));
-        }
         return;
     }
     let seen = (app.session.revision, frame);
     if app.map.lock_tiles.get(&map_id).is_some_and(|s| s.seen == Some(seen)) {
         return;
     }
-    app.map.lock_tiles.retain(|id, _| app.session.project.maps.iter().any(|m| m.instance_id() == *id));
-    let Some(map) = app.session.project.maps.get(map_index) else { return };
     let entry = app.map.lock_tiles.entry(map_id).or_default();
     entry.seen = Some(seen);
     let new: Vec<(u64, String)> = labelled_tile_layers(map).into_iter().filter(|(id, _)| !entry.said.contains(id)).collect();
@@ -10401,6 +10398,19 @@ mod tests {
             2,
             "returning to the first map under the same lock must not name its tile layers again"
         );
+        // Unlocking an inactive map while another map paints clears its notice state, so a later
+        // lock on it names its tile layers again.
+        app.run("map.activate", json!({"name": "Second"})).expect("activate the second map");
+        app.session.map_mut().label_lock = None;
+        let Some(m) = app.session.project.maps.get_mut(first) else { panic!("the first map") };
+        m.label_lock = None;
+        say_locked_tile_labels(&mut app);
+        let Some(m) = app.session.project.maps.get_mut(first) else { panic!("the first map") };
+        m.label_lock = Some(Vec::new());
+        app.run("map.activate", json!({"name": name})).expect("activate the first map for new lock");
+        say_locked_tile_labels(&mut app);
+        let said = said_with(&app, mark, LossCode::DroppedLockedTileLabel);
+        assert!(said.len() == 3 && said[2].contains("Places"), "a new lock after unlocking while inactive names again: {said:?}");
     }
 
     /// #5115 (9b): renaming a tile layer or changing its URL (as the time slider does) while the
