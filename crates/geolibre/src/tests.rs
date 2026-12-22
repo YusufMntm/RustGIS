@@ -2016,7 +2016,7 @@ fn what_reading_a_split_colour_output_left_out_keeps_its_code() {
     grey.lost.push(Note::loss(LossCode::ChangedRounded, "values were rounded"));
     grey.lost.push(Note::plain("a table was left out"));
     let (mut messages, mut losses) = (Vec::new(), Vec::new());
-    colours_split(&grey, tiff, "Sharpened", &mut messages, &mut losses);
+    colours_split(&grey, tiff, "Sharpened", &mut messages, &mut losses, None);
     assert_eq!(losses, [LossMessage { code: LossCode::ChangedRounded, text: "Sharpened: values were rounded".into() }]);
     assert!(messages.iter().any(|m| m == "Sharpened: a table was left out"), "{messages:?}");
     assert!(!messages.iter().any(|m| m.contains("rounded")), "{messages:?}");
@@ -2109,6 +2109,23 @@ fn unchanged_raster_outputs_move_without_copying() {
         packed_result.messages.iter().any(|m| m.starts_with("Slope: its one band of packed colours") && m.contains("split")),
         "{:?}",
         packed_result.messages
+    );
+
+    // Budgeted split: when remaining budget is below the 20-byte/pixel split peak (80 bytes for
+    // 2x2), packed-colour splitting is skipped and the original buffer is moved with a notice.
+    let tight = u32_tiff([0xFF0A_141E, 0xFF00_0001, 0, 0xFFFF_FFFF], None, false);
+    let tight_expected = tight.clone();
+    let tight_ptr = tight.as_ptr();
+    let mut tight_files = vec![("output.tif".into(), tight)];
+    let tight_result = finish_within(&job, &mut tight_files, &[], None, Some(79));
+    let Output::Layers(tight_layers) = tight_result.output else { panic!("layers") };
+    let [OutputLayer::Raster { bytes: tight_bytes, .. }] = tight_layers.as_slice() else { panic!("one raster: {tight_layers:?}") };
+    assert_eq!(tight_bytes, &tight_expected);
+    assert_eq!(tight_bytes.as_ptr(), tight_ptr, "budget-capped fallback should still move without copying");
+    assert!(
+        tight_result.messages.iter().any(|m| m.contains("couldn't be split") && m.contains("too many to hold as four bands")),
+        "{:?}",
+        tight_result.messages
     );
 }
 

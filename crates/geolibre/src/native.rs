@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use rustgis_analysis::ToolResult;
 
-use crate::{Job, finish, runner};
+use crate::{Job, finish_within, runner};
 
 /// A scratch folder for one run, removed afterwards. It holds copies of the user's layers, so on
 /// Unix it and the files staged in it are private to the user (`0700`, `0600`) whatever the
@@ -66,8 +66,9 @@ impl Drop for Scratch {
 /// or mostly held.
 const OUTPUT_BUDGET_FLOOR: usize = 256 << 20;
 /// Most aggregate bytes planned for one native GeoLibre run's outputs, however much memory the
-/// computer has: 4 GiB, matching `raster::SAMPLES_CEILING` (1 billion `f32` samples) and
-/// `memory::undo_history`, so a run returning many large rasters cannot grow unboundedly.
+/// computer has: 4 GiB, matching `memory::undo_history` (just above `raster::SAMPLES_CEILING`'s
+/// 1 billion `f32` samples, about 3.7 GiB), so a run returning many large rasters cannot grow
+/// unboundedly.
 const OUTPUT_BUDGET_CEILING: u64 = 4 << 30;
 
 /// Aggregate byte budget for reading a native GeoLibre run's output files into memory, or what
@@ -88,17 +89,21 @@ thread_local! {
 }
 
 /// Bytes this output file is planned to take in memory once loaded: its encoded file length plus,
-/// for GeoTIFFs whose header reads cleanly, its decoded pixel bytes
-/// (`width × height × bands × max(sample_bytes, 4)`), since `gp.rs` holds both the decoded
-/// `Raster` and the encoded bytes in `RasterLayer::from_bytes`. Other formats budget their encoded
-/// size because their decoded size isn't cheaply available from a header.
+/// for GeoTIFFs and ASCII grids whose header reads cleanly, their decoded pixel bytes
+/// (`width × height × bands × max(sample_bytes, 4)` for GeoTIFFs; `ncols × nrows × 4` for ASCII
+/// grids), since `gp.rs` holds both the decoded `Raster` and the encoded bytes in
+/// `RasterLayer::from_bytes`. Other formats (such as GeoJSON, CSV, shapefiles and GeoParquet)
+/// budget their encoded size only because their decoded size isn't cheaply available from a
+/// header.
 fn planned_file_bytes(path: &Path, name: &str, encoded: u64) -> u64 {
-    let is_tiff = Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"));
-    let decoded = if is_tiff {
+    let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("");
+    let decoded = if ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff") {
         std::fs::File::open(path)
             .ok()
             .and_then(|file| rustgis_data::raster::geotiff::decoded_bytes(std::io::BufReader::new(file)))
             .unwrap_or(0)
+    } else if ext.eq_ignore_ascii_case("asc") {
+        std::fs::File::open(path).ok().and_then(rustgis_data::raster::ascii::decoded_bytes).unwrap_or(0)
     } else {
         0
     };
@@ -118,30 +123,33 @@ fn budget_exceeded(files: usize, total: u64, limit: u64) -> String {
     ))
 }
 
-/// The files in `dir` that aren't staged inputs, by file name, budgeted before reading.
-fn new_files(dir: &Path, job: &Job) -> Result<Vec<(String, Vec<u8>)>, String> {
+/// The files in `dir` that aren't staged inputs, by file name, budgeted before reading, together
+/// with the remaining byte budget for any post-read expansion (such as packed-colour splitting).
+fn new_files(dir: &Path, job: &Job) -> Result<(Vec<(String, Vec<u8>)>, u64), String> {
     read_new_files(dir, job, |p| std::fs::read(p))
 }
 
 /// Stats every new file in `dir` (excluding staged inputs) and checks their aggregate planned
-/// memory against [`output_budget`] before reading any file body into memory.
+/// memory against [`output_budget`] before reading any file body into memory. Returns the read
+/// files and the remaining byte budget.
 fn read_new_files(
     dir: &Path,
     job: &Job,
     mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
-) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return Ok(Vec::new()) };
+) -> Result<(Vec<(String, Vec<u8>)>, u64), String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("can't list tool outputs: {e}"))?;
     let mut candidates = Vec::new();
     let mut total = 0u64;
-    for entry in rd.filter_map(|e| e.ok()) {
+    for entry in rd {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
-        let path = entry.path();
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
-        if !meta.is_file() {
-            continue;
-        }
+        let entry = entry.map_err(|e| format!("can't list tool outputs: {e}"))?;
         let name = entry.file_name().to_string_lossy().to_string();
         if job.files.iter().any(|(f, _)| *f == name) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::metadata(&path).map_err(|e| format!("can't inspect output {name}: {e}"))?;
+        if !meta.is_file() {
             continue;
         }
         total = total.saturating_add(planned_file_bytes(&path, &name, meta.len()));
@@ -154,11 +162,10 @@ fn read_new_files(
     let mut out = Vec::with_capacity(candidates.len());
     for (path, name) in candidates {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
-        if let Ok(bytes) = read(&path) {
-            out.push((name, bytes));
-        }
+        let bytes = read(&path).map_err(|e| format!("can't read output {name}: {e}"))?;
+        out.push((name, bytes));
     }
-    Ok(out)
+    Ok((out, limit.saturating_sub(total)))
 }
 
 pub(crate) fn run(job: &Job) -> Result<ToolResult, String> {
@@ -174,8 +181,8 @@ pub(crate) fn run_pinned(job: &Job, pin: &runner::ResolvedRunner, live: &dyn Fn(
         scratch.stage(name, bytes)?;
     }
     let lines = runner::run_pinned(pin, &job.tool, &job.argv(&scratch.0.display().to_string()), &scratch.0, live)?;
-    let mut files = new_files(&scratch.0, job)?;
-    let mut result = finish(job, &mut files, &lines, Some(&scratch.0));
+    let (mut files, remaining) = new_files(&scratch.0, job)?;
+    let mut result = finish_within(job, &mut files, &lines, Some(&scratch.0), Some(remaining));
     // A runner older than the one this RustGIS was built for, said on its first run (#4076):
     // first, so the run's own last message (what `gp.batch` takes as an item's error) stays last.
     if let Some(note) = pin.older_once() {
@@ -326,7 +333,7 @@ mod tests {
         // Under budget (exactly at planned_total): all 3 outputs are read and returned, and the
         // staged input is excluded.
         let mut ok_reads = 0usize;
-        let mut got = with_output_budget(planned_total, || {
+        let (mut got, remaining) = with_output_budget(planned_total, || {
             read_new_files(&scratch.0, &job, |p| {
                 ok_reads += 1;
                 std::fs::read(p)
@@ -334,17 +341,49 @@ mod tests {
         })
         .expect("under budget should succeed");
         assert_eq!(ok_reads, 3);
+        assert_eq!(remaining, 0);
         got.sort_by(|(a, _), (b, _)| a.cmp(b));
         let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["output_comp1.tif", "output_comp2.tif", "output_comp3.tif"]);
         assert!(got.iter().all(|(_, b)| b == &tiff));
 
-        // Non-TIFF outputs budget their encoded size too, and default production budget stays
+        // An unreadable output is reported as an error rather than silently dropped.
+        let read_err = with_output_budget(planned_total, || {
+            read_new_files(&scratch.0, &job, |_| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")))
+        })
+        .unwrap_err();
+        assert!(read_err.contains("can't read output") && read_err.contains("output_comp"), "{read_err}");
+
+        // ASCII grids with valid headers budget their decoded f32 cells (ncols × nrows × 4) as
+        // well as their encoded bytes; files without a readable grid header budget encoded size.
+        let asc_parent = Parent::new("budget-asc");
+        let asc_scratch = Scratch::new_in(asc_parent.path()).expect("a scratch folder");
+        let asc_text = format!("ncols 32\nnrows 32\nxllcorner 0\nyllcorner 0\ncellsize 1\n{}", "0 ".repeat(32 * 32));
+        std::fs::write(asc_scratch.0.join("grid.asc"), &asc_text).expect("write asc");
+        let asc_encoded = asc_text.len() as u64;
+        let asc_decoded = (32 * 32 * std::mem::size_of::<f32>()) as u64;
+        assert!(asc_decoded > asc_encoded, "decoded f32 grid should exceed short-value ASCII text");
+        let asc_planned = asc_encoded + asc_decoded;
+        let mut asc_reads = 0usize;
+        let asc_err = with_output_budget(asc_encoded + 100, || {
+            read_new_files(&asc_scratch.0, &job, |p| {
+                asc_reads += 1;
+                std::fs::read(p)
+            })
+        })
+        .unwrap_err();
+        assert_eq!(asc_reads, 0, "ASCII grid over decoded budget should not be read");
+        assert_eq!(ErrorCode::from_message(&asc_err), Some(ErrorCode::MemoryBudgetExceeded), "{asc_err}");
+        let (asc_ok, asc_rem) = with_output_budget(asc_planned, || new_files(&asc_scratch.0, &job)).expect("fits ASCII budget");
+        assert_eq!(asc_ok.len(), 1);
+        assert_eq!(asc_rem, 0);
+
+        // Non-grid outputs budget their encoded size too, and default production budget stays
         // between its floor and ceiling.
         let plain_parent = Parent::new("budget-plain");
         let plain_scratch = Scratch::new_in(plain_parent.path()).expect("a scratch folder");
-        std::fs::write(plain_scratch.0.join("a.asc"), vec![b'1'; 300]).expect("write a");
-        std::fs::write(plain_scratch.0.join("b.asc"), vec![b'2'; 300]).expect("write b");
+        std::fs::write(plain_scratch.0.join("a.csv"), vec![b'1'; 300]).expect("write a");
+        std::fs::write(plain_scratch.0.join("b.csv"), vec![b'2'; 300]).expect("write b");
         let mut plain_reads = 0usize;
         let plain_err = with_output_budget(500, || {
             read_new_files(&plain_scratch.0, &job, |p| {
@@ -356,8 +395,9 @@ mod tests {
         assert_eq!(plain_reads, 0);
         assert_eq!(ErrorCode::from_message(&plain_err), Some(ErrorCode::MemoryBudgetExceeded), "{plain_err}");
         assert!(plain_err.contains("600 bytes") && plain_err.contains("500 bytes"), "{plain_err}");
-        let plain_ok = with_output_budget(600, || new_files(&plain_scratch.0, &job)).expect("fits encoded budget");
+        let (plain_ok, plain_rem) = with_output_budget(600, || new_files(&plain_scratch.0, &job)).expect("fits encoded budget");
         assert_eq!(plain_ok.len(), 2);
+        assert_eq!(plain_rem, 0);
 
         let default_cap = output_budget();
         assert!((OUTPUT_BUDGET_FLOOR as u64..=OUTPUT_BUDGET_CEILING).contains(&default_cap), "default budget {default_cap} out of range");
