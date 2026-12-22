@@ -2111,13 +2111,14 @@ fn unchanged_raster_outputs_move_without_copying() {
         packed_result.messages
     );
 
-    // Budgeted split: when remaining budget is below the 20-byte/pixel split peak (80 bytes for
-    // 2x2), packed-colour splitting is skipped and the original buffer is moved with a notice.
+    // Budgeted split: when remaining budget is below the 28-byte/pixel rewrite scratch (112 bytes
+    // for 2x2) or cannot fit the encoded RGBA TIFF, splitting is skipped and the original buffer
+    // is moved with a notice.
     let tight = u32_tiff([0xFF0A_141E, 0xFF00_0001, 0, 0xFFFF_FFFF], None, false);
     let tight_expected = tight.clone();
     let tight_ptr = tight.as_ptr();
     let mut tight_files = vec![("output.tif".into(), tight)];
-    let tight_result = finish_within(&job, &mut tight_files, &[], None, Some(79));
+    let tight_result = finish_within(&job, &mut tight_files, &[], None, Some(111));
     let Output::Layers(tight_layers) = tight_result.output else { panic!("layers") };
     let [OutputLayer::Raster { bytes: tight_bytes, .. }] = tight_layers.as_slice() else { panic!("one raster: {tight_layers:?}") };
     assert_eq!(tight_bytes, &tight_expected);
@@ -2127,6 +2128,29 @@ fn unchanged_raster_outputs_move_without_copying() {
         "{:?}",
         tight_result.messages
     );
+
+    // Budget fits unpack + rewrite scratch (112 bytes) but not the encoded RGBA TIFF output:
+    // `write_all_within` refuses and falls back to moving the original buffer.
+    let tight_enc = u32_tiff([0xFF0A_141E, 0xFF00_0001, 0, 0xFFFF_FFFF], None, false);
+    let tight_enc_expected = tight_enc.clone();
+    let tight_enc_ptr = tight_enc.as_ptr();
+    let mut tight_enc_files = vec![("output.tif".into(), tight_enc)];
+    let tight_enc_result = finish_within(&job, &mut tight_enc_files, &[], None, Some(128));
+    let Output::Layers(tight_enc_layers) = tight_enc_result.output else { panic!("layers") };
+    let [OutputLayer::Raster { bytes: tight_enc_bytes, .. }] = tight_enc_layers.as_slice() else {
+        panic!("one raster: {tight_enc_layers:?}")
+    };
+    assert_eq!(tight_enc_bytes, &tight_enc_expected);
+    assert_eq!(tight_enc_bytes.as_ptr(), tight_enc_ptr, "encode-capped fallback should still move without copying");
+    assert!(tight_enc_result.messages.iter().any(|m| m.contains("couldn't be split")), "{:?}", tight_enc_result.messages);
+
+    // Two declared outputs sharing a stem do not revisit an already-moved file slot.
+    let shared_stem_job = Job { outputs: vec![("output.tif".into(), "First".into()), ("output.tiff".into(), "Second".into())], ..job };
+    let mut shared_files = vec![("output.tif".into(), u32_tiff([1, 2, 3, 4], None, false))];
+    let shared_result = finish(&shared_stem_job, &mut shared_files, &[], None);
+    let Output::Layers(shared_layers) = shared_result.output else { panic!("layers") };
+    assert_eq!(shared_layers.len(), 1);
+    assert!(shared_result.messages.is_empty(), "should not emit a decode error from reusing an emptied slot: {:?}", shared_result.messages);
 }
 
 /// A Raster To Vector Polygons run, with its output read back in longitude/latitude.

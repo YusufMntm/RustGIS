@@ -2409,14 +2409,26 @@ fn colours_split(
     losses: &mut Vec<LossMessage>,
     budget_remaining: Option<&mut u64>,
 ) -> Vec<u8> {
+    use rustgis_data::capped::Limit;
     use rustgis_data::raster::geotiff;
+    // Extra peak during `write_all_within` beyond `grey` and `bytes`: four f32 bands (16), four
+    // byte channels (4), interleaved RGBA buffer (4), plus strip compression scratch (4) = 28
+    // bytes/pixel, plus the encoded TIFF capped by `Limit`.
+    const REWRITE_SCRATCH_PER_PIXEL: u64 = 28;
     let old_len = bytes.len() as u64;
     let pixels = u64::from(grey.width).saturating_mul(u64::from(grey.height));
-    let unpacked = match budget_remaining.as_deref() {
-        Some(&remaining) => geotiff::unpack_rgba_budgeted(grey, &bytes, remaining),
-        None => geotiff::unpack_rgba(grey, &bytes),
+    let rewrite = match budget_remaining.as_deref() {
+        Some(&remaining) => geotiff::unpack_rgba_budgeted(grey, &bytes, remaining, REWRITE_SCRATCH_PER_PIXEL).and_then(|r| {
+            r.map(|r| {
+                let scratch = pixels.saturating_mul(REWRITE_SCRATCH_PER_PIXEL);
+                let out_cap = usize::try_from(remaining.saturating_sub(scratch)).unwrap_or(usize::MAX);
+                geotiff::write_all_within(&r, &Limit::new(out_cap))
+            })
+            .transpose()
+        }),
+        None => geotiff::unpack_rgba(grey, &bytes).and_then(|r| r.map(|r| geotiff::write_all(&r)).transpose()),
     };
-    match unpacked.and_then(|r| r.map(|r| geotiff::write_all(&r)).transpose()) {
+    match rewrite {
         Ok(Some(rgba)) => {
             if let Some(remaining) = budget_remaining {
                 // One decoded f32 band and the original encoded bytes were already counted;
@@ -2873,26 +2885,36 @@ pub(crate) fn finish_within(
 
     let mut layers = Vec::new();
     let mut used_names: Vec<String> = Vec::new();
+    let mut used_slots = vec![false; files.len()];
     let mut shortened_names = 0usize;
     for (file, name) in &job.outputs {
-        // A tool may pick its own extension (a shapefile for a vector output).
+        // A tool may pick its own extension (a shapefile for a vector output). Each slot in
+        // `files` is matched at most once so moving its buffer out in `load` never leaves a later
+        // output reading an emptied slot.
         let stem = Path::new(file).file_stem();
-        let found = files.iter().position(|(f, _)| f == file).or_else(|| {
-            files.iter().position(|(f, _)| {
+        let unused = |i: usize| !used_slots.get(i).copied().unwrap_or(false);
+        let found = files.iter().enumerate().position(|(i, (f, _))| unused(i) && f == file).or_else(|| {
+            files.iter().enumerate().position(|(i, (f, _))| {
                 let p = Path::new(f);
-                p.file_stem() == stem && p.extension().is_some_and(|e| e != "dbf" && e != "shx" && e != "prj")
+                unused(i) && p.file_stem() == stem && p.extension().is_some_and(|e| e != "dbf" && e != "shx" && e != "prj")
             })
         });
         let mut found: Vec<(usize, Option<String>)> = found.into_iter().map(|i| (i, None)).collect();
         let mut numbered_files: Vec<(usize, &str, String)> = files
             .iter()
             .enumerate()
-            .filter(|(_, (f, _))| Path::new(f).extension().is_some_and(|e| e != "dbf" && e != "shx" && e != "prj"))
+            .filter(|(i, (f, _))| unused(*i) && Path::new(f).extension().is_some_and(|e| e != "dbf" && e != "shx" && e != "prj"))
             .filter_map(|(i, (f, _))| numbered_output(&job.tool, file, f).map(|(kind, number)| (i, kind, number.to_string())))
             .collect();
         numbered_files.sort_by(|(_, _, a), (_, _, b)| numeric_text_cmp(a, b));
         found.extend(numbered_files.into_iter().map(|(i, kind, number)| (i, Some(format!("{kind}{number}")))));
         for (i, suffix) in found {
+            if let Some(slot) = used_slots.get_mut(i) {
+                if *slot {
+                    continue;
+                }
+                *slot = true;
+            }
             let Some((f, bytes)) = files.get_mut(i) else { continue };
             let (layer_name, was_shortened) = match suffix.as_deref() {
                 None => (name.clone(), false),
