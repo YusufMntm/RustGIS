@@ -123,7 +123,14 @@ impl GlobeDrape {
             let boxes = g.drape_extents(w, h, margin);
             let max_side = ctx.input(|i| i.max_texture_side).clamp(256, 4096) as u32;
             let view = drape_view(map, w, h, drape_ppp, detail, &boxes);
-            let pictures = render::render_globe_drape(map, &view, &boxes, max_side);
+            // Sync streamed sources for the globe on the live map first (while moving, `paint_map`
+            // calls `prepare` before `settling` runs `sync_view`), then draw the flat Web Mercator
+            // drape from a clone that leaves reads alone so switching its projection doesn't reset
+            // the live map's streamed windows (#4370).
+            render::sync_view(map, &view);
+            let mut copy = map.clone();
+            copy.leave_reads();
+            let pictures = render::render_globe_drape(&mut copy, &view, &boxes, max_side);
             if pictures.is_empty() {
                 self.drape = None;
                 return false;
