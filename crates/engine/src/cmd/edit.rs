@@ -2288,9 +2288,8 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         let rels = &mut s.map_mut().editing.relationships;
         let mut kept = Vec::with_capacity(rels.len());
         let mut rels_gone = Vec::new();
-        let mut read_flags = relationships_read.into_iter();
-        for rel in std::mem::take(rels) {
-            if read_flags.next().unwrap_or(false) {
+        for (rel, used) in std::mem::take(rels).into_iter().zip(relationships_read) {
+            if used {
                 rels_gone.push(NoticeText::format(
                     "{name} ({origin} – {destination})",
                     [("name", rel.name.into()), ("origin", rel.origin.into()), ("destination", rel.destination.into())],

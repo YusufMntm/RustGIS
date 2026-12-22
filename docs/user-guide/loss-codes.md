@@ -475,7 +475,7 @@ Something that refers to an item that isn't there, such as a layout element or m
 
 **Where you see it:** opening a project, importing a layout file, or deleting a field (`edit.deleteField`) used as a relationship key.
 
-**What to do:** Correct the file so it holds the item referred to, or add what was left out again.
+**What to do:** Correct the file so it holds the item referred to, or add what was left out again. After deleting a relationship's key field, Undo brings the relationship back; otherwise define it again.
 
 ### `dropped.symbol-layers` { #dropped.symbol-layers }
 
