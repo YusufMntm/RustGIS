@@ -7830,9 +7830,9 @@ pub(crate) struct SqlSpec {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl SqlSpec {
-    /// Whether this query explicitly asked to stream in place (`"stream": true`, #5201).
-    pub(crate) fn asks_stream(&self) -> bool {
-        self.stream == Some(true)
+    /// Whether this query explicitly declined streaming (`"stream": false`, #5201).
+    pub(crate) fn declines_stream(&self) -> bool {
+        self.stream == Some(false)
     }
 
     /// Copies the query identity fields needed to build a [`PreparedSql::refused`] after running
@@ -7915,6 +7915,19 @@ impl PreparedSql {
         })
     }
 
+    /// Drops any materialized datasets and removes fresh DuckDB output files written for this
+    /// prepared step (used when a step is refused after running, #5201).
+    pub(crate) fn discard(self) {
+        let Self { result, materialized_parts, created_layers, .. } = self;
+        drop(materialized_parts);
+        drop(created_layers);
+        if let Ok(out) = result {
+            for part in &out.parts {
+                let _ = std::fs::remove_file(&part.path);
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn from_output_for_test(
         sql: &str,
@@ -7936,6 +7949,21 @@ impl PreparedSql {
     #[cfg(test)]
     pub(crate) fn materialized_count(&self) -> usize {
         self.materialized_parts.iter().filter(|(_, read)| matches!(read, Some(Ok(_)))).count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn streamed_for_test(spec: SqlSpec, out: rustgis_data::source::duckdb::Output) -> Self {
+        let full = spec.database.as_ref().map(|d| d.label());
+        let materialized_parts = out.parts.iter().map(|part| (part.family, None)).collect();
+        Self {
+            sql: spec.sql,
+            database: full,
+            crs: spec.crs,
+            stream: Some(spec.stream),
+            result: Ok(out),
+            materialized_parts,
+            created_layers: Vec::new(),
+        }
     }
 
     #[cfg(test)]
@@ -8107,7 +8135,9 @@ pub(crate) fn run_sql_spec(spec: SqlSpec) -> PreparedSql {
 }
 
 /// Prepares `layer.addSql`'s DuckDB query on a background worker with indeterminate progress and
-/// Cancel; SQL pane results (`"ran"`) stay on the existing inline path (#4846).
+/// Cancel, holding any materialized non-streamed parts (1.0x) until landing moves them into the
+/// layer or discards them; SQL pane results (`"ran"`) stay on the existing inline path (#4846,
+/// #5201).
 #[cfg(not(target_arch = "wasm32"))]
 fn prepare_add_sql(_s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     let Some(spec) = sql_spec_from_params(p) else {

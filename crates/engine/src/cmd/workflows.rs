@@ -2046,9 +2046,11 @@ pub(crate) fn with_sql_prepare_budget<T>(limit: usize, f: impl FnOnce() -> T) ->
 ///
 /// The check runs before each step without pre-estimating query output size, so the first step is
 /// never capped and the step that crosses the budget is still kept in full: admitted materialized
-/// data can reach the budget plus one step. Steps asking for `"stream": true` still run after the
-/// budget is reached, but are refused and dropped if they materialize anyway (for example, a local
-/// Engineering CRS source) and push the total past the budget.
+/// data can reach the budget plus one step. Once the budget is reached, steps that explicitly pass
+/// `"stream": false` are refused before running, while `"stream": true` and automatic-streaming
+/// (omitted `"stream"`) steps still run; if one materializes anyway (for example, a small default
+/// result or a local Engineering CRS source), its materialized data is dropped, its fresh output
+/// files are removed, and that step is refused.
 ///
 /// Uses a 64 MiB floor (enough for typical small multi-query scripts even under memory pressure)
 /// and a 1 GiB ceiling (bounding queued worker retention on large machines so a script of many
@@ -2069,10 +2071,11 @@ fn sql_prepare_budget() -> usize {
 ///
 /// Before each step, once already-prepared materialized datasets reach [`sql_prepare_budget`] (so
 /// the first step and the step that crosses the budget are still kept in full, up to the budget
-/// plus one step), non-streamed steps are refused with `MemoryBudgetExceeded`. Steps asking for
-/// `"stream": true` still run and land if they stream; if one materializes anyway (for example,
-/// an Engineering CRS source) and pushes the total past the budget, its materialized data is
-/// dropped and that step is refused.
+/// plus one step), explicit `"stream": false` steps are refused with `MemoryBudgetExceeded`. Steps
+/// with `"stream": true` or automatic streaming (omitted `"stream"`) still run and land if they
+/// stream; if one materializes anyway (for example, a small default result or an Engineering CRS
+/// source), its materialized data is dropped, its fresh output files are removed, and that step is
+/// refused.
 pub(crate) fn prepare_sql_steps(
     specs: Vec<(usize, super::layer::SqlSpec)>,
 ) -> std::collections::VecDeque<(usize, super::layer::PreparedSql)> {
@@ -2102,7 +2105,7 @@ pub(crate) fn prepare_sql_steps_with(
                 break;
             }
             let budget_reached = held_bytes > 0 && held_bytes >= budget;
-            if budget_reached && !spec.asks_stream() {
+            if budget_reached && spec.declines_stream() {
                 done.push_back((idx, super::layer::PreparedSql::refused(spec, budget_error(held_bytes))));
                 break;
             }
@@ -2113,9 +2116,8 @@ pub(crate) fn prepare_sql_steps_with(
             held_bytes = held_bytes.saturating_add(added);
             if let Some(refusal_spec) = refusal_spec
                 && added > 0
-                && held_bytes > budget
             {
-                drop(prepared);
+                prepared.discard();
                 done.push_back((idx, super::layer::PreparedSql::refused(refusal_spec, budget_error(held_bytes))));
                 break;
             }
