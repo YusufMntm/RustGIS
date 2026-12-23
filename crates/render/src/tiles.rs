@@ -5,6 +5,8 @@
 //! on the globe, they draw into a Web Mercator mosaic of the area in view, which is then warped
 //! into place pixel by pixel.
 
+use std::sync::Arc;
+
 use rustgis_geom::{Coord, Extent, MAX_LAT, lonlat_to_merc};
 use rustgis_map::effects::Blend;
 use rustgis_map::layout::TextAlign;
@@ -44,6 +46,24 @@ pub(crate) struct TileOutput {
 }
 
 impl TileOutput {
+    /// Its labels and their icons in a layer's tone (#5200), as the pixels beneath them are.
+    pub fn tone(&mut self, tone: crate::post::Adjust) {
+        // Labels share their icons: each picture is toned once.
+        let mut icons: std::collections::HashMap<*const tiny_skia::Pixmap, Arc<tiny_skia::Pixmap>> = std::collections::HashMap::new();
+        for (l, _) in &mut self.labels {
+            l.color = tone.color(l.color);
+            l.halo = l.halo.map(|h| tone.color(h));
+            if let Some(icon) = &mut l.icon {
+                let toned = icons.entry(Arc::as_ptr(&icon.image)).or_insert_with(|| {
+                    let mut own = tiny_skia::Pixmap::clone(&icon.image);
+                    tone.pixels(&mut own);
+                    Arc::new(own)
+                });
+                icon.image = Arc::clone(toned);
+            }
+        }
+    }
+
     /// Adds what another draw of tile layers gave (those at another place in the drawing order).
     pub fn add(&mut self, o: TileOutput) {
         self.labels.extend(o.labels);
@@ -201,6 +221,12 @@ pub fn fetch_error(t: &TileLayer) -> Option<String> {
     rustgis_tiles::fetch_error(&spec(t))
 }
 
+/// Attribution known for a tile layer without starting network fetches or waiting on disk I/O.
+pub(crate) fn known_attributions(t: &TileLayer) -> rustgis_tiles::source::KnownAttribution {
+    let _guard = t.open_guard.enter();
+    rustgis_tiles::source::known_attribution(&spec(t))
+}
+
 /// Whether a tile layer draws pictures (`Some(true)`) rather than vector shapes (`Some(false)`):
 /// raster tiles and a cloud-optimised GeoTIFF do, vector tiles and a style don't, and an archive
 /// is known once its header is read (`None` until then; its error when it can't be).
@@ -215,14 +241,14 @@ pub fn draws_pictures(t: &TileLayer) -> Result<Option<bool>, String> {
 }
 
 /// Whether a tile layer can draw labels of its own (#4607): a style, vector tiles or an archive of
-/// vector tiles whose resolved style has a shown symbol layer (the built-in style's place names, a
-/// style's or the layer's own), or is still loading, as is an archive whose header is on its way.
-/// Not raster tiles, a GeoTIFF, a raster archive, vector tiles drawn in shapes alone (the named
-/// layers' colours, own style layers without a symbol layer), a style of pictures alone (a
-/// satellite basemap's), or one that can't be read (it draws nothing). The style is asked for,
-/// which starts loading it, as the layer's tiles are drawn: under the open guard the layer kept
-/// (#4005). A symbol layer is counted by its kind and visibility alone: one whose source the style
-/// lacks draws nothing, though it counts (the style says what it left out).
+/// vector tiles whose resolved style has a shown symbol layer drawing from one of its sources (the
+/// built-in style's place names, a style's or the layer's own), or is still loading, as is an
+/// archive whose header is on its way. Not raster tiles, a GeoTIFF, a raster archive, vector tiles
+/// drawn in shapes alone (the named layers' colours, own style layers without a symbol layer), a
+/// style of pictures alone (a satellite basemap's), or one that can't be read (it draws nothing).
+/// The style is asked for, which starts loading it, as the layer's tiles are drawn: under the open
+/// guard the layer kept (#4005). A symbol layer counts only when its source exists in the style
+/// and can draw from it (for vector sources, with a `source-layer`).
 pub fn draws_labels(t: &TileLayer) -> bool {
     let _guard = t.open_guard.enter();
     match t.kind {
@@ -235,9 +261,7 @@ pub fn draws_labels(t: &TileLayer) -> bool {
         TileKind::Vector | TileKind::Style => {}
     }
     match rustgis_tiles::source::resolve(&spec(t)) {
-        rustgis_tiles::source::Resolve::Ready(r) => {
-            r.style.layers.iter().any(|l| l.visible && l.kind == rustgis_tiles::style::LayerKind::Symbol)
-        }
+        rustgis_tiles::source::Resolve::Ready(r) => r.draws_labels(),
         rustgis_tiles::source::Resolve::Pending => true,
         rustgis_tiles::source::Resolve::Failed(_) => false,
     }
@@ -361,6 +385,8 @@ pub struct Live {
     pub pending: bool,
     /// What resolving or placing these tiles left out, reported just as for a full drawing.
     pub error: Option<String>,
+    /// See [`rustgis_tiles::Drawn::elevation`].
+    pub elevation: rustgis_tiles::ElevationGaps,
 }
 
 /// A live raster tile layer's tiles for `view` ([`DrawCmd::LiveTiles`]): over the view, fetching
@@ -398,7 +424,7 @@ fn live_inner(spec: &Spec, opacity: f32, view: &View) -> Option<Live> {
     let origin = [view.camera.center.x, view.camera.center.y];
     let said: Vec<String> = p.error.into_iter().chain(p.absent).collect();
     let error = (!said.is_empty()).then(|| said.join("; "));
-    Some(Live { quads: p.tiles.iter().map(|q| quad(q, origin)).collect(), pending: p.pending, error })
+    Some(Live { quads: p.tiles.iter().map(|q| quad(q, origin)).collect(), pending: p.pending, error, elevation: p.elevation })
 }
 
 /// Draws the map's visible tile layers at `which` (indices, top first), bottom first. With
@@ -1080,6 +1106,30 @@ pub(crate) mod tests {
                 let _ = tx.send(done);
                 return;
             }
+            // A raster layer over a raster-dem source, for straight/live placement regressions.
+            if let Some(rest) = url.strip_prefix("https://live-relief-gap.test/") {
+                if rest == "style.json" || rest == "gone-style.json" || rest == "mixed-style.json" {
+                    let case = if rest == "gone-style.json" { "gone/" } else { "" };
+                    let layers = if rest == "mixed-style.json" {
+                        serde_json::json!([
+                            {"id": "raster-dem-as-raster", "type": "raster", "source": "dem"},
+                            {"id": "raster-dem-as-relief", "type": "hillshade", "source": "dem"}
+                        ])
+                    } else {
+                        serde_json::json!([{"id": "raster-dem-as-raster", "type": "raster", "source": "dem"}])
+                    };
+                    let doc = serde_json::json!({"version": 8,
+                        "sources": {"dem": {"type": "raster-dem", "maxzoom": 0,
+                            "tiles": [format!("https://live-relief-gap.test/{case}{{z}}/{{x}}/{{y}}.png")]}},
+                        "layers": layers});
+                    done(Ok(doc.to_string().into_bytes()));
+                } else if rest.starts_with("gone/") {
+                    done(Err("http status: 404".into()));
+                } else {
+                    done(Err("http status: 500".into()));
+                }
+                return;
+            }
             // Under `relief.test/{case}/`, a hillshade style whose elevation tiles the server has
             // no data for (`gone`), can't give (`broken`) or has (`fine`) (#3282).
             if let Some(rest) = url.strip_prefix("https://relief.test/") {
@@ -1123,6 +1173,8 @@ pub(crate) mod tests {
                 || deep.is_some()
             {
                 done(Ok(color(220, 20, 20)));
+            } else if url.starts_with("https://tiles.test/green/") {
+                done(Ok(color(20, 200, 20)));
             } else if url.starts_with("https://tiles.test/split/13/") {
                 done(Ok(color(20, 20, 220)));
             } else if url.starts_with("https://tiles.test/split/12/") {
@@ -1853,6 +1905,141 @@ pub(crate) mod tests {
         assert_eq!(at(&mut m), ([220, 20, 20, 255], [220, 20, 20, 255]), "no such polygon layer: whole");
     }
 
+    /// A tile layer in a tone of its own (#5200) is grey, over another left as it was: on pixels,
+    /// on the globe, and in the window's scene, where it is a picture over the other's live tiles.
+    #[test]
+    fn a_greyed_tile_layer_leaves_the_others_alone() {
+        use crate::gpu_scene::DrawCmd;
+        serve();
+        let mut m = Map::new("Map");
+        m.graticule = false;
+        m.tiles.push(TileLayer::new("Red", TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png"));
+        m.tiles.push(TileLayer::new("Green", TileKind::Raster, "https://tiles.test/green/{z}/{x}/{y}.png"));
+        let grey = rustgis_map::effects::Tone { saturation: -100.0, ..Default::default() };
+        m.tiles[1].tone = Some(grey);
+        assert_eq!(pixel(&mut m), [220, 20, 20, 255], "the layer beneath is toned, not this one");
+        m.tiles[1].tone = None;
+        m.tiles[0].tone = Some(grey);
+        let l = (0.2126f32 * 220.0 + 0.7874 * 20.0).round() as u8;
+        assert_eq!(pixel(&mut m), [l, l, l, 255]);
+        m.tiles[0].opacity = 0.5;
+        let p = pixel(&mut m);
+        assert!(p[1] > p[0] + 20, "the green shows through as it was: {p:?}");
+        m.tiles[0].opacity = 1.0;
+        m.projection = Projection::Globe;
+        let p = pixel(&mut m);
+        assert!(p[0] == p[1] && p[1] == p[2] && p[3] == 255, "{p:?}");
+        m.projection = Projection::WebMercator;
+        let camera = Camera { center: lonlat_to_merc(Coord::new(10.0, 50.0)), res: 2000.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 200.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+        let Some(crate::RenderOutput::Gpu(scene)) = crate::render_backend(&mut m, &view, crate::Backend::GpuLive) else {
+            panic!("gpu scene")
+        };
+        let live = |c: &&DrawCmd| matches!(c, DrawCmd::LiveTiles { .. });
+        assert_eq!(scene.cmds.iter().filter(live).count(), 1, "the green one");
+        let Some(DrawCmd::Image { pixmap, .. }) = scene.cmds.last() else { panic!("the toned one is a picture, on top") };
+        assert_eq!(pixmap.pixel(100, 50).map(|p| [p.red(), p.green(), p.blue(), p.alpha()]), Some([l, l, l, 255]));
+    }
+
+    /// A tile layer that multiplies what is beneath it multiplies a toned one (#5200) on Web
+    /// Mercator, on the globe and in another system, where tile layers drawn together blend in one
+    /// mosaic: under a tone too slight to see, the picture is the one without it.
+    #[test]
+    fn a_blended_tile_layer_over_a_toned_one_keeps_its_blend() {
+        serve();
+        let mut m = Map::new("Map");
+        m.graticule = false;
+        let mut green = TileLayer::new("Green", TileKind::Raster, "https://tiles.test/green/{z}/{x}/{y}.png");
+        green.blend = rustgis_map::effects::Blend::Multiply;
+        m.tiles.push(green);
+        m.tiles.push(TileLayer::new("Red", TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png"));
+        let slight = rustgis_map::effects::Tone { saturation: -1.0, ..Default::default() };
+        for projection in [Projection::WebMercator, Projection::Globe, Projection::Custom("EPSG:3035".into())] {
+            m.set_projection(projection.clone());
+            let near = |m: &mut Map, what: &str| {
+                let last = m.tiles.len() - 1;
+                m.tiles[last].tone = None;
+                let plain = pixel(m);
+                assert!(plain[0] < 60 && plain[1] < 60, "{what}, {projection:?}: green multiplied with red: {plain:?}");
+                m.tiles[last].tone = Some(slight);
+                let p = pixel(m);
+                assert!((0..3).all(|c| p[c].abs_diff(plain[c]) <= 3), "{what}, {projection:?}: {p:?}, not {plain:?}");
+            };
+            near(&mut m, "right over it");
+            m.tiles.insert(1, TileLayer::new("Between", TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png"));
+            near(&mut m, "over one between them");
+            m.tiles.remove(1);
+        }
+    }
+
+    /// So does one over a masked tile layer (#2530), which is drawn alone too.
+    #[test]
+    fn a_blended_tile_layer_over_a_masked_one_keeps_its_blend_on_the_globe() {
+        use rustgis_data::{Dataset, Geometry, GeometryType};
+        serve();
+        let mut m = Map::new("Map");
+        m.graticule = false;
+        m.projection = Projection::Globe;
+        // A mask over the whole view.
+        let mut d = Dataset::new("Wide", GeometryType::Polygon, vec![]);
+        let ring = [(-30.0, 20.0), (50.0, 20.0), (50.0, 75.0), (-30.0, 75.0), (-30.0, 20.0)].map(|(x, y)| Coord::new(x, y)).to_vec();
+        d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        let wide = m.add_dataset(d);
+        m.layer_mut(wide).unwrap().visible = false;
+        let mut green = TileLayer::new("Green", TileKind::Raster, "https://tiles.test/green/{z}/{x}/{y}.png");
+        green.blend = rustgis_map::effects::Blend::Multiply;
+        m.tiles.push(green);
+        m.tiles.push(TileLayer::new("Red", TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png"));
+        let plain = pixel(&mut m);
+        assert!(plain[0] < 60 && plain[1] < 60, "green multiplied with red: {plain:?}");
+        m.tiles[1].mask = Some("Wide".into());
+        let p = pixel(&mut m);
+        assert!((0..3).all(|c| p[c].abs_diff(plain[c]) <= 3), "{p:?}, not {plain:?}");
+    }
+
+    /// A toned tile layer that is see-through altogether makes no picture for the window (#5200).
+    #[test]
+    fn a_toned_tile_layer_of_no_opacity_makes_no_picture() {
+        serve();
+        let mut m = Map::new("Map");
+        m.graticule = false;
+        m.basemap = rustgis_map::Basemap::Blank;
+        let mut red = TileLayer::new("Red", TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png");
+        red.opacity = 0.0;
+        red.tone = Some(rustgis_map::effects::Tone { saturation: -100.0, ..Default::default() });
+        m.tiles.push(red);
+        let camera = Camera { center: lonlat_to_merc(Coord::new(10.0, 50.0)), res: 2000.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 200.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+        let Some(crate::RenderOutput::Gpu(scene)) = crate::render_backend(&mut m, &view, crate::Backend::GpuLive) else {
+            panic!("gpu scene")
+        };
+        assert!(!scene.cmds.iter().any(|c| matches!(c, crate::gpu_scene::DrawCmd::Image { .. })));
+    }
+
+    /// A toned layer's labels, their halos and their icons take its tone, each icon's picture once.
+    #[test]
+    fn a_toned_layers_labels_take_the_tone() {
+        use super::{Arc, PlacedIcon, PlacedLabel, Rgba, TileOutput};
+        let mut picture = tiny_skia::Pixmap::new(2, 2).unwrap();
+        picture.fill(tiny_skia::Color::from_rgba8(220, 20, 20, 255));
+        let image = Arc::new(picture);
+        let icon = PlacedIcon { image: Arc::clone(&image), x: 0.0, y: 0.0, w: 2.0, h: 2.0, angle: None, alpha: 1.0 };
+        let label = PlacedLabel {
+            color: Rgba([220, 20, 20, 128]),
+            halo: Some(Rgba([220, 20, 20, 200])),
+            icon: Some(icon),
+            ..crate::tests::label("Hoek", 5.0, None, 0.0)
+        };
+        let mut out = TileOutput { labels: vec![(label.clone(), 0.0), (label, 1.0)], ..Default::default() };
+        let grey = rustgis_map::effects::Tone { saturation: -100.0, ..Default::default() };
+        out.tone(crate::post::Adjust::of(Some(grey)).unwrap());
+        let icons: Vec<_> = out.labels.iter().filter_map(|(l, _)| l.icon.as_ref()).map(|i| Arc::clone(&i.image)).collect();
+        assert!(Arc::ptr_eq(&icons[0], &icons[1]));
+        assert_eq!(icons[0].pixel(1, 1).map(|p| (p.red(), p.green(), p.blue(), p.alpha())), Some((63, 63, 63, 255)));
+        assert_eq!((out.labels[0].0.color, out.labels[0].0.halo), (Rgba([63, 63, 63, 128]), Some(Rgba([63, 63, 63, 200]))));
+        assert_eq!(image.pixel(0, 0).map(|p| p.red()), Some(220), "the kept icon is as it was");
+    }
+
     /// A masked tile layer (#2530) leaves the other tile layers drawn together as without it: on
     /// the globe, one blended over another (Multiply) keeps its blend in their mosaic.
     #[test]
@@ -1929,6 +2116,41 @@ pub(crate) mod tests {
         assert!(!live.quads.is_empty(), "the valid raster layer still draws");
     }
 
+    /// A live raster layer over a raster-dem source retains its failed elevation tile, without
+    /// turning it into the ordinary error used for raster tile failures.
+    #[test]
+    fn raster_dem_gaps_reach_live_placement() {
+        serve();
+        let half = rustgis_tiles::template::HALF_WORLD;
+        let view = View {
+            width: 512.0,
+            height: 512.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: Coord::new(0.0, 0.0), res: 2.0 * half / 512.0, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        let layer = TileLayer::new("Relief", TileKind::Style, "https://live-relief-gap.test/style.json");
+        let s = super::spec(&layer);
+        let mut live = None;
+        for _ in 0..100 {
+            let next = super::live(&s, 1.0, &view);
+            if next.as_ref().is_some_and(|placed| !placed.pending) {
+                live = next;
+                break;
+            }
+            // test-wait: the mock fetch completes on the tile cache's worker
+            rustgis_tiles::cache::wait(std::time::Duration::from_millis(100));
+        }
+        let live = live.unwrap_or_else(|| panic!("the live elevation request stays pending or declined"));
+        assert_eq!(
+            live.elevation.raster,
+            rustgis_tiles::ElevationGapCounts { no_data: 0, failed: 1, reason: Some("http status: 500".into()) }
+        );
+        assert_eq!(live.elevation.relief, rustgis_tiles::ElevationGapCounts::default());
+        assert_eq!(live.error, None, "the failed elevation tile is reported as an elevation gap");
+        assert!(live.quads.is_empty(), "the failed elevation tile has no picture to place");
+    }
+
     /// A hillshade's elevation tiles in view that the server has no data for are said softly, as
     /// no data and not a loss; ones that fail are a `dropped.relief-tiles` loss; neither is a
     /// drawing error, and a source whose tiles all draw says nothing (#3282). In the frame the map
@@ -1964,6 +2186,63 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// A plain raster layer over a raster-dem source says that the missing tile leaves its
+    /// picture out, rather than describing relief the layer does not draw (#5292).
+    #[test]
+    fn raster_dem_picture_gaps_are_said_as_raster_tiles() {
+        serve();
+        let camera =
+            Camera { center: Coord::new(0.0, 0.0), res: 2.0 * rustgis_tiles::template::HALF_WORLD / 512.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 512.0, height: 512.0, pixels_per_point: 1.0, camera, sky: false };
+        for (style, text, loss) in [
+            (
+                "style.json",
+                "Picture: 1 raster tile in view couldn't be read, so that part of its picture is left out (first: http status: 500)",
+                Some("dropped.raster-tiles"),
+            ),
+            ("gone-style.json", "Picture: 1 raster tile in view had no data, so that part of its picture is left out", None),
+        ] {
+            let mut map = Map::new("Map");
+            map.basemap = rustgis_map::Basemap::Blank;
+            map.tiles.push(TileLayer::new("Picture", TileKind::Style, format!("https://live-relief-gap.test/{style}")));
+            let (rendered, said) = crate::shadows_said(|| crate::render_complete(&mut map, &view));
+            assert!(rendered.is_some());
+            let raster: Vec<_> = said.notices.iter().filter(|n| n.text.contains("raster tile")).collect();
+            let [notice] = &raster[..] else { panic!("{style}: {:#?}", said.notices) };
+            assert_eq!(notice.text, text, "{style}");
+            assert_eq!(notice.loss.map(|code| code.spec().id), loss, "{style}");
+        }
+    }
+
+    /// A failed raster-dem tile used by both a raster and a hillshade layer leaves both parts of
+    /// the drawing out, so both losses are said even though the source tile is fetched once.
+    #[test]
+    fn raster_dem_shared_picture_and_relief_gaps_are_both_said() {
+        serve();
+        let camera =
+            Camera { center: Coord::new(0.0, 0.0), res: 2.0 * rustgis_tiles::template::HALF_WORLD / 512.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 512.0, height: 512.0, pixels_per_point: 1.0, camera, sky: false };
+        let mut map = Map::new("Map");
+        map.basemap = rustgis_map::Basemap::Blank;
+        map.tiles.push(TileLayer::new("Picture", TileKind::Style, "https://live-relief-gap.test/mixed-style.json"));
+        let (rendered, said) = crate::shadows_said(|| crate::render_complete(&mut map, &view));
+        assert!(rendered.is_some());
+        let notices: Vec<_> = said.notices.iter().map(|notice| (notice.text.as_str(), notice.loss.map(|code| code.spec().id))).collect();
+        assert_eq!(
+            notices,
+            [
+                (
+                    "Picture: 1 elevation tile in view couldn't be read, so the ground they cover is drawn flat, without hillshade or color relief (first: http status: 500)",
+                    Some("dropped.relief-tiles")
+                ),
+                (
+                    "Picture: 1 raster tile in view couldn't be read, so that part of its picture is left out (first: http status: 500)",
+                    Some("dropped.raster-tiles")
+                )
+            ]
+        );
     }
 
     /// A tile layer whose server has none of the tiles in view (a retired service) says so, in the
@@ -2528,5 +2807,68 @@ pub(crate) mod tests {
         assert!(!vector("owned", &["parcels"], fill), "own style layers without a symbol layer");
         let names = r#"[{"id":"n","type":"symbol","source-layer":"parcels","layout":{"text-field":"{id}"}}]"#;
         assert!(vector("named", &["parcels"], names), "own style layers with a symbol layer");
+    }
+
+    /// #5115 (9c): a symbol layer whose source the style lacks, whose source isn't a vector
+    /// source, or that has no `source-layer` draws no labels.
+    #[test]
+    fn symbol_layers_without_a_drawable_source_draw_no_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let style = |name: &str, layers: serde_json::Value| {
+            let path = dir.path().join(name);
+            let doc = serde_json::json!({
+                "version": 8,
+                "sources": {
+                    "photo": {"type": "raster", "tiles": ["https://photo.test/{z}/{x}/{y}.jpg"], "tileSize": 256},
+                    "streets": {"type": "vector", "tiles": ["https://streets.test/{z}/{x}/{y}.pbf"]}
+                },
+                "layers": layers,
+            });
+            std::fs::write(&path, doc.to_string()).unwrap();
+            TileLayer::new(name, TileKind::Style, path.to_string_lossy())
+        };
+        let resolved = |t: &TileLayer| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(30); // test-wait: a bound on the style file's read, not a timer
+            while matches!(super::style_view(t), Ok(None)) {
+                assert!(std::time::Instant::now() < end, "the style was never read");
+                std::thread::yield_now();
+            }
+            assert!(matches!(super::style_view(t), Ok(Some(_))), "the style must be read before its labels are judged");
+            super::draws_labels(t)
+        };
+        let missing_source = style(
+            "missing-source.json",
+            serde_json::json!([
+                {"id": "names", "type": "symbol", "source": "nope", "source-layer": "place", "layout": {"text-field": "{name}"}}
+            ]),
+        );
+        assert!(!resolved(&missing_source), "a symbol layer whose source the style lacks draws no labels");
+        let raster_source = style(
+            "raster-source.json",
+            serde_json::json!([
+                {"id": "names", "type": "symbol", "source": "photo", "source-layer": "place", "layout": {"text-field": "{name}"}}
+            ]),
+        );
+        assert!(!resolved(&raster_source), "a symbol layer on a raster source draws no labels");
+        let no_source_layer = style(
+            "no-source-layer.json",
+            serde_json::json!([
+                {"id": "names", "type": "symbol", "source": "streets", "layout": {"text-field": "{name}"}}
+            ]),
+        );
+        assert!(!resolved(&no_source_layer), "a vector symbol layer without source-layer draws no labels");
+        let valid = style(
+            "valid.json",
+            serde_json::json!([
+                {"id": "names", "type": "symbol", "source": "streets", "source-layer": "place", "layout": {"text-field": "{name}"}}
+            ]),
+        );
+        assert!(resolved(&valid), "a vector symbol layer with a source and source-layer draws labels");
+
+        let mut own_no_sl = TileLayer::new("OwnNoSl", TileKind::Vector, "https://own-nosl.test/{z}/{x}/{y}.pbf");
+        own_no_sl.layers = vec!["parcels".into()];
+        own_no_sl.style_layers = r#"[{"id":"n","type":"symbol","layout":{"text-field":"{id}"}}]"#.into();
+        assert!(matches!(rustgis_tiles::source::resolve(&super::spec(&own_no_sl)), rustgis_tiles::source::Resolve::Ready(_)));
+        assert!(!super::draws_labels(&own_no_sl), "an own symbol layer without source-layer draws no labels");
     }
 }

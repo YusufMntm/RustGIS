@@ -96,6 +96,7 @@ fn body(s: &mut Session, p: &Value) -> CmdResult {
     } else {
         basemap.or_else(|| if body.is_earth() { Some(&planets::EARTH_BASEMAP) } else { planets::basemaps_of(body.id).next() })
     };
+    let before = names(s);
     let m = s.map_mut();
     m.body = body.id.to_string();
     // Other bodies' basemaps always go (with `keep`, this body's and the Earth's web basemaps
@@ -106,12 +107,26 @@ fn body(s: &mut Session, p: &Value) -> CmdResult {
             "maxZoom": b.max_zoom, "tms": b.tms, "id": b.id, "replace": true});
         add(s, &tile)?;
     }
+    legends_drop_gone(s, &before);
     Ok(json!({"body": body.id, "name": body.name, "meanRadius": body.mean_radius_m(), "basemap": basemap.map(|b| b.id)}))
 }
 
 /// The map's tile layers (index 0 on top), as `map.tiles` and `info.project` list them; `redact`
 /// drops the credentials from their addresses.
 pub(crate) fn list(s: &Session, redact: bool) -> Value {
+    list_inner(s, redact, true)
+}
+
+/// The tile-layer inventory already held by the project, without opening an archive to discover
+/// its internal source-layer names, together with how many archive layers were listed without
+/// reading their metadata. Standalone agents use this when a listing would otherwise need
+/// interactive approval that their transport cannot ask for.
+pub(crate) fn list_without_archive_metadata(s: &Session, redact: bool) -> (Value, usize) {
+    let skipped = listing_indices(s.map()).count();
+    (list_inner(s, redact, false), skipped)
+}
+
+fn list_inner(s: &Session, redact: bool, archive_metadata: bool) -> Value {
     let picked = s.selected_tile();
     let shown = |address: &str| {
         if redact { crate::sources::redact_output(address) } else { crate::sources::strip_capabilities(address) }
@@ -159,7 +174,9 @@ pub(crate) fn list(s: &Session, redact: bool) -> Value {
                     o["expanded"] = json!(t.expanded);
                 }
                 // A vector archive's source layers (once its header is in), and those switched off.
-                if let Some(names) = rustgis_render::tile_source_layers(t) {
+                if archive_metadata
+                    && let Some(names) = rustgis_render::tile_source_layers(t)
+                {
                     o["sourceLayers"] = json!(names);
                     o["expanded"] = json!(t.expanded);
                 }
@@ -169,6 +186,10 @@ pub(crate) fn list(s: &Session, redact: bool) -> Value {
                 // The polygon layer it shows only inside of (#2530).
                 if let Some(mask) = &t.mask {
                     o["mask"] = json!(mask);
+                }
+                // Its colours changed (`layer.tone`, #5200).
+                if let Some(tone) = t.tone {
+                    o["tone"] = super::effects::tone_json(tone);
                 }
                 // Picked in the Layers pane (`map.selectTiles`).
                 if picked == Some(i) {
@@ -419,6 +440,7 @@ pub(crate) fn add_with_metadata_wait(s: &mut Session, p: &Value, metadata_wait: 
     // (#1971): they go to a map of their own, said.
     let name = t.name.clone();
     super::navigate::map_for_system(s, rustgis_data::raster::Crs::LonLat, &name);
+    let before = names(s);
     let m = s.map_mut();
     if replace {
         m.tiles.retain(|o| o.overlay);
@@ -451,6 +473,7 @@ pub(crate) fn add_with_metadata_wait(s: &mut Session, p: &Value, metadata_wait: 
     let repaired_name = t.name.clone();
     let tms_notice = ignored_tms(&t);
     m.tiles.insert(at, t);
+    legends_drop_gone(s, &before);
     // A file's header is read now (natively), so a script's next command sees the map moved; a
     // file slower than a second to answer (a network mount) is framed when it does, as a web
     // address is, and one that can't be read says so when the layer draws.
@@ -922,6 +945,20 @@ fn select_tiles(s: &mut Session, p: &Value) -> CmdResult {
     Ok(json!({"index": i}))
 }
 
+/// The names of the active map's tile layers, for [`legends_drop_gone`].
+pub(crate) fn names(s: &Session) -> Vec<String> {
+    s.map().tiles.iter().map(|t| t.name.clone()).collect()
+}
+
+/// Legends follow the tile layers of the names `before` that the active map no longer has, replaced
+/// by another basemap, as they do one removed ([`super::layer::legends_follow_layer`], which leaves
+/// alone a name the map still has).
+pub(crate) fn legends_drop_gone(s: &mut Session, before: &[String]) {
+    for name in before {
+        super::layer::legends_follow_layer(s, name, None);
+    }
+}
+
 fn remove(s: &mut Session, p: &Value) -> CmdResult {
     match find(s, p)? {
         Some(i) => {
@@ -1012,6 +1049,8 @@ pub(crate) fn cog_tiles_to_rasters(m: &mut rustgis_map::Map, mut say: impl FnMut
             l.visible = t.visible;
             l.transparency = (1.0 - t.opacity.clamp(0.0, 1.0)) * 100.0;
             l.blend = t.blend;
+            // One that changes nothing isn't kept; one out of range is, and is said as a raster's is.
+            l.tone = t.tone.filter(rustgis_map::effects::Tone::shows);
             // Read again through the saved connection it came from, as the tile layer was; one an
             // anonymous plugin command added takes no saved login, as before.
             l.connection = t.connection.clone();

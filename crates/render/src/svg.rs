@@ -117,7 +117,7 @@ fn elements(
         let _ = writeln!(s, r#"<g id="element-{}" inkscape:label="{}" inkscape:groupmode="layer">"#, e.id, esc(&e.name));
         // Its soft shadow first (#3458), under its background and itself: a picture, worked out
         // at the page's resolution up to 300 dpi, as a PDF page keeps it.
-        shadow(&mut s, layout, e, dpi, defs)?;
+        shadow(&mut s, (layout, &*maps), e, dpi, defs)?;
         // Its background next, as a shape of its own (#2257): the content drawn as a picture
         // below leaves it out (`draw_page` draws backgrounds only on the whole page).
         background(&mut s, (layout, &*maps), e, ppp * PT_PER_MM);
@@ -471,14 +471,20 @@ fn stroke(color: rustgis_map::Rgba, width: f64, dash: Option<&rustgis_map::symbo
 /// [`crate::layout::element_shadow`] casts, turned with a turned element, worked out at the page's
 /// resolution at `dpi`, up to [`crate::layout::SHADOW_RECORDED_K`]. Nothing when it has none; past
 /// what memory allows it is left out, and that is said. `None` once the document passes its limit.
-fn shadow(s: &mut String, layout: &Layout, e: &rustgis_map::layout::Element, dpi: f64, defs: &vectors::Defs) -> Option<()> {
-    if !e.shadow.is_some_and(|_| e.kind.casts_shadow()) {
+fn shadow(
+    s: &mut String,
+    (layout, maps): (&Layout, &[Map]),
+    e: &rustgis_map::layout::Element,
+    dpi: f64,
+    defs: &vectors::Defs,
+) -> Option<()> {
+    if !e.shadow.is_some_and(|_| e.casts_shadow()) {
         return Some(());
     }
     let (w, h, k) = page_geometry(layout, dpi);
     let sk = k.min(crate::layout::SHADOW_RECORDED_K);
     let page = tiny_skia::IntRect::from_xywh(0, 0, w, h)?;
-    match crate::layout::element_shadow(e, sk, (page, k)) {
+    match crate::layout::element_shadow((layout, maps), e, sk, (page, k)) {
         crate::shadow::Cast::Shadow { pixmap, x, y } => {
             let png = defs.picture_base64(&pixmap, s.len())?;
             let _ = writeln!(
@@ -703,6 +709,8 @@ mod tests {
                 show_layer_names: rustgis_map::layout::LayerNames::Shown,
                 class_labels: Default::default(),
                 hidden_classes: Default::default(),
+                headings: Default::default(),
+                patches: Default::default(),
                 show_counts: Default::default(),
                 subtitle: Default::default(),
                 sizes: Default::default(),
@@ -763,6 +771,8 @@ mod tests {
                 show_layer_names: rustgis_map::layout::LayerNames::Shown,
                 class_labels: Default::default(),
                 hidden_classes: Default::default(),
+                headings: Default::default(),
+                patches: Default::default(),
                 show_counts: Default::default(),
                 subtitle: Default::default(),
                 sizes: Default::default(),
@@ -883,6 +893,18 @@ mod tests {
             ("colorbar in a tiny box", 0.0, (40.0, 30.0, 4.0, 4.0), serde_json::json!({"Colorbar": {"frame": 1}})),
             ("legend", 0.0, tall, serde_json::json!({"Legend": {"frame": 1, "title": "Legend"}})),
             ("colorbar", 0.0, tall, serde_json::json!({"Colorbar": {"frame": 1}})),
+            (
+                "bivariate key in a tiny box",
+                0.0,
+                (40.0, 30.0, 4.0, 4.0),
+                serde_json::json!({"Bivariate": {"frame": 1, "layer": "Two", "x_title": "Income", "y_title": "Forest"}}),
+            ),
+            (
+                "bivariate key",
+                0.0,
+                tall,
+                serde_json::json!({"Bivariate": {"frame": 1, "layer": "Two", "x_title": "Income of the households", "y_title": "Forest", "text_size": 20.0}}),
+            ),
             ("picture", 0.0, tall, serde_json::json!({"Picture": {"image": ""}})),
         ];
         let info = PageInfo::default();
@@ -890,6 +912,10 @@ mod tests {
         let mut leaks = Vec::new();
         for (what, turn, rect, kind) in cases {
             let (mut layout, mut maps, frame) = page();
+            if what.starts_with("bivariate") {
+                maps = vec![crate::layout::tests::bivariate::nine()];
+                maps[0].name = "Map".into();
+            }
             let map = layout.element_mut(frame).unwrap();
             map.visible = false;
             if let ElementKind::MapFrame { bearing, .. } = &mut map.kind {

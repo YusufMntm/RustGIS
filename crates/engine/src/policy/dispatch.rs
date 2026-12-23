@@ -120,6 +120,15 @@ impl Session {
             })
         })
     }
+    /// [`Session::run_prepared`], its error kept with what is known of it as
+    /// [`Session::run_detailed`] keeps it: for a plugin's command queued by the window.
+    pub fn run_prepared_detailed(&mut self, prepared: PreparedCommand) -> RunResult {
+        let (id, params) = match prepared.op.op() {
+            CommandOp::Plugin { cmd, params, .. } => (cmd.id.clone(), params.clone()),
+            _ => return Err("not a prepared plugin command".into()),
+        };
+        self.run_attempt(&id, &params, |s| s.run_prepared(prepared))
+    }
     /// Admits a file read before its picker, freezes a layer selector, and seals its owner.
     pub(crate) fn start_read(&mut self, command: &str, params: &Value) -> Result<crate::cmd::reads::ReadAhead, String> {
         if self.depth > 0 || !self.policy.nodes.is_empty() || self.policy.cursor.is_some() {
@@ -141,7 +150,7 @@ impl Session {
         }
         let CallKind::Command { id, params } = &call.kind else {
             return Err(
-                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid, size-by-field, routing, label-conversion, label-report, style-apply, paste-symbology, calculate-geometry or package-listing commands can prepare a scoped read".into()
+                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid, raster-units, size-by-field, routing, label-conversion, label-report, style-apply, paste-symbology, calculate-geometry or package-listing commands can prepare a scoped read".into()
             );
         };
         if !matches!(
@@ -162,6 +171,7 @@ impl Session {
                 | "topology.validate"
                 | "edit.previewShapeConversion"
                 | "raster.imageGrid"
+                | "raster.scaled"
                 | "layer.sizeBy"
                 | "analysis.route"
                 | "labels.convert"
@@ -172,7 +182,7 @@ impl Session {
                 | "info.fileLayers"
         ) {
             return Err(
-                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid, size-by-field, routing, label-conversion, label-report, style-apply, paste-symbology, calculate-geometry or package-listing commands can prepare a scoped read".into()
+                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid, raster-units, size-by-field, routing, label-conversion, label-report, style-apply, paste-symbology, calculate-geometry or package-listing commands can prepare a scoped read".into()
             );
         }
         let capture = |s: &mut Session| s.capture_read(id, params);
@@ -217,10 +227,11 @@ impl Session {
         // was approved. Their admitted owner pins the resolved target; landing rechecks that these
         // selectors still name it (for `edit.calculateGeometry`, `geometry_calc::land_computed`
         // re-resolves `s.layer_id(p)` and requires `id == c.plan.id && layer.instance_id() == c.instance`).
-        let keeps_approved_selector =
-            (matches!(command, "edit.previewShapeConversion" | "raster.imageGrid" | "raster.spectral" | "edit.calculateGeometry")
-                || crate::cmd::surface::COMMANDS.contains(&command))
-                && !self.policy_user();
+        let keeps_approved_selector = (matches!(
+            command,
+            "edit.previewShapeConversion" | "raster.imageGrid" | "raster.spectral" | "raster.scaled" | "edit.calculateGeometry"
+        ) || crate::cmd::surface::COMMANDS.contains(&command))
+            && !self.policy_user();
         let pins_layer = matches!(
             command,
             "layer.loadAll"
@@ -233,6 +244,7 @@ impl Session {
                 | "data.similar"
                 | "raster.imageGrid"
                 | "raster.spectral"
+                | "raster.scaled"
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
                 | "analysis.route"
@@ -643,6 +655,23 @@ impl Session {
                     }
                 ));
             }
+            // Not a call the command refuses whatever the user answers. A connected agent isn't asked
+            // about an exclusion alone, but its script's card shows each one in it.
+            if scope.kind.model_written() {
+                plan.root.exclusions_asked()?;
+                // Only for the call itself: in a script, an earlier step can change which layer has the name.
+                if let CallKind::Command { id, params } = &call.kind
+                    && super::decide::users_word(id)
+                {
+                    crate::attention::exclusions::vector_layer(self, params)?;
+                }
+            }
+            // The user approves the words saved as theirs, so they must see all of them.
+            if scope.kind.model_written() && plan.root.masks_reason() {
+                let why = "the reason holds what looks like a password, key or web address query, which the approval card hides, so \
+                           the user couldn't see all of what is saved as theirs; give the reason without it";
+                return Err(why.into());
+            }
             let review = plan.review(decision == Decision::Remember, full_access)?;
             #[cfg(not(target_arch = "wasm32"))]
             let plan = {
@@ -1041,6 +1070,9 @@ impl Session {
             };
         if names {
             self.attempt.layer = node.only_layer();
+            if let Op::Tool(pin) = &node.op {
+                self.attempt.tool = Some(pin.spec().name.into());
+            }
         }
         self.attempt.began = true;
         self.attempt.reach = self.attempt.reach.union(node.effects);
@@ -1447,7 +1479,7 @@ impl Session {
                 if let Some(before) = declared
                     && self.restored().layers != before
                 {
-                    self.declaration_broken.get_or_insert_with(|| format!("{} doesn't mutate but changed the layers", spec.id));
+                    self.declaration_broken.get_or_insert_with(|| format!("{} doesn't mutate but changed the layers. Keep layers unchanged in a .view() command, or remove .view() so the change gets an Undo step", spec.id));
                 }
                 self.url_completion_landed(spec.id, &params, &result);
                 if result.is_ok() && (spec.mutates || spec.effects.contains(crate::policy::Effect::History)) && spec.id != "data.similar" {
@@ -1549,9 +1581,22 @@ impl Session {
         self.check_gp_delivery(&c)?;
         if c.native_tool_owner() && self.policy.scopes.is_empty() {
             // Root is already the same native User, including for failure-only delivery.
-            return self.resume_gp(&c, landing, |s| s.run("gp.finish", &json!({"id":id})))?;
+            return self.resume_gp(&c, landing, |s| s.run_detailed("gp.finish", &json!({"id":id})).map_err(String::from))?;
         }
-        self.resume(&c, |s| s.run("gp.finish", &json!({"id":id})))?
+        self.resume(&c, |s| s.run_detailed("gp.finish", &json!({"id":id})).map_err(String::from))?
+    }
+    /// Names the tool whose run `gp.finish` lands, and the layer that run was started on, for its
+    /// failure, as [`Self::with_node`] names `gp.run`'s; it reaches what the tool declared. Only
+    /// when `gp.finish` is the command run, not a step of a script.
+    pub(crate) fn name_landing(&mut self, c: &Continuation, tool: &str) {
+        if self.depth > 1 {
+            return;
+        }
+        self.attempt.tool = Some(tool.into());
+        if matches!(c.node.op, Op::Tool(_)) {
+            self.attempt.layer = c.node.only_layer();
+            self.attempt.reach = self.attempt.reach.union(c.node.effects);
+        }
     }
     /// Applies delivery status under the stored owner, after a live/generation check.
     pub fn acknowledge_gp_file(&mut self, id: u64, error: Option<&str>) -> CmdResult {

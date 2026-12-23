@@ -90,6 +90,10 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     s.run("share.exportLayer", &json!({"layer": "Cities", "path": out("towns.shp")})).unwrap();
     s.run("layer.addData", &json!({"path": out("towns.shp"), "name": "towns"})).unwrap();
     s.run("edit.setValue", &json!({"layer": "towns", "row": 0, "field": "name", "value": "Renamed"})).unwrap();
+    // And one copied from a GeoParquet.
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": out("towns.parquet")})).unwrap();
+    s.run("layer.addData", &json!({"path": out("towns.parquet"), "name": "parquet towns", "stream": false})).unwrap();
+    s.run("edit.setValue", &json!({"layer": "parquet towns", "row": 0, "field": "name", "value": "Renamed"})).unwrap();
 
     let rasters = [
         ("analysis.viewshed", json!({"layer": dem, "lon": 10.0055, "lat": 45.0395, "height": 2})),
@@ -162,7 +166,11 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         .into_iter()
         .filter_map(|spec| matches!(spec.off_the_window, crate::OffTheWindow::Raster { .. }).then_some(spec.id))
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(listed(&rasters), registered, "add a new background raster command here");
+    assert_eq!(
+        listed(&rasters),
+        registered,
+        "match the rasters list to the .raster(...) registry and give new commands a cancellable fixture"
+    );
     for (command, p) in &rasters {
         // Embeddings and STAC bands read from the network beyond their first check. Keep the
         // first-check coverage, but never run their boundary sweep or retry against the network.
@@ -179,6 +187,8 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("share.exportLayer", json!({"layer": "Cities", "path": out("cities.geojson")})),
         // CSV is written to its staged file as it goes, as are KML and GPX.
         ("share.exportLayer", json!({"layer": "Cities", "path": out("cities.csv")})),
+        // GeoParquet 2.0 reorders the rows by location before writing them.
+        ("share.exportLayer", json!({"layer": "Cities", "path": out("cities.parquet"), "geoparquet": "2.0"})),
         (
             "share.exportTable",
             json!({"table": "ranks", "path": out("ranks.csv"), "sort": [{"field": "score", "descending": true}], "limit": 1}),
@@ -193,6 +203,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("layout.export", json!({"path": out("layout.pdf"), "dpi": 36})),
         ("report.export", json!({"path": out("report.pdf"), "dpi": 36})),
         ("source.publish", json!({"layer": "towns"})),
+        ("source.publish", json!({"layer": "parquet towns"})),
         ("offline.package", json!({"path": out("crew.rgisfield")})),
         ("stac.download", json!({"items": [{"url": format!("{stac}/a.json")}, {"url": format!("{stac}/b.json")}], "folder": out("stac")})),
         ("project.save", json!({"path": out("saved.rgis")})),
@@ -232,7 +243,10 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         .filter_map(|spec| matches!(spec.off_the_window, crate::OffTheWindow::Export { .. }).then_some(spec.id))
         .collect::<std::collections::BTreeSet<_>>();
     let known = listed(&exports).into_iter().chain(exempt.iter().map(|(c, _)| *c)).collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(known, registered, "add a new background export here, or exempt it with the reason it isn't run");
+    assert_eq!(
+        known, registered,
+        "match the exports list to the .export(...) registry. Add a fixture for each new export, or explain why it cannot run here"
+    );
     // Reuse the same origin and generation on every retry (each package's own identity is new, and
     // `comparable` blanks it). The open area includes a real streamed layer to exercise
     // cancellation during its source traversal as well as the write.
@@ -367,19 +381,54 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         let before = contents(&shapes.project);
         let control = Control::cancelled_once_started();
         let result = Kind::Read.run(&mut shapes, "edit.previewShapeConversion", &json!({"layer":id,"row":0,"kind":"rotatedBox"}), &control);
-        assert!(result.as_ref().is_err_and(|e| e.contains("cancelled")), "edit.previewShapeConversion ran on after Cancel: {result:?}");
-        assert!(control.looked() > 0, "edit.previewShapeConversion never looks at Cancel");
+        assert!(
+            result.as_ref().is_err_and(|e| e.contains("cancelled")),
+            "edit.previewShapeConversion ran on after Cancel: {result:?}. Propagate the cancellation error before publishing the result"
+        );
+        assert!(
+            control.looked() > 0,
+            "edit.previewShapeConversion never looks at Cancel: check the existing Control between items of long work"
+        );
         assert!(contents(&shapes.project) == before, "edit.previewShapeConversion changed the project after Cancel");
     }
     // A vector area read by address (`layer.addUrl` with a box) grows with the features in the
     // box. It is no read-ahead: the desktop reads it as a download, whose Cancel stops it, and
     // the command line waits for it here under the caller's progress. Network-bound, so it keeps
-    // first-check coverage only.
+    // first-check coverage only. A box of a GrADS grid by its `.ctl` address (#3888), which reads
+    // by a route of its own, is small enough for every check.
     if !boundaries && shard == 0 {
         use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
         let mut rows = Dataset::new("points", GeometryType::Point, Vec::new());
         rows.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), Vec::new());
         let (base, _) = serve_ranges(rustgis_data::source::fgb::write(&rows).unwrap());
+        let (ctl, data) = super::grads_url::boxed(false);
+        let (grads, _) = super::serve_ranged_files(vec![("/G.ctl".into(), ctl), ("/G.bin".into(), data)]);
+        // Cancelled at each of its looks in turn, the last one after the box's GeoTIFF is written.
+        let grads = format!("{grads}/G.ctl");
+        let mut looks = 0;
+        loop {
+            let mut area = Session::new(Project::default());
+            let before = contents(&area.project);
+            let control = Control::cancelled_at_look(looks + 1);
+            let result = {
+                let _progress = rustgis_data::progress::install(Some(control.clone()));
+                area.run("layer.addUrl", &json!({"url": grads, "bbox": [12, 21, 14, 23], "name": "Area"}))
+            };
+            if control.looked() <= looks {
+                result.unwrap();
+                break;
+            }
+            looks += 1;
+            assert!(looks < 256, "a GrADS box looks at Cancel 256 times or more");
+            assert!(
+                result.as_ref().is_err_and(|e| e.contains("cancelled")),
+                "a GrADS box ran on after a Cancel at look {looks}: {result:?}"
+            );
+            assert!(contents(&area.project) == before, "a GrADS box cancelled at look {looks} changed the project");
+        }
+        // Its looks, each one pinned: the rows read and then, before and after the GeoTIFF is written,
+        // its own and the command's. One taken away (the last, say) leaves 5.
+        assert_eq!(looks, 6, "a GrADS box looks at Cancel {looks} times");
         let mut area = Session::new(Project::default());
         let before = contents(&area.project);
         let control = Control::cancelled_at_look(1);
@@ -387,8 +436,11 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
             let _progress = rustgis_data::progress::install(Some(control.clone()));
             area.run("layer.addUrl", &json!({"url": format!("{base}/points.fgb"), "bbox": [0, 0, 2, 2], "name": "Area"}))
         };
-        assert!(result.as_ref().is_err_and(|e| e.contains("cancelled")), "a vector area read ran on after Cancel: {result:?}");
-        assert!(control.looked() > 0, "a vector area read never looks at Cancel");
+        assert!(
+            result.as_ref().is_err_and(|e| e.contains("cancelled")),
+            "a vector area read ran on after Cancel: {result:?}. Propagate the cancellation error before publishing the result"
+        );
+        assert!(control.looked() > 0, "a vector area read never looks at Cancel: check the existing Control between items of long work");
         assert!(contents(&area.project) == before, "a vector area read changed the project after Cancel");
     }
     // A Shapefile and a GeoJSON file read in place are opened on the same queue: the Shapefile's
@@ -649,8 +701,11 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         } else {
             let control = Control::cancelled_once_started();
             let (result, _) = run.run(&control);
-            assert!(result.as_ref().is_err_and(|e| e.contains("cancelled")), "zarr.series ran on after Cancel: {result:?}");
-            assert!(control.looked() > 0, "zarr.series never looks at Cancel");
+            assert!(
+                result.as_ref().is_err_and(|e| e.contains("cancelled")),
+                "zarr.series ran on after Cancel: {result:?}. Propagate the cancellation error before publishing the result"
+            );
+            assert!(control.looked() > 0, "zarr.series never looks at Cancel: check the existing Control between items of long work");
         }
         assert!(contents(&s.project) == before, "zarr.series changed the project");
         let _ = std::fs::remove_dir_all(store);
@@ -708,7 +763,11 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         .into_iter()
         .filter_map(|spec| matches!(spec.off_the_window, crate::OffTheWindow::TableEdit { .. }).then_some(spec.id))
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(listed(&edits), table_edits, "add a new table worker here");
+    assert_eq!(
+        listed(&edits),
+        table_edits,
+        "match the edits list to the .table_edit(...) registry and give new commands a cancellable fixture"
+    );
     for (command, p) in edits {
         read(&s, command, &p);
         let script = json!({"script": format!("{command} {p}")});
@@ -813,6 +872,19 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     read(&s, "labels.report", &json!({"layer": "Cities"}));
     s.run("labels.enable", &json!({"layer": "Cities", "on": false})).unwrap();
     read(&s, "layer.reloadData", &json!({"layer": "towns in place"}));
+    // A raster read again in its other units (#3954).
+    {
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        let gt = GeoTransform { origin_x: 10.0, origin_y: 45.1, pixel_width: 0.05, pixel_height: -0.05 };
+        let cells = vec![vec![28.0, 30.0, 46.0, 3.0]];
+        let r = Raster::new("units", 2, 2, cells, gt, Crs::LonLat, None, ColorHint::Gray, "Int16").unwrap();
+        std::fs::write(out("units.tif"), geotiff::write(&r, 0).unwrap()).unwrap();
+        let scale = r#"<PAMDataset><PAMRasterBand band="1"><Scale>0.1</Scale></PAMRasterBand></PAMDataset>"#;
+        std::fs::write(out("units.tif.aux.xml"), scale).unwrap();
+        let mut units = world();
+        units.run("layer.addData", &json!({"path": out("units.tif")})).unwrap();
+        read(&units, "raster.scaled", &json!({"layer": "units"}));
+    }
     read(&s, "source.syncState", &json!({"layer": "towns"}));
     let graph = json!({"nodes": [
         {"id": "squares", "kind": "input", "layer": "Squares"},
@@ -909,7 +981,10 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     // The boundary sweep leaves out the reads that keep first-check coverage only, so the first-check
     // run is the one that must reach every read.
     if !boundaries {
-        assert_eq!(known, registered, "a declared read-ahead command is run here, or exempted with the reason it isn't");
+        assert_eq!(
+            known, registered,
+            "match the read-ahead cases to the .read_ahead(...) registry. Add a fixture for each new command, or explain why it cannot run here"
+        );
     }
 }
 
@@ -1177,12 +1252,14 @@ fn exercise(fixture: &Session, command: &str, p: &Value, kind: Kind, dir: &std::
             let stages = files(root).into_iter().filter(|(path, _)| path.to_string_lossy().contains(".unpacking-"));
             found.extend(stages.map(|(path, bytes)| (std::path::Path::new("packages").join(path), bytes)));
         }
-        if command == "source.publish"
-            && let Some(lock) = found.remove(std::path::Path::new(".towns.shp.rustgis-lock"))
-        {
-            // publish::source_lock deliberately keeps its empty sidecar: unlinking a lock
-            // could let concurrent publishers lock different inodes. It contains no data.
-            assert_eq!(lock, Some(Vec::new()), "the persistent publisher lock must be empty");
+        for name in [".towns.shp.rustgis-lock", ".towns.parquet.rustgis-lock"] {
+            if command == "source.publish"
+                && let Some(lock) = found.remove(std::path::Path::new(name))
+            {
+                // publish::source_lock deliberately keeps its empty sidecar: unlinking a lock
+                // could let concurrent publishers lock different inodes. It contains no data.
+                assert_eq!(lock, Some(Vec::new()), "the persistent publisher lock must be empty");
+            }
         }
         found
     };
@@ -1193,7 +1270,7 @@ fn exercise(fixture: &Session, command: &str, p: &Value, kind: Kind, dir: &std::
     let expected = if boundaries {
         let count = Control::cancelled_at_look(u64::MAX);
         kind.run(&mut normal, command, p, &count).unwrap_or_else(|e| panic!("{command} {p}: normal run: {e}"));
-        assert!(count.looked() > 0, "{command} {p}: never looks at Cancel");
+        assert!(count.looked() > 0, "{command} {p}: never looks at Cancel: check the existing Control between items of long work");
         // Kept from scratch, a keep looks between rows, not only once.
         assert!(bases.is_none() || count.looked() > 2, "{command} {p}: looked {} times; it kept nothing", count.looked());
         assert!(count.looked() < MAX_CHECKS, "{command} {p}: {} checks; shrink the fixture to fit the cap", count.looked());
@@ -1214,11 +1291,20 @@ fn exercise(fixture: &Session, command: &str, p: &Value, kind: Kind, dir: &std::
         let result = kind.run(&mut s, command, p, &control);
         let what = format!("{command} {p}, check {n} (looked {})", control.looked());
         if let Err(error) = &result {
-            assert!(error.contains("cancelled"), "{what}: {result:?}");
-            assert!(control.is_cancelled() && control.looked() >= n, "{what}: didn't reach Cancel");
-            assert!(contents(&s.project) == before, "{what}: project changed after Cancel");
-            assert!(history(&s) == undo, "{what}: history changed after Cancel");
-            assert!(files() == before_files, "{what}: partial output or changed input after Cancel");
+            assert!(error.contains("cancelled"), "{what}: {result:?}. Propagate the cancellation error from the interrupted work");
+            assert!(
+                control.is_cancelled() && control.looked() >= n,
+                "{what}: didn't reach Cancel. Check that the worker uses the supplied Control through completion"
+            );
+            assert!(
+                contents(&s.project) == before,
+                "{what}: project changed after Cancel. Stage changes until the work succeeds or restore the project on cancellation"
+            );
+            assert!(history(&s) == undo, "{what}: history changed after Cancel. Preserve both Undo and Redo until completion");
+            assert!(
+                files() == before_files,
+                "{what}: partial output or changed input after Cancel. Stage writes until completion and clean up on cancellation"
+            );
             if !boundaries {
                 return;
             }
@@ -1227,9 +1313,10 @@ fn exercise(fixture: &Session, command: &str, p: &Value, kind: Kind, dir: &std::
                 // opened again: the retry opens it again.
                 s.project.given.clone_from(&fixture.project.given);
             }
-            kind.run(&mut s, command, p, &Control::new()).unwrap_or_else(|e| panic!("{what}: retry: {e}"));
+            kind.run(&mut s, command, p, &Control::new())
+                .unwrap_or_else(|e| panic!("{what}: retry failed: {e}. Release resources and discard partial work when cancelling"));
         } else {
-            assert!(boundaries, "{what}: ran on after Cancel");
+            assert!(boundaries, "{what}: ran on after Cancel. Check Cancel during the work and propagate the cancellation error");
         }
         let (expected, complete_files) = expected.as_ref().unwrap();
         assert!(&contents(&s.project) == expected, "{what}: completion differs from normal run");

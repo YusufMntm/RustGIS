@@ -54,8 +54,10 @@ a table's selection or definition query yet.
 Click a column header to sort by it (a second click reverses the order, a third unsorts), click a row to select it (++ctrl++ or
 ++shift++ toggles it without clearing the other rows), and double-click a cell to change its value. **Selected only**
 keeps to the selected rows and **Filter rows…** keeps rows where any value contains the text typed,
-ignoring letter case. The toolbar opens Select By Attributes and zooms to, switches, clears or
-deletes the selection, adds or calculates a field, and calculates geometry attributes.
+ignoring letter case. While **Selected only** is on or **Filter rows…** has text, the toolbar says
+how many rows are shown (**3 of 24 rows shown**); if none are left, **No rows to show** appears under
+the column names. The toolbar opens Select By Attributes and zooms to, switches, clears or deletes
+the selection, adds or calculates a field, and calculates geometry attributes.
 The first column, **Feature ID**, shows each feature's identifier, not its current row position
 after sorting or filtering. It is not a dataset field: do not use it as a geoprocessing field name.
 
@@ -111,6 +113,13 @@ tooltip gives. Clear the alias and press Enter to show the field's name again. A
 renamed column is saved with the project and kept when Reload Data reads the layer again, and
 Undo takes the rename back. Scripts and the Assistant rename a column with `edit.fieldAlias`.
 
+**Delete Field** in the same menu removes the field and its values from the layer, with editing on
+or off. A notice says when labels, symbology, a diagram or attribute rules lose it. It is refused
+while the definition query, a display filter or the time slider uses the field. It is greyed on a
+layer read in place from its file (**Load All Features** first) and on a column that shares its
+name with an earlier one but for case. Undo brings it all back. The file or database table the
+layer came from keeps the field.
+
 **Statistics…** in the same menu shows the count, sum, mean, minimum, maximum and standard
 deviation of a number column in a small window, without making a table. With **Selected only** on
 it covers the selected rows, otherwise every row; the window says which. Rows the layer's
@@ -136,6 +145,8 @@ A text column's menu also has **Convert to Date** and **Convert to Date and Time
 (`edit.convertField`, `"type"`: `date` or `datetime`). A dialog lists only presets that read
 every non-empty value, with a few rows showing the result for each format. Choose a format and
 click **Convert**: `03/05/2026` means March 5 with **MM/DD/YYYY**, May 3 with **DD/MM/YYYY**.
+Formats that separate the year, month and day also read them without leading zeros, so
+**MM/DD/YYYY** reads `6/3/2021` too; formats without separators, such as **YYYYMMDD**, need both digits.
 No format is selected for you. Checking the column and converting run in the background on the
 desktop, with progress and **Cancel**. Changing the column while its dialog is open closes the
 dialog, so an old preview can't convert new text.
@@ -161,6 +172,15 @@ The dialog offers **M/D/YYYY h:MM:SS AM/PM** for text such as `6/23/2021 5:00:00
 ```json
 {"layer":"Permits","field":"issued","type":"datetime","format":"%-m/%-d/%Y %I:%M:%S %p"}
 ```
+
+To run a conversion from **Analyze › Script**, paste a complete command line such as:
+
+```text
+edit.convertField {"layer":"Permits","field":"issued","type":"date","format":"%-m/%-d/%Y"}
+```
+
+Put `"table"` in place of `"layer"` for a standalone table. The pattern `%-m/%-d/%Y`
+reads month first; use `%-d/%-m/%Y` for day first.
 
 `%y` requires `pivotYear`, the first year of a 100-year window (1 to 9900). For example,
 `"format":"%d/%m/%y","pivotYear":1926` maps `26` to 1926 and `25` to 2025. The dialog's
@@ -416,10 +436,24 @@ around a pole spans their longitudes (a flat polygon with no area, for points on
 and the tool says how many hulls have no area), not the cap they
 enclose on the ground. For the same reason a polygon whose ring goes around a pole without reaching
 it (written all the way round a parallel, say, rather than cut at ±180° and closed along the pole)
-is another shape in these coordinates, a line along that parallel; the tools that read areas in
-the plane (the overlays, joins, containment, zone, buffer and distance tools, Dissolve, Feature To
-Point, Count Points and Tabulate Intersection) say how many such rings they read, and in which layers, and leave
-the data as it is. The globe draws a long edge along the great circle between its ends, so near
+would be another shape in these coordinates, a line along that parallel; the tools that read areas
+in the plane (the overlays, joins, containment, zone, buffer and distance tools, Dissolve, Feature
+To Point, Count Points and Tabulate Intersection) read it instead as the same polygon cut at ±180°
+and closed along the pole, so they give what they give for that polygon. Its inside is the smaller
+of its two sides, with its edges straight in longitude and latitude: a ring along 80° N, written
+either way round, is the Arctic cap north of it. Where the source says each polygon lies on the
+left of its rings (a GeoParquet file whose `geo` metadata gives `"orientation": "counterclockwise"`,
+or a SQL Server `geography` column, by its left-hand rule), the side on the ring's left is inside
+(the side on a hole's right is cut out), so a ring running west along 80° N is everything south of
+it; a project keeps that for such a layer, and needs this release or a later one to open. Only the
+tools read it so: the layer keeps the ring as it was read, and an export writes it back unchanged.
+No file RustGIS writes says the polygons lie on the left of their rings, so an export of such a
+layer with a ring around a pole says that it reads back as its smaller side (`dropped.ring-side`),
+as Merge does where only some of its inputs say so; Merge keeps it where all of them do.
+A ring whose two sides are each within 1% of half the Earth (one along the equator, or within about
+half a degree of it), or that winds around more than 16 times, could be either hemisphere, as a ring through both poles that winds beyond one
+whole surface could be either side; it is left as it is, a line in these coordinates, and the tools
+say how many such rings they read, and in which layers. The globe draws a long edge along the great circle between its ends, so near
 a pole it shows a little poleward of where the tools take it: about 850 m at the middle of a 10°
 edge along 88°N (as everywhere, the tools take an edge as straight on the map, not on the globe).
 Beyond 85.05°, the dangle check measures line ends about their pole (on WGS 84's curvature there,
@@ -737,15 +771,18 @@ the input layers, temporary geometry on active workers and polygon-overlay scrat
 on the WGS 84 ellipsoid, independently of the map's display projection. Holes are subtracted
 regardless of ring winding, and multipart measurements are summed. Ring directions are
 normalized in continuous longitude space, so non-polar regions larger than half the Earth
-keep their full area and small antimeridian crossings stay small. Rings winding around a pole
-use the smaller polar region in either direction; reversing a ring does not select its global
-complement. Edges follow the shortest geodesics between vertices. The output fields remain
+keep their full area and small antimeridian crossings stay small. A ring that loops around a pole
+without being cut at ±180° encloses its smaller side, its edges straight in longitude and latitude,
+as the tools that read areas take it (above), or the side on its left where the source says so;
+reversing such a ring does not select its global complement, except where the source says its
+polygons lie on the left of their rings, where reversing a ring takes its other side. Edges follow the shortest geodesics between vertices. The output fields remain
 `area_km2`, `perimeter_km` and `length_km`; point coordinates are unchanged. A point layer gets
 `point_x` and `point_y`: longitude and latitude, or x and y in the projected system the layer is
 held in (see above). A feature with a place that can't be given in longitude/latitude, or lies
 beyond the poles (a latitude past ±90°), isn't measured, and a notice counts them.
 A ring through both poles can wind beyond one whole surface and bound no single
-region. Calculate Geometry Attributes refuses such input, with the numbers of affected rings
+region, and a ring looping around a pole whose two sides are each within 1% of half the Earth, or
+that winds around it more than 16 times, has no side to take. Calculate Geometry Attributes refuses such input, with the numbers of affected rings
 and features, before changing any fields. The attribute table's Calculate Geometry does the
 same for its chosen rows. Spatial Join's Largest overlap refuses affected selected target or
 join features before writing output. Ordinary polar caps and whole-world rectangles remain
@@ -755,15 +792,16 @@ The same WGS 84 measure backs the attribute table's **Calculate Geometry** (`edi
 unless it is given a projected `epsg`, where it is planar and differs: see [Editing](editing.md)), the
 [expressions](expressions.md#values)' `$area`, `$perimeter` and `$length`, the map's
 **Measure** tools on the Earth, and every network tool's edge and route lengths, so all of these
-read the same number for the same geometry, with one exception. A polygon ring with a full-turn
+read the same number for the same geometry. A polygon ring with a full-turn
 edge (-180° to 180° along a parallel that the ring reaches down one meridian and leaves back up
 the other, with the ring's turns leaving it closed around the globe), such as a globe-wide band, is
 measured along its parallels and meridians on the ellipsoid by all of them, its perimeter counting
 each whole parallel; a 180° to -180° edge anywhere else is a seam along the antimeridian (a
-polygon split there), measured as the meridian it runs along. A ring winding around a pole is
-measured as the region it traces by the attribute table
-and the Measure tools (a ring that goes all the way round at 60° N gives the larger region),
-while **Calculate Geometry Attributes** gives the smaller polar cap. On the Moon or another body, the Measure tools measure on
+polygon split there), measured as the meridian it runs along. A ring that loops around a pole
+without being cut at ±180° is measured by all of them as its smaller side (a ring that goes all the
+way round at 60° N gives the Arctic cap north of it, as one at 60° S gives the Antarctic), or the
+side on its left where the source says each polygon lies there, and has no area where its two sides
+are each within 1% of half the Earth. On the Moon or another body, the Measure tools measure on
 that body's sphere. **Mensuration Tools** (`raster.measure`) measure distances, areas and perimeters
 the same way, on the ellipsoid on the Earth and on the body's sphere elsewhere. A distance along the
 surface spaces its height samples along the path on the sphere and takes each step's ground run
@@ -2373,7 +2411,7 @@ too, so a file that opened earlier in the session can be refused later.
 | `bufferBytes`: memory for Buffer's output and Select Layer By Location's buffered selectors | 512 MiB (128 MiB in the web app) | the bytes themselves | 8 GiB |
 | `threadScratchBytes`: working memory a tool's threads take together, beyond one thread's | 256 MiB | a sixteenth of memory, on top of the quarter | 4 GiB |
 | `undoBytes`: estimated Undo and Redo step records, allocation keys, copied payloads such as embedded pictures, and the feature and raster data the steps alone retain | 256 MiB | the bytes themselves | 4 GiB |
-| `projectBytes`: the largest project file saved or opened (see [Projects](workspace.md#projects)) | 512 MiB | 5 bytes for each byte of the file (about 800 MiB for every 16 GB) | 4 GiB |
+| `projectBytes`: the largest project file saved or opened (see [Projects](workspace.md#projects)) | 512 MiB | 3 bytes for each byte of the file (about 1.3 GiB for every 16 GB) | 4 GiB |
 | `fileBytes`: the largest file read into memory whole (CityGML, CityJSON, zips, DXF, GeoJSON not read in place, and the like; KML, KMZ, LandXML, RSS, Atom and GeoRSS stay at 256 MiB, as does every file on a phone; see [Data formats](data-formats.md)) | 256 MiB | 8 bytes for each byte of the file (about 512 MiB for every 16 GiB) | 4 GiB |
 
 RustGIS keeps up to 200 Undo and Redo steps combined, within the `undoBytes` memory budget.
@@ -2716,8 +2754,14 @@ commands described here aren't on the tab or part of the extension, and run whet
   is `[column, row, x, y]` or `[column, row, x, y, on]`, with `on` `true`, `false`, `1` or `0`
   (another value is refused), and more than 1000 points are refused, with or without `transform`. The
   **Transformation** list picks the fit (*Shift and scale only*, the default, places the layer itself;
-  any other warps it into a new layer "<layer> georeferenced" and keeps the source, so each Apply
-  starts from the points' own pixels). **Check Fit** shows the RMSE and each point's residual and
+  any other warps it). Applying on a scan laid over the view (a picture with no place of its own, from a
+  file on this computer or held in the project) fits that layer itself (`keepSource`): the layer keeps its
+  file and the fit, each Apply starts again from the file's own pixels, the project saves the file's
+  reference and the points (not the warped pixels, which are made again on open), and Undo restores the
+  unfitted scan. Other layers get a new layer "<layer> georeferenced", as before. A fitted scan is
+  not picked with the mouse (its pixels are the warp's): type its points in the table. If its file is
+  missing on open the layer opens with a notice and no pixels; Repair Data Source relinks it, keeping the fit.
+  **Check Fit** shows the RMSE and each point's residual and
   leave-one-out error for the chosen transformation, and **Compare All** the RMSE and leave-one-out
   error of every transformation, the recommended one starred, with why one can't be fitted under the
   table. A warp, Check Fit and Compare All run on a thread of their own with progress and Cancel; a
@@ -2727,6 +2771,14 @@ commands described here aren't on the tab or part of the extension, and run whet
   it holds: each point's residual in pixels and map units, the RMSE, and each point's error when
   it is left out of the fit. With `compare` it fits them all and recommends the simplest whose
   leave-one-out error is close to the best.
+- **Load Points…** and **Save Points…** in the Georeference section read and write the control points
+  table as a QGIS `.points` file, an IIIF Georeference Annotation (`.json`) or a CSV/TXT file, in
+  the desktop app, the browser and on a phone (see Control point files in [Rasters](data-formats.md#rasters)).
+  A table with typed points asks first: **Replace**, **Add** (the file's points are brought to the
+  table's system) or **Cancel**. Numbers in a CSV/TXT file take a decimal point; a file with decimal
+  commas is refused. **Read Control Points** (`raster.gcpRead`, the file's text in, the
+  points out) and **Write Control Points** (`raster.gcpWrite`, the points in, the text out) are the
+  commands behind them, for the command line, Python and MCP.
 - **Spectral Analysis** (`raster.spectral`) charts a multiband raster's spectral profile: every
   band's value at points on the map, to compare the signatures of water, vegetation, soil or roofs
   before drawing training samples for a classification. Pick the raster, turn on **Pick Points** and

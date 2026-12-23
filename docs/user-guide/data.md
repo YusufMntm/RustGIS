@@ -29,7 +29,7 @@ Formats](data-formats.md).
 | GRIB editions 1 and 2, simple packing, GRIB2's complex packing and its CCSDS packing on latitude/longitude grids (`.grb`, `.grib`, `.grb2`, `.grib2`) | Yes | No |
 | SRTM height tiles (`.hgt`) and DTED (`.dt0`–`.dt2`) | Yes | No |
 | Arc/Info binary grids (a folder with `hdr.adf`; integer cells, by path) | Yes (desktop, command line and Python) | No |
-| GrADS gridded binary (a `.ctl` descriptor and the data file it names) | Yes (by path on the desktop, command line and Python; by address) | By address (the same download path; not yet tried in a browser) |
+| GrADS gridded binary (a `.ctl` descriptor and the data file it names) | Yes (by path on the desktop, command line and Python; by address, where `layer.addUrl` with `"bbox"` fetches only the data file's rows that hold the box, by range) | By address (the same download path; not yet tried in a browser) |
 | Unreferenced TIFF and PNG scans; JPEG with `"as": "scan"` | Yes | GeoTIFF after georeferencing |
 | PDF pages: GeoPDFs placed by their coordinates, other pages as scans; a page with PDF layers as a group of them | Yes (desktop, command line and Python) | GeoTIFF after georeferencing |
 | Through GDAL: JPEG 2000, ERDAS Imagine, NetCDF, HDF, ENVI, SAGA… | Yes (desktop, when GDAL is installed) | No |
@@ -613,7 +613,8 @@ RustGIS doesn't link to DuckDB: it runs `duckdb`, which writes the result as Geo
 cache folder (`~/.cache/rustgis/duckdb` on Linux, `~/Library/Caches/RustGIS/duckdb` on macOS,
 `%LOCALAPPDATA%\RustGIS\cache\duckdb` on Windows, or `RUSTGIS_DUCKDB_CACHE`), sorted along a
 Hilbert curve with a bounding-box covering, so large results stream like any large GeoParquet
-(below). DuckDB Spatial is installed the first time (a download from DuckDB's extension
+(below). The file says its coordinate system both in its `geo` metadata and on its geometry
+column's Parquet type, so other programs reading the cached file find it either way. DuckDB Spatial is installed the first time (a download from DuckDB's extension
 repository). A database table is converted once and reused until the file changes; a query runs
 afresh each time. Projects convert a table again if the cached result is gone, but never run a
 query when they open: run it again. A database is read on its own, shut out of other files and web
@@ -1100,7 +1101,7 @@ it geocodes, and plugins need the network permission.
 ## Read an area from a web file
 
 In **Home › Add › Add Data › From URL…**, enter the address of an indexed FlatGeobuf or a
-GeoParquet with a bbox covering. To load an ordinary vector layer for analysis or editing,
+GeoParquet with a bbox covering or row-group statistics that give each group's box (GeoParquet 2.0). To load an ordinary vector layer for analysis or editing,
 fill in **Area** with four comma-separated coordinates in the file's coordinate system.
 RustGIS fetches byte ranges from the server and keeps whole features whose bounds touch the box.
 Use a smaller box if the read exceeds its feature or memory limit. If the server cannot serve
@@ -1876,6 +1877,16 @@ spectral profiles and the tools that read its file all give the values in physic
 window of one (`"bbox"`) is scaled as well. A raster from a web service (Add Service Layer: a
 GeoTIFF answer or a WCS coverage) and a raster a geoprocessing tool, a GeoLibre tool or a plugin
 makes are scaled in the same way; `"scaled": false` on `service.add` keeps a service's stored values.
+On a raster layer already added, **Show Stored Values** and **Show Physical Units** (its menu, the
+Source tab of its properties, or the `raster.scaled` command) read it again the other way, and Undo
+switches back. The style's ranges, classes, mask and Z factor are not converted. Switching is refused
+when the source, read again, gives no scale or offset or, for a file kept in the project, a different
+one: an upload or zip member whose scale came from its sidecar, or a scaled window of a cloud-optimised GeoTIFF added with a `"bbox"`,
+which the project keeps already scaled. It is refused too when the file no longer has the bands the
+style draws, or the map can no longer show it (a local engineering drawing and a place on the globe
+never share a map), and in the web app for a raster read from its address as the map draws (a tiled
+file read in place, or one behind a sign-in or on S3), which can't be checked before it is replaced.
+A GeoPackage coverage's scale and offset are always applied.
 A dated series and a data cube's file, drawn as tile layers, keep their stored values and say so,
 unless `"scaled": true` on Add Data or `layer.addUrl` asks for physical units: the map then draws
 their values scaled, and their stretch and a `range` given with it are in those units. Tile layers
@@ -2430,8 +2441,8 @@ itself, and so does another Symbology type. To put tones back on a relief with a
 color left out or `null` is its default, and a new object replaces the whole. Left out, the layer's tones
 are kept. A relief preset keeps them, and applied to a layer with a color ramp, which a preset leaves as
 it is, the tones are left out and that is said (`dropped.relief-color`). A file that sets tones beside a ramp or a light color is
-repaired as it opens (the tones are taken off, said as `changed.repaired`). A color ramp or a light color given with `"tones": null` to a toned relief takes the tones off, `layer.ramp` and another Symbology type do so without it, and tones given to a relief with a ramp take the ramp off; each is said as `dropped.relief-color`. A project that sets tones needs
-`shaded-relief-tones`. The Shaded Relief panel has no buttons for them yet.
+repaired as it opens (the tones are taken off, said as `changed.repaired`). A color ramp or a light color given with `"tones": null` to a toned relief takes the tones off, `layer.ramp` and another Symbology type do so without it, and tones given to a relief with a ramp or colored light take them off; each is said as `dropped.relief-color`. A project that sets tones needs
+`shaded-relief-tones`. In the Shaded Relief panel, **Tones** turns them on, with a color for the shadow, the flat ground and the highlight, and takes a color ramp or a colored light off when it does; unchecked, it takes the tones off.
 
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
 sky visibility and fill light) and its rock tint are blended between the cells' centres, as its

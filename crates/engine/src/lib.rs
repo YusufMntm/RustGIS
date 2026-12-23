@@ -17,7 +17,8 @@ pub mod durable;
 pub mod extensions;
 mod failure;
 #[cfg(not(target_arch = "wasm32"))]
-pub use failure::{BackgroundStart, StartedOn};
+pub use failure::BackgroundStart;
+pub use failure::{StartedOn, given_file};
 pub mod geometry_calc;
 pub mod grids;
 pub mod image_grid;
@@ -590,7 +591,7 @@ pub(crate) fn listed_text(v: Vec<notice_text::NoticeText>) -> notice_text::Notic
 }
 
 /// Layer names for a notice: the first [`NAMES_SAID`], each clipped, and how many more.
-fn names_said(names: &[String]) -> String {
+pub(crate) fn names_said(names: &[String]) -> String {
     let shown: Vec<String> = names.iter().take(NAMES_SAID).map(|n| clip(n, 80)).collect();
     match names.len().saturating_sub(NAMES_SAID) {
         0 => shown.join(", "),
@@ -912,10 +913,41 @@ pub(crate) fn bug(what: &str, payload: &(dyn std::any::Any + Send)) -> String {
     rustgis_data::incident::bug(what, payload)
 }
 
-/// What a command run worked on, as its parameters name it, for the messages it says: a layer, a
-/// table or an input by name, cut short. File paths are left out, as they can hold a login.
-fn run_target(params: &Value) -> Option<String> {
-    let name = ["layer", "table", "input", "map"].iter().find_map(|key| params.get(*key).and_then(Value::as_str))?;
+impl Session {
+    /// The tool a top-level command runs, by name, with the tool's own parameters: `gp.run`'s, or
+    /// the run on another thread that `gp.finish` lands (only when the current caller owns it).
+    fn run_tool(&self, command: &str, params: &Value) -> Option<(String, Value)> {
+        match command {
+            "gp.run" => {
+                let spec = params.get("tool").and_then(Value::as_str).and_then(crate::cmd::gp::resolve_tool)?;
+                Some((spec.name.to_string(), params.get("params").cloned().unwrap_or(Value::Null)))
+            }
+            "gp.finish" => {
+                let id = params.get("id").and_then(Value::as_u64)?;
+                self.pending
+                    .iter()
+                    .find(|run| run.id == id && self.same_owner(&run.continuation).is_ok())
+                    .map(|run| (run.tool.clone(), run.params.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// What a tool's inner parameters worked on, only while it names a layer in the map in view or
+    /// a table in the project, as a tool binds its input: otherwise the tool reads it as a file (some
+    /// accept an on-disk path in `input`), which a run's target never names, even when another map
+    /// has a layer of that name.
+    pub(crate) fn tool_run_target(&self, params: &Value) -> Option<String> {
+        let name = ["layer", "input"].iter().find_map(|key| params.get(*key).and_then(Value::as_str))?;
+        let name = name.trim();
+        if self.map().layer_by_name(name).is_none() && crate::project::find_table(&self.project.tables, name).is_none() {
+            return None;
+        }
+        format_run_target(name)
+    }
+}
+
+fn format_run_target(name: &str) -> Option<String> {
     let name = name.trim();
     if name.is_empty() {
         return None;
@@ -927,6 +959,13 @@ fn run_target(params: &Value) -> Option<String> {
         cut.push('…');
     }
     Some(cut)
+}
+
+/// What a command run worked on, as its parameters name it, for the messages it says: a layer, a
+/// table or an input by name, cut short. File paths are left out, as they can hold a login.
+fn run_target(params: &Value) -> Option<String> {
+    let name = ["layer", "table", "input", "map"].iter().find_map(|key| params.get(*key).and_then(Value::as_str))?;
+    format_run_target(name)
 }
 
 /// An undo or redo step: the project before it, the layout open then, its label, who made it,
@@ -1234,11 +1273,15 @@ pub struct Session {
     /// (`map.addTiles` with `"view": true`), or a PMTiles/MBTiles archive whose bounds it goes to, and the
     /// camera and owning map instance then: moved or switched since, the map stays.
     pub style_view: Option<(rustgis_map::TileLayer, Camera, u64)>,
-    /// Whether commands wait for in-place raster overviews and assigned point cloud opens.
+    /// Whether commands wait for in-place raster overviews, assigned point cloud opens and, as a
+    /// project or layer file opens, its saved conversions.
     /// The command line, Python and tests wait, with bounded waits on native targets.
     /// Desktop and browser sessions take the results as the map draws. Failed raster reads
     /// can retry through [`Session::read_in_place_again`].
     pub in_place_wait: bool,
+    /// Set by the app around the `raster.gcpRead` of a file the user picked: a system its text defines is that file's
+    /// and isn't counted as typed in a command. Not a parameter, which any caller could give.
+    pub picked_file_text: bool,
     /// [`Session::read_in_place_again`] has started a read since this was last cleared, from a
     /// command or a frame: a copy of the maps made before doesn't have it.
     pub in_place_retried: bool,
@@ -2005,6 +2048,8 @@ impl Session {
         // cloud-optimised GeoTIFFs' overviews for raster layers read in place.
         render::rustgis_tiles::remote::install();
         map::raster::set_in_place_reader(render::rustgis_tiles::cog::raster::overview);
+        // A scan fitted to control points is warped again as its project opens.
+        cmd::imagery::register_georef();
         // A large tiled GeoTIFF on this computer is read in place too, on the desktop (#2761).
         #[cfg(not(target_arch = "wasm32"))]
         map::raster::set_tiled_probe(crate::cmd::raster::tiled_in_place);
@@ -2058,6 +2103,7 @@ impl Session {
             view_size: (1200.0, 720.0),
             style_view: None,
             in_place_wait: true,
+            picked_file_text: false,
             in_place_retried: false,
             on_window_thread: false,
             notices: Vec::new(),
@@ -2444,6 +2490,12 @@ impl Session {
         self.with_deferred_downloads(|s| s.run(id, params))
     }
 
+    /// [`Session::run_leaving_downloads`], its error kept with what is known of it as
+    /// [`Session::run_detailed`] keeps it: for a plugin's command the window runs.
+    pub fn run_detailed_leaving_downloads(&mut self, id: &str, params: &serde_json::Value) -> RunResult {
+        self.with_deferred_downloads(|s| s.run_detailed(id, params))
+    }
+
     /// Restores the caller's download mode after a UI plugin invocation, including a failed one.
     pub(crate) fn with_deferred_downloads<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let was = std::mem::replace(&mut self.leave_downloads, true);
@@ -2726,6 +2778,7 @@ impl Session {
         // A run of its own for a top-level command: its messages are grouped by it, and the pane can
         // undo back to before it.
         let previous_run = outermost.then(|| {
+            let tool = self.run_tool(id, params);
             self.runs = self.runs.wrapping_add(1);
             let run = rustgis_data::diagnostics::Run {
                 id: self.runs,
@@ -2734,7 +2787,8 @@ impl Session {
                 command: source.unwrap_or("unknown command").to_string(),
                 before: self.state,
                 after: None,
-                target: run_target(params),
+                target: run_target(params).or_else(|| tool.as_ref().and_then(|(_, inner)| self.tool_run_target(inner))),
+                tool: tool.map(|(name, _)| name),
             };
             let previous = self.run.replace(run);
             if let Some(on_run) = self.on_run.as_mut() {
@@ -4059,7 +4113,7 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         for layer in self.project.maps.iter_mut().flat_map(|map| &mut map.layers) {
             if layer.source.as_ref().is_some_and(rustgis_map::source::SourceLayer::reconversion_landed)
-                && let Err(e) = layer.open_saved_source()
+                && let Err(e) = layer.open_saved_source(false)
             {
                 log::warn!("{}: {e}", layer.name);
             }
@@ -4082,15 +4136,22 @@ impl Session {
         let mut not_utf8 = Vec::new();
         let mut converted = Vec::new();
         let mut source_errors = notice_text::SourceFailures::default();
+        let mut address_errors = notice_text::SourceFailures::default();
         for map in &mut self.project.maps {
             for layer in &mut map.layers {
-                // Only a source with a local file is said here; others keep their error for their own reports.
+                // Only a source with a local file, or converted from an address, is said here; others
+                // keep their error for their own reports.
                 if let Some(source) = &mut layer.source
                     && source.linked_file().is_some()
                     && let Some(error) = source.error_unsaid()
                     && let Some(path) = source.linked_file()
                 {
                     source_errors.push(&error, format!("{}: {path}", layer.name));
+                }
+                if let Some(source) = layer.source.as_mut().filter(|source| source.converted_from_address())
+                    && let Some(error) = source.error_unsaid()
+                {
+                    address_errors.push(&error, layer.name.clone());
                 }
                 // Values in date fields that weren't dates, once for a layer read in place.
                 let (unread, rounded) = layer.source.as_mut().map(|source| source.take_unread_dates()).unwrap_or_default();
@@ -4148,13 +4209,15 @@ impl Session {
         for note in cmd::project::conversion_notices(converted) {
             self.say(note);
         }
+        // A conversion made again off the frame that failed, its saved one shown instead (#5113).
+        cmd::project::say_conversion_fallbacks(self);
         for (loss, note) in not_utf8 {
             match loss {
                 Some(code) => self.notify_loss(code, note),
                 None => self.notify_text(note, false),
             }
         }
-        for message in source_errors.notices(true) {
+        for message in source_errors.notices(true).chain(address_errors.notices(false)) {
             // The layers stay without their data, so `--strict` stops on it like the other kinds;
             // Warning matches the other `dropped.unreadable-layer` notices because the project
             // still opens and the affected layer is listed under Needs attention (#4792).
@@ -4398,9 +4461,10 @@ impl Session {
         }
     }
 
-    /// Installs point clouds whose assigned CRS requires an asynchronous reopen. Headless
-    /// sessions need their extents and counts immediately. Window sessions take the opens as
-    /// they draw. All pending point clouds share one deadline.
+    /// Installs point clouds and other pending local vector opens (such as FlatGeobuf date scans)
+    /// whose opening runs off the frame. Headless sessions need their extents, counts and opening
+    /// notes immediately; window sessions take the opens as they draw. All pending sources share
+    /// one deadline, reusing `rustgis_data::raster::IN_PLACE_WAIT` on purpose.
     fn wait_in_place_point_clouds(project: &mut Project, in_place_wait: bool) -> Result<Vec<String>, String> {
         #[cfg(not(target_arch = "wasm32"))]
         if in_place_wait {
@@ -4410,12 +4474,15 @@ impl Session {
             let mut warnings = Vec::new();
             let still = current_still();
             for l in project.maps.iter_mut().flat_map(|m| &mut m.layers) {
-                if let Some(src) = l.source.as_mut().filter(|src| src.reopens_assigned_point_cloud() && !src.is_open() && src.is_pending())
-                {
+                if let Some(src) = l.source.as_mut().filter(|src| {
+                    (src.reopens_assigned_point_cloud() && !src.is_open() && src.is_pending())
+                        || (src.local_opening() && !src.saved_conversion_opening())
+                }) {
+                    let point_cloud = src.reopens_assigned_point_cloud();
                     let result = src.wait_open_in_place(deadline.saturating_duration_since(web_time::Instant::now()));
                     // Revocation fails the command. An unreadable or timed-out layer is reported.
                     check_still(&still)?;
-                    if let Err(error) = result {
+                    if point_cloud && let Err(error) = result {
                         warnings.push(format!("{}: {error}", l.name));
                     }
                 }

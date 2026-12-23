@@ -91,6 +91,12 @@ pub struct RasterLayer {
     /// An extent placement embeds the turned pixels and keeps their file grid here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_exif: Option<rustgis_data::raster::ScanExif>,
+    /// For a scan fitted to control points and kept adjustable: the fit (the `raster.georeference`
+    /// parameters that make it: points, transform, systems, resampling). The layer's file or bytes
+    /// stay the scan; its warped pixels are not saved, they are made again from the file as the
+    /// project opens (see [`set_georef_applier`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub georef: Option<serde_json::Value>,
     /// For the rows of a box read from a GRIB record (#3055): the record's address, range and box,
     /// saved with the box's cells the layer holds, so a project reopened says which window it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -304,6 +310,27 @@ fn in_place_reader() -> &'static Mutex<Option<InPlaceReader>> {
 /// which checks addresses and signs requests; this crate does no networking).
 pub fn set_in_place_reader(f: impl Fn(&str, InPlaceRead) + Send + Sync + 'static) {
     *in_place_reader().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+}
+
+type GeorefApplier = Arc<dyn Fn(Raster, &serde_json::Value) -> Result<Raster, String> + Send + Sync>;
+
+fn georef_applier() -> &'static Mutex<Option<GeorefApplier>> {
+    static A: std::sync::OnceLock<Mutex<Option<GeorefApplier>>> = std::sync::OnceLock::new();
+    A.get_or_init(Mutex::default)
+}
+
+/// Sets how a scan is warped onto its control points ([`RasterLayer::georef`]): the engine's, as
+/// the warp lives in a crate this one can't depend on. It runs where the scan is read, off the window.
+pub fn set_georef_applier(f: impl Fn(Raster, &serde_json::Value) -> Result<Raster, String> + Send + Sync + 'static) {
+    *georef_applier().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+}
+
+fn apply_georef(raster: Raster, fit: &serde_json::Value) -> Result<Raster, String> {
+    let apply = georef_applier().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match apply {
+        Some(apply) => apply(raster, fit),
+        None => Err("this program can't fit a scan to its control points".to_string()),
+    }
 }
 
 type TiledProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -725,6 +752,8 @@ impl RasterLayer {
             time_zarr: None,
             placement: self.placement,
             scan_exif: self.placement.and(self.scan_exif),
+            // Its read applied the fit, so the layer keeps it.
+            georef: self.georef.clone(),
             rows: None,
             // Kept for a GrADS descriptor whose read kept its UNDEF cells: another file has no
             // UNDEF, and one with none to keep (a NaN UNDEF, no cell equal to it) has no choice.
@@ -805,6 +834,7 @@ impl RasterLayer {
             time_zarr: None,
             placement: None,
             scan_exif: None,
+            georef: None,
             rows: None,
             undef_kept: false,
             style,
@@ -883,6 +913,7 @@ impl RasterLayer {
             time_zarr: None,
             placement: None,
             scan_exif: None,
+            georef: None,
             rows: None,
             undef_kept: false,
             style,
@@ -966,6 +997,7 @@ impl RasterLayer {
             time_zarr: None,
             placement: None,
             scan_exif: None,
+            georef: None,
             rows: None,
             undef_kept: false,
             style: RasterStyle::placeholder(),
@@ -1208,6 +1240,65 @@ impl RasterLayer {
         self.reload_in(true)
     }
 
+    /// Whether its pixels are read from a GeoPackage, whose coverage's scale and offset are
+    /// always applied: [`RasterLayer::scaled`] changes nothing there.
+    pub fn reads_geopackage(&self) -> bool {
+        use rustgis_data::{login_address, s3_address};
+        let name = if self.embedded.is_some() {
+            self.file_name.as_deref()
+        } else {
+            // A local file's name may hold the `?` and `#` that end an address's.
+            self.path.as_deref().map(|path| {
+                let inner = login_address::inner(s3_address::inner(path));
+                if inner.contains("://") { inner.split(['?', '#']).next().unwrap_or(inner) } else { inner }
+            })
+        };
+        name.is_some_and(rustgis_data::raster::is_gpkg_name)
+    }
+
+    /// The other units its values can be read again in ([`RasterLayer::read_scaled`], `true`:
+    /// physical), `None` when there is nothing to switch: unread, no scale or offset that can be
+    /// applied, or a GeoPackage's (#3954). `None` too in the browser for a file read from its
+    /// address as the map draws, whose new read couldn't be checked before it replaced this one.
+    pub fn other_units(&self) -> Option<bool> {
+        let data = self.data.as_ref().filter(|_| !self.reads_geopackage())?;
+        if cfg!(target_arch = "wasm32") && self.reads_later_in_browser() {
+            return None;
+        }
+        if data.in_physical_units { Some(false) } else { data.applicable_scales().iter().any(Option::is_some).then_some(true) }
+    }
+
+    /// The layer read again from its source with its bands' scales and offsets applied or not
+    /// ([`RasterLayer::scaled`], #3954), this one left as it was. Waited for natively, a download
+    /// too; in the browser one read by its address has no pixels yet, and lands as the map draws.
+    pub fn read_scaled(&self, scaled: bool) -> Result<RasterLayer, String> {
+        let mut layer = self.clone().with_scaled(scaled);
+        layer.reset_replacement_read();
+        self.open_guard.with(|| {
+            layer.reload()?;
+            #[cfg(not(target_arch = "wasm32"))]
+            layer.wait_for_read(Instant::now() + rustgis_data::raster::IN_PLACE_WAIT)?;
+            Ok::<(), String>(())
+        })?;
+        Ok(layer)
+    }
+
+    /// Whether [`RasterLayer::reload`] downloads the file through a sign-in or from S3.
+    fn downloads_through_wrapper(&self) -> bool {
+        self.embedded.is_none()
+            && self.path.as_deref().is_some_and(|p| {
+                rustgis_data::login_address::is_wrapper(p)
+                    || rustgis_data::s3_address::is_wrapper(p)
+                    || p.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("s3://"))
+            })
+    }
+
+    /// Whether the browser's [`RasterLayer::reload`] is still reading as it returns: a file read in
+    /// place, or one downloaded through a sign-in or from S3.
+    pub fn reads_later_in_browser(&self) -> bool {
+        self.time_zarr.is_none() && (self.reads_in_place() || self.downloads_through_wrapper())
+    }
+
     /// [`RasterLayer::reload`] without waiting for a layer read in place: its overview lands as
     /// the map draws ([`RasterLayer::poll_reload`]), natively as in the browser, so a command on
     /// the desktop's own thread isn't held by a slow host. The error is a read that can't start.
@@ -1280,12 +1371,8 @@ impl RasterLayer {
                 Ok(()) => return Ok(()),
             }
         }
-        if self.embedded.is_none()
-            && let Some(path) = self.path.as_deref().filter(|p| {
-                rustgis_data::login_address::is_wrapper(p)
-                    || rustgis_data::s3_address::is_wrapper(p)
-                    || p.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("s3://"))
-            })
+        if self.downloads_through_wrapper()
+            && let Some(path) = self.path.as_deref()
         {
             let name = rustgis_data::login_address::inner(rustgis_data::s3_address::inner(path))
                 .split(['?', '#'])
@@ -1725,6 +1812,8 @@ impl RasterLayer {
             time_zarr,
             placement,
             scan_exif: _, // Applied to the pixels in data.
+            // Made again from the file as the layer is read, not what draws.
+            georef: _,
             // Where its cells came from, not how they draw.
             rows: _,
             // How its pixels were read, which `data` holds.
@@ -1777,6 +1866,47 @@ impl RasterLayer {
             look: look.clone(),
             data: Arc::downgrade(data.as_ref()?),
         })
+    }
+
+    /// Whether it is a scan laid over the view that is read from a file on this computer or held bytes:
+    /// what a fit kept on the layer (`keepSource`) is made again from.
+    pub fn is_keepable_scan(&self) -> bool {
+        // One read at reduced size is not the file's pixels: kept for a fit only when read whole.
+        self.placement.is_some()
+            && self.data.as_ref().is_none_or(|d| d.overview.is_none() && !d.in_physical_units)
+            && (self.embedded.is_some() || self.path.as_deref().is_some_and(crate::paths::is_local))
+    }
+
+    /// The scan as its file reads, laid as it was when added and not yet fitted ([`RasterLayer::georef`]
+    /// left out): the pixels its control points are in. Waited for, so for a thread of its own; one read
+    /// of the whole file, with no Cancel look inside it (the caller looks before). For a file on this computer
+    /// or held bytes: the caller refuses a web address (see [`RasterLayer::is_keepable_scan`]).
+    pub fn read_source(&self) -> Result<Raster, String> {
+        // Its own file is read again under the open guard it kept, as `relinked` does.
+        self.open_guard.with(|| self.read_source_here())
+    }
+
+    fn read_source_here(&self) -> Result<Raster, String> {
+        let mut source = self.clone();
+        source.georef = None;
+        let read = if let Some(bytes) = &source.embedded {
+            read_held(
+                source.file_name.as_deref().unwrap_or("raster.tif"),
+                bytes.clone(),
+                source.subdataset.as_deref(),
+                source.crs.as_deref(),
+                source.scan_placement(),
+                source.scan_exif,
+            )
+        } else if let Some(p) = &source.path {
+            source.read_placed(p, source.subdataset.as_deref(), true)
+        } else {
+            return Err("the raster has no source".to_string());
+        };
+        let name = if source.embedded.is_some() { source.file_name.as_deref() } else { source.path.as_deref() };
+        let mut r = read.map_err(|e| read_error(&e, name))?;
+        physical_units(&mut r, source.scaled);
+        Ok(r)
     }
 
     /// Whether it is drawn with cast shadows, sky visibility or texture (Shaded Relief with a
@@ -2494,15 +2624,24 @@ fn read_error(e: &rustgis_data::DataError, file: Option<&str>) -> String {
 }
 
 /// The box and pixel order used when a scan was added, also for a background read.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ScanPlacement {
     bbox: [f64; 4],
     exif: Option<rustgis_data::raster::ScanExif>,
+    /// The fit the scan is warped by once placed ([`RasterLayer::georef`]).
+    georef: Option<Arc<serde_json::Value>>,
+    /// Its values are read in physical units (their file's scale and offset applied after the read).
+    scaled: bool,
 }
 
 impl RasterLayer {
     fn scan_placement(&self) -> Option<ScanPlacement> {
-        self.placement.map(|bbox| ScanPlacement { bbox, exif: self.scan_exif })
+        self.placement.map(|bbox| ScanPlacement {
+            bbox,
+            exif: self.scan_exif,
+            georef: self.georef.clone().map(Arc::new),
+            scaled: self.scaled,
+        })
     }
 }
 
@@ -2780,10 +2919,17 @@ impl WholeRead {
                         held.bytes.clone(),
                         self.subdataset.as_deref(),
                         self.crs.as_deref(),
-                        self.placement,
+                        self.placement.clone(),
                         held.exif,
                     ),
-                    None => read_placed(&self.path, self.subdataset.as_deref(), self.crs.as_deref(), self.placement, true, self.undef_kept),
+                    None => read_placed(
+                        &self.path,
+                        self.subdataset.as_deref(),
+                        self.crs.as_deref(),
+                        self.placement.clone(),
+                        true,
+                        self.undef_kept,
+                    ),
                 };
                 if let (Some(capture), Some(sink)) = (&capture, &self.inputs) {
                     *sink.lock().unwrap_or_else(|e| e.into_inner()) = capture.inputs();
@@ -3020,7 +3166,18 @@ pub fn physical_units(raster: &mut Raster, scaled: bool) -> rustgis_data::raster
 /// Reapplies a scan's placement to pixels read again, without copying their bands.
 fn placed(raster: Raster, placement: Option<ScanPlacement>) -> rustgis_data::Result<Raster> {
     match placement {
-        Some(ScanPlacement { bbox, exif }) => raster.into_saved_scan(bbox, exif),
+        Some(ScanPlacement { bbox, exif, georef, scaled }) => {
+            let laid = raster.into_saved_scan(bbox, exif)?;
+            match georef {
+                // Its file's scale and offset come after the read, so the fit would be made on stored values: not
+                // what the Apply (which refuses such a file) warped.
+                Some(_) if scaled && laid.has_applicable_scale() => Err(rustgis_data::DataError::of_conversion(
+                    "this file gives a scale and offset: a scan fitted to control points is not read in physical units".to_string(),
+                )),
+                Some(fit) => apply_georef(laid, &fit).map_err(rustgis_data::DataError::of_conversion),
+                None => Ok(laid),
+            }
+        }
         None => Ok(raster),
     }
 }
@@ -4218,7 +4375,7 @@ impl RasterStyle {
     /// Whether the style holds values of the raster's own (fixed bounds, classes, a mask), or
     /// lights them as heights: what draws otherwise when the values are the other way round. A
     /// stretch worked out from the pixels draws the same ([`Normalizer::drawn`]).
-    fn names_values(&self) -> bool {
+    pub fn names_values(&self) -> bool {
         !matches!(self.renderer, RasterRenderer::Stretch { .. } | RasterRenderer::Rgb { .. })
             || matches!(self.stretch, Stretch::Custom { .. })
             || self.mask != RasterMask::default()
@@ -5541,6 +5698,7 @@ impl RasterLayer {
             time_zarr,
             placement: _,
             scan_exif: _,
+            georef: _,
             rows,
             undef_kept: _,
             style: _,

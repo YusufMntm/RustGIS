@@ -14,6 +14,7 @@ use crate::report::StatKind;
 use crate::symbology::Dash;
 use crate::{Camera, Layer, Map, Rgba};
 
+mod bivariate;
 mod chart;
 mod colorbar;
 mod elements;
@@ -29,6 +30,7 @@ mod section;
 mod stats;
 mod text;
 
+pub use bivariate::*;
 pub use chart::*;
 pub use colorbar::*;
 pub use elements::*;
@@ -208,8 +210,8 @@ pub struct Element {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<Anchor>,
     /// The soft shadow it casts on what is under it (#3458); none by default, so a layout saved
-    /// before keeps its look and its bytes. Only a rectangle and an ellipse draw one so far
-    /// ([`ElementKind::casts_shadow`]).
+    /// before keeps its look and its bytes. A rectangle, an ellipse, a map frame, a picture and a
+    /// text with a background draw one ([`Element::casts_shadow`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow: Option<Shadow>,
     pub kind: ElementKind,
@@ -434,6 +436,12 @@ impl Element {
     pub fn background_box(&self) -> (f64, f64, f64, f64) {
         let pad = self.background.map_or(0.0, |b| b.padding);
         (self.x - pad, self.y - pad, self.w + 2.0 * pad, self.h + 2.0 * pad)
+    }
+
+    /// Whether it draws the soft shadow it is given (#3458): a kind that casts one of its own shape
+    /// ([`ElementKind::casts_shadow`]), or a text with a background, which casts the background's.
+    pub fn casts_shadow(&self) -> bool {
+        self.kind.casts_shadow() || (matches!(self.kind, ElementKind::Text { .. }) && self.background.is_some())
     }
 
     /// How far it is turned about its centre, in degrees clockwise: a text's `rotation`, 0 for a
@@ -949,6 +957,8 @@ impl Layout {
             }
             let mut cut = e.name.chars().nth(200).is_some();
             e.name = e.name.chars().take(200).collect();
+            // As it is drawn: a range with nothing to draw a row between is drawn as bars (#5314).
+            let range = e.kind.chart_form() == Some(ChartForm::Range);
             match &mut e.kind {
                 ElementKind::MapFrame {
                     center,
@@ -1060,6 +1070,8 @@ impl Layout {
                     show_layer_names,
                     class_labels,
                     hidden_classes,
+                    headings,
+                    patches,
                     show_counts,
                     subtitle,
                     sizes,
@@ -1087,6 +1099,8 @@ impl Layout {
                         .map(|w| w.clamp(*LEGEND_WRAP_RANGE.start(), *LEGEND_WRAP_RANGE.end()));
                     cut |= class_labels.clamp();
                     cut |= hidden_classes.clamp();
+                    cut |= headings.clamp();
+                    cut |= patches.clamp();
                     *text_size = layout_text_in_range(*text_size, LEGEND_TEXT_PT);
                     // A file's unknown name or wrong kind of value is read as a marker: back to the
                     // default.
@@ -1110,8 +1124,13 @@ impl Layout {
                     column_breaks.truncate(MAX_LEGEND_COLUMNS - 1);
                     cut |= column_breaks.len() < broken;
                     *columns = legend_columns_in_range(*columns);
-                    // One row sets the columns: what the commands refuse beside it goes.
-                    if *one_row {
+                    // Headings lay their blocks in the columns (#5196): what the commands refuse
+                    // beside them goes, before one row could set the columns and fit.
+                    if !headings.is_empty() {
+                        *one_row = false;
+                        column_breaks.clear();
+                    } else if *one_row {
+                        // One row sets the columns: what the commands refuse beside it goes.
                         *columns = 1;
                         column_breaks.clear();
                         *fit = match *fit {
@@ -1178,9 +1197,19 @@ impl Layout {
                 }
                 // A maximum the chart can't draw to (only a hand-edited file has one) gives it its
                 // bars' own scale back, counted with the values out of range (#2487 part 4); a bar
-                // outline's width past 5 points is held to them, and one below 0 let go (part 4b).
-                ElementKind::Chart { max, bar_outline, .. } => {
-                    *max = chart_max(*max);
+                // outline's width past 5 points is held to them, and one below 0 let go (part 4b). A
+                // range's scale (#5314) ends at any number, kept too for bars with a second field,
+                // which may be a range again; the names of its ends are cut at the most characters a
+                // command gives them.
+                ElementKind::Chart { max, bar_outline, field2, end_names, .. } => {
+                    if !range && field2.is_none() {
+                        *max = chart_max(*max);
+                    }
+                    for name in end_names.iter_mut().flatten() {
+                        let end = name.char_indices().nth(MAX_END_NAME_CHARS).map_or(name.len(), |(i, _)| i);
+                        cut |= end < name.len();
+                        name.truncate(end);
+                    }
                     *bar_outline = chart_outline(*bar_outline);
                 }
                 ElementKind::ScaleBar {
@@ -1226,14 +1255,15 @@ impl Layout {
                 // dropped.
                 ElementKind::Picture { source, .. } if source.as_deref().is_some_and(|s| !picture_source_kept(s)) => *source = None,
                 ElementKind::Profile(p) => cut |= p.clamp(),
+                ElementKind::Bivariate(key) => cut |= key.clamp(),
                 _ => {}
             }
             // A map frame draws its map and its paper itself: a background on one (a hand-edited
             // file) is dropped.
             e.background = e.background.filter(|_| e.kind.takes_background()).map(Background::clamped);
-            // A shadow on a kind that doesn't cast one yet (a hand-edited or imported file) would
-            // draw nothing: it goes. One out of range is brought into it, as it draws. Both counted.
-            e.shadow = e.shadow.filter(|_| e.kind.casts_shadow()).map(|s| s.drawn());
+            // A shadow on an element that casts none (a line, a text without a background; a
+            // hand-edited or imported file) would draw nothing: it goes. One out of range is brought into it, as it draws. Both counted.
+            e.shadow = e.shadow.filter(|_| e.casts_shadow()).map(|s| s.drawn());
             let kind_changed = match (&e.kind, &before.kind) {
                 // Its image isn't copied for this: its file, clip and radius are (#5200).
                 (ElementKind::Picture { source, clip, radius, .. }, ElementKind::Picture { source: was, clip: c, radius: r, .. }) => {

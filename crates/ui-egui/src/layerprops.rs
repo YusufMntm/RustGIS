@@ -335,14 +335,15 @@ fn source(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
         if crate::reloaddata::supported(l) && ui.button(tl!("Reload Data")).on_hover_text(tl!(crate::reloaddata::HELP)).clicked() {
             run(app, "ui.reloadData", json!({"layer": l.id}));
         }
+        crate::panes::units_button(app, ui, l);
         if !l.is_raster() && ui.button(tl!("Define Projection…")).clicked() {
             run(app, "ui.dialog", json!({"name": "defineProjection"}));
         }
     });
 }
 
-/// When and how the layer draws: its visibility range, transparency, masking, a raster's blend or
-/// a feature layer's reference scale, its depth priority and, for a polygon layer, its extrusion.
+/// When and how the layer draws: its visibility range, transparency, masking, a raster's blend and
+/// tone or a feature layer's reference scale, its depth priority and, for a polygon layer, its extrusion.
 fn display(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     heading(ui, "Visibility Range", t);
     crate::ribbon::scale_range_rows(app, ui, l, "layer_properties_scale", 12.5);
@@ -355,6 +356,12 @@ fn display(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     crate::panes::transparency_row(app, ui, l);
     if l.is_raster() {
         blend_row(app, ui, l);
+        egui::CollapsingHeader::new(tl!("Tone")).id_salt(("layer_properties_tone", l.id)).default_open(l.tone.is_some()).show(ui, |ui| {
+            if let Some(mut p) = crate::ribbon::tone_rows(ui, ("properties", l.instance_id()), l.tone) {
+                p["layer"] = json!(l.id);
+                run(app, "layer.tone", p);
+            }
+        });
     }
     mask_row(app, ui, l);
     if !l.is_raster() && !l.graphics {
@@ -388,7 +395,7 @@ fn extrusion(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
             .selected_text(shown)
             .width(160.0)
             .show_ui(ui, |ui| {
-                crate::ribbon::extrusion_type_choices(ui, app, l.id, x, &fields);
+                crate::ribbon::extrusion_type_choices(ui, app, l.id, x, &fields, |ui, on, label| ui.radio(on, label));
             })
             .response
             .labelled_by(input_label.id);
@@ -409,7 +416,7 @@ fn extrusion(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
             .selected_text(shown)
             .width(160.0)
             .show_ui(ui, |ui| {
-                crate::ribbon::extrusion_base_choices(ui, app, l.id, x, &fields);
+                crate::ribbon::extrusion_base_choices(ui, app, l.id, x, &fields, |ui, on, label| ui.radio(on, label));
             })
             .response
             .labelled_by(input_label.id)
@@ -1105,6 +1112,40 @@ mod tests {
         h.run();
         assert!(h.state().session.map().layer(id).unwrap().time.is_none());
         assert!(h.state().session.notices_since(mark).iter().any(|n| n.text.contains("no field of this layer holds dates")));
+    }
+
+    /// Tone on a raster's Display tab (#5200): one setting a change, one undo step, and Reset; a
+    /// feature layer has none.
+    #[test]
+    fn the_display_tab_sets_a_rasters_tone() {
+        let mut app = with_cities();
+        let raster = add_raster(&mut app);
+        let mut h = harness(app);
+        h.run();
+        open_tab(&mut h, "Display");
+        assert!(h.query_by_label("Tone").is_none(), "a feature layer takes no tone");
+        h.state_mut().session.run("layer.select", &json!({"layer": raster})).unwrap();
+        h.run_steps(2);
+        h.get_by_label("Tone").click();
+        h.run();
+        let tone = |h: &egui_kittest::Harness<'static, RustGisApp>| h.state().session.map().layer(raster).unwrap().tone;
+        assert!(h.get_by_role_and_label(Role::Button, "Reset").accesskit_node().is_disabled(), "nothing to take off");
+        let steps = h.state().session.undo_depth();
+        let track = h.get_by_role_and_label(Role::Slider, "Brightness").rect();
+        let at = track.right_center() - egui::vec2(1.0, 0.0);
+        h.event(egui::Event::PointerMoved(at));
+        h.run();
+        for pressed in [true, false] {
+            let button = egui::PointerButton::Primary;
+            h.event(egui::Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE });
+            h.run();
+        }
+        let set = tone(&h).expect("the track click sets a tone");
+        assert!(set.brightness > 80.0 && set.saturation == 0.0 && set.contrast == 0.0, "{set:?}");
+        assert_eq!(h.state().session.undo_depth(), steps + 1);
+        h.get_by_role_and_label(Role::Button, "Reset").click();
+        h.run();
+        assert_eq!(tone(&h), None);
     }
 
     /// A raster has no Query or Time tab: the pane shows General instead, and the tab comes back
