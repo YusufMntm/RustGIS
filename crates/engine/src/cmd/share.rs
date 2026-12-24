@@ -369,13 +369,18 @@ pub fn map_png(s: &mut Session, width: Option<f64>, height: Option<f64>, dpi: Op
     let view_size = s.view_size;
     // (A size that isn't a number asks for none, as in `export_view`.)
     let sized = [width, height].iter().flatten().any(|v| v.is_finite());
-    let kept = sized.then(|| (s.map().label_lock.clone(), s.map().label_lock_line_anchors.clone()));
-    let drawn = saying_shadows(s, "The map image", |s| png_of(s.map_mut(), view_size, width, height, dpi, &Limit::none()));
-    if let Some((lock, anchors)) = kept {
-        let map = s.map_mut();
-        map.label_lock = lock;
-        map.label_lock_line_anchors = anchors;
-    }
+    let draw = |s: &mut Session| saying_shadows(s, "The map image", |s| png_of(s.map_mut(), view_size, width, height, dpi, &Limit::none()));
+    if sized { keeping_label_lock(s, draw) } else { draw(s) }
+}
+
+/// Runs `draw`, which draws the live map at a size of its own, and leaves the map's label lock as it
+/// was, taken or not, whether it drew or failed (#5115).
+pub(super) fn keeping_label_lock<T>(s: &mut Session, draw: impl FnOnce(&mut Session) -> T) -> T {
+    let (lock, anchors) = (s.map().label_lock.clone(), s.map().label_lock_line_anchors.clone());
+    let drawn = draw(s);
+    let map = s.map_mut();
+    map.label_lock = lock;
+    map.label_lock_line_anchors = anchors;
     drawn
 }
 

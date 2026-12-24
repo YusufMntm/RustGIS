@@ -277,7 +277,7 @@ pub fn draws_labels(t: &TileLayer) -> bool {
 /// `render_tilted`, which places every label afresh with the lock taken out, tile labels too); and
 /// none at opacity 0 (not drawn).
 pub fn labelled_tile_layers(map: &Map, camera: &Camera) -> Vec<(u64, String)> {
-    if map.projection.is_globe() || !matches!(map.flat(), Flat::Mercator) || camera.pitch != 0.0 {
+    if map.projection.is_globe() || !matches!(map.flat(), Flat::Mercator) || rustgis_map::camera::normalize_pitch(camera.pitch) != 0.0 {
         return Vec::new();
     }
     map.tiles.iter().filter(|t| t.draws() && t.opacity > 0.0 && draws_labels(t)).map(|t| (t.instance_id(), t.name.clone())).collect()
@@ -2966,6 +2966,12 @@ pub(crate) mod tests {
         assert!(notices[0].contains("(1): Places."), "{notices:?}");
         let gaps = crate::render_placed(&mut map, &view).unwrap().gaps;
         assert_eq!(gaps.iter().filter(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedLockedTileLabel)).count(), 1);
+        // A tilt too small to be one is drawn flat.
+        let mut camera = view.camera;
+        camera.pitch = 5e-7;
+        assert_eq!(super::labelled_tile_layers(&map, &camera).len(), 1);
+        camera.pitch = 30.0;
+        assert!(super::labelled_tile_layers(&map, &camera).is_empty());
     }
 
     /// #5115: none without a lock to hide them, or over a tile layer that draws no labels.

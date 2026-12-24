@@ -54,3 +54,18 @@ fn a_picture_of_the_view_takes_the_lock() {
     crate::cmd::share::map_png(&mut s, None, None, None).unwrap();
     assert!(s.map().label_lock.is_some());
 }
+
+/// Nor does a time animation, drawn on the live map a frame at a time.
+#[test]
+fn a_time_animation_takes_no_lock() {
+    let mut s = locked();
+    s.run("time.set", &json!({"dates": ["2001-01-01", "2001-02-01"], "date": "2001-01-01"})).unwrap();
+    let dir = std::env::temp_dir().join(format!("rustgis-lock-animation-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let zip = dir.join("time.zip");
+    s.run("time.export", &json!({"path": zip, "width": 200, "height": 150})).unwrap();
+    assert!(zip.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(s.map().label_lock.is_none(), "the animation took the lock");
+    assert!(s.map().label_lock_line_anchors.is_empty());
+}
