@@ -6,10 +6,12 @@
 //! The file is hostile: no DTD is read, the node count is capped, and items whose coordinates
 //! can't be read are skipped and counted; unreadable polygon holes are omitted and counted.
 
-use roxmltree::{Node, ParsingOptions};
+use std::collections::{BTreeSet, HashSet};
+
+use roxmltree::{Node, NodeId, ParsingOptions};
 use rustgis_geom::Coord;
 
-use crate::xml::{LeftOut, count_elements, left_out_list};
+use crate::xml::{LeftOut, left_out_list};
 use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
 
 /// GeoRSS file types (feeds are often plain `.xml`, which is read when its contents say so).
@@ -142,46 +144,96 @@ fn place(item: &Node, lost_holes: &mut usize, excess_points: &mut usize) -> std:
 
 const FIELDS: [&str; 6] = ["title", "link", "description", "date", "id", "category"];
 
-/// A `link`'s address: Atom's `href`, or RSS's text. An empty one is no address.
-fn link_of(l: &Node) -> Option<String> {
-    l.attribute("href").map(|h| h.trim().to_string()).or_else(|| Some(text_of(l))).filter(|t| !t.is_empty())
+/// The elements a field is read from, in the order they are preferred: RSS's and Atom's
+/// spellings (`date` is Dublin Core's `dc:date`). [`pick`] chooses among them.
+const TITLE: &[&str] = &["title"];
+const DESCRIPTION: &[&str] = &["description", "summary", "content"];
+const DATE: &[&str] = &["pubDate", "updated", "published", "date"];
+const ID: &[&str] = &["guid", "id"];
+
+/// Whether an element is Media RSS's. Its `media:title`, `media:description` and `media:content`
+/// share local names with the item's own, which feeds write with no namespace (RSS 2.0) or with
+/// RSS 1.0's, Atom's or Dublin Core's.
+fn media(n: &Node) -> bool {
+    n.tag_name().namespace().is_some_and(|ns| ns.starts_with("http://search.yahoo.com/mrss"))
 }
 
-/// An item's attributes, from RSS or Atom elements.
-fn attrs(item: &Node) -> Vec<Value> {
+/// An item's child elements of these names: its own in the order of the names, then Media RSS's,
+/// which are read only when there is nothing else.
+fn candidates<'s, 'a, 'i>(item: &'s Node<'a, 'i>, names: &'s [&'s str]) -> impl Iterator<Item = Node<'a, 'i>> + 's {
+    [false, true].into_iter().flat_map(move |m| {
+        names.iter().flat_map(move |&name| item.children().filter(move |c| c.is_element() && local(c) == name && media(c) == m))
+    })
+}
+
+/// A `link`'s address: Atom's `href`, or RSS's text. A blank one is no address.
+fn link_of(l: &Node) -> Option<String> {
+    let href = l.attribute("href").map(str::trim).filter(|h| !h.is_empty());
+    href.map(str::to_string).or_else(|| Some(text_of(l))).filter(|t| !t.is_empty())
+}
+
+/// A `category`'s name: Atom's `term`, or RSS's text.
+fn category_of(c: &Node) -> Option<String> {
+    let term = c.attribute("term").map(str::trim).filter(|t| !t.is_empty());
+    term.map(str::to_string).or_else(|| Some(text_of(c))).filter(|t| !t.is_empty())
+}
+
+/// The elements an item's fields are read from, and what each says.
+struct Picked<'a, 'i> {
+    title: Option<(Node<'a, 'i>, String)>,
+    link: Option<(Node<'a, 'i>, String)>,
+    description: Option<(Node<'a, 'i>, String)>,
+    date: Option<(Node<'a, 'i>, String)>,
+    id: Option<(Node<'a, 'i>, String)>,
+    /// Every category with a name, in order.
+    categories: Vec<(Node<'a, 'i>, String)>,
+}
+
+/// Picks, for each field, the first of its elements that has a value.
+fn pick<'a, 'i>(item: &Node<'a, 'i>) -> Picked<'a, 'i> {
+    let first = |names: &[&str]| candidates(item, names).find_map(|c| Some((c, Some(text_of(&c)).filter(|t| !t.is_empty())?)));
     // An Atom entry can list several links (`self`, `edit`, `enclosure`, `related`): its page is
     // the `alternate` one, then a link without `rel`, which means the same; any link otherwise.
-    let links: Vec<Node> = item.children().filter(|c| c.is_element() && local(c) == "link").collect();
+    let links: Vec<Node> = candidates(item, &["link"]).collect();
+    let valued = |l: &Node<'a, 'i>| Some((*l, link_of(l)?));
     let alternate = |l: &&Node| l.attribute("rel").is_some_and(|r| r.trim().eq_ignore_ascii_case("alternate"));
     let link = links
         .iter()
         .filter(alternate)
-        .find_map(link_of)
-        .or_else(|| links.iter().filter(|l| l.attribute("rel").is_none()).find_map(link_of))
-        .or_else(|| links.iter().find_map(link_of));
-    let desc = child_text(item, "description").or_else(|| child_text(item, "summary")).or_else(|| child_text(item, "content"));
-    let date = ["pubDate", "updated", "published", "date"].iter().find_map(|k| child_text(item, k));
-    let id = child_text(item, "guid").or_else(|| child_text(item, "id"));
-    // Every category, in order and once each: an item filed under several keeps them all.
-    // The set answers "seen before?" in one lookup, so an item with many categories stays linear.
-    let mut categories: Vec<String> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for c in item.children().filter(|c| c.is_element() && local(c) == "category") {
-        if let Some(term) = c.attribute("term").map(|t| t.trim().to_string()).or_else(|| Some(text_of(&c))).filter(|t| !t.is_empty())
-            && seen.insert(term.clone())
-        {
-            categories.push(term);
-        }
+        .find_map(valued)
+        .or_else(|| links.iter().filter(|l| l.attribute("rel").is_none()).find_map(valued))
+        .or_else(|| links.iter().find_map(valued));
+    Picked {
+        title: first(TITLE),
+        link,
+        description: first(DESCRIPTION),
+        date: first(DATE),
+        id: first(ID),
+        categories: item
+            .children()
+            .filter(|c| c.is_element() && local(c) == "category")
+            .filter_map(|c| Some((c, category_of(&c)?)))
+            .collect(),
     }
-    let category = (!categories.is_empty()).then(|| categories.join("; "));
-    [child_text(item, "title"), link, desc, date, id, category].into_iter().map(|v| v.map(Value::Text).unwrap_or_default()).collect()
 }
 
-/// The child elements read from an item, by their names without a namespace: its fields, in
-/// RSS's and Atom's spellings, as [`attrs`] looks them up, and what gives its place, as [`place`]
-/// does. These lists must stay in step with those two functions.
-const FIELD_ELEMENTS: [&str; 12] =
-    ["title", "link", "description", "summary", "content", "pubDate", "updated", "published", "date", "guid", "id", "category"];
+/// An item's attributes, from the elements picked for them.
+fn attrs(picked: &Picked) -> Vec<Value> {
+    // Every category, in order and once each: an item filed under several keeps them all.
+    // The set answers "seen before?" in one lookup, so an item with many categories stays linear.
+    let mut seen: HashSet<&str> = HashSet::new();
+    let categories: Vec<&str> = picked.categories.iter().map(|(_, t)| t.as_str()).filter(|t| seen.insert(t)).collect();
+    let category = (!categories.is_empty()).then(|| categories.join("; "));
+    [&picked.title, &picked.link, &picked.description, &picked.date, &picked.id]
+        .into_iter()
+        .map(|p| p.as_ref().map(|(_, v)| v.clone()))
+        .chain([category])
+        .map(|v| v.map(Value::Text).unwrap_or_default())
+        .collect()
+}
+
+/// The child elements that give an item its place, by their names without a namespace, as
+/// [`place`] looks them up. These lists must stay in step with it.
 const PLACE_ELEMENTS: [&str; 9] = ["point", "line", "polygon", "box", "where", "Point", "lat", "long", "lon"];
 /// The place elements [`place`] reads first, in its order, and those of W3C Basic Geo, a point,
 /// which it reads when an item has none of the others: [`PLACE_ELEMENTS`] in two parts.
@@ -199,53 +251,133 @@ fn nil(n: &Node) -> bool {
 }
 const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
+/// Visits an element and the nodes inside it, in document order, until `visit` says stop, and
+/// says whether it did. What is below an element marked as having no value (`xsi:nil`) is passed
+/// over, and so is an item inside this one, which is read as a feature of its own: each node is
+/// visited for one item only, however items nest. [`crate::xml::parse`] bounds the depth.
+fn walk<'a, 'i>(n: Node<'a, 'i>, depth: usize, visit: &mut impl FnMut(Node<'a, 'i>) -> bool) -> bool {
+    if depth > crate::xml::MAX_DEPTH || (n.is_element() && (nil(&n) || matches!(local(&n), "item" | "entry"))) {
+        return false;
+    }
+    visit(n) || n.children().any(|c| walk(c, depth + 1, visit))
+}
+
 /// Whether an element holds anything: text, or an attribute's value (an `enclosure`'s address),
 /// its own or of an element inside it. An empty element has nothing to leave out, and neither
 /// has one that says it has no value, whatever else it carries.
 fn holds_something(n: &Node) -> bool {
     let held = |a: roxmltree::Attribute| !(a.namespace() == Some(XSI) && a.name() == "nil") && filled(a.value());
-    !nil(n) && n.descendants().any(|d| if d.is_text() { d.text().is_some_and(filled) } else { !nil(&d) && d.attributes().any(held) })
+    walk(*n, 0, &mut |d| if d.is_text() { d.text().is_some_and(filled) } else { d.attributes().any(held) })
 }
 
-/// Whether [`attrs`] takes anything from an element with one of [`FIELD_ELEMENTS`]' names, or
-/// the element has nothing to take. A `link` is read by its `href` or its text, a `category` by
-/// its `term` or its text, and the others by their text alone. One with none of that and an
-/// address (`url`, `href` or `src`), its own or of an element inside it, gives the reader
-/// nothing: `<media:content url="…"/>`, Atom's `<content src="…"/>`, an `img` in an XHTML
-/// `content`. One with neither, such as an empty `<summary type="html"/>`, has nothing to give.
-fn field_read(c: &Node) -> bool {
-    let taken = match local(c) {
-        "link" => link_of(c).is_some(),
-        "category" => c.attribute("term").is_some_and(filled) || filled(&text_of(c)),
-        _ => filled(&text_of(c)),
+/// The addresses (`url`, `href` or `src`) of an element and of the elements inside it.
+fn addresses<'a>(n: &Node<'a, '_>) -> Vec<&'a str> {
+    let mut found = Vec::new();
+    walk(*n, 0, &mut |d| {
+        found.extend(["url", "href", "src"].iter().filter_map(|a| d.attribute(*a)).map(str::trim).filter(|v| !v.is_empty()));
+        false
+    });
+    found
+}
+
+/// Whether one of the addresses of `n` is not among the words of what was read from it.
+fn has_unread_address(n: &Node, read: &str) -> bool {
+    let found = addresses(n);
+    if found.is_empty() {
+        return false;
+    }
+    let words: HashSet<&str> = read.split_whitespace().collect();
+    found.iter().any(|a| !words.contains(a))
+}
+
+/// What is lost of an element of a field's kind, as the notice names it. One that was picked
+/// loses the addresses inside it, such as the links of an XHTML `summary`. Another loses what it
+/// holds, unless it is empty or says what was read for its field.
+fn field_loss(c: &Node, picked: &Picked, used: &HashSet<NodeId>, categories: &HashSet<&str>) -> Option<String> {
+    let name = local(c);
+    let field = match name {
+        "link" => &picked.link,
+        "category" => &None,
+        _ if TITLE.contains(&name) => &picked.title,
+        _ if DESCRIPTION.contains(&name) => &picked.description,
+        _ if DATE.contains(&name) => &picked.date,
+        _ => &picked.id,
     };
-    let address = || c.descendants().any(|d| d.is_element() && ["url", "href", "src"].iter().any(|a| d.attribute(*a).is_some_and(filled)));
-    taken || !address()
+    let inside = || format!("addresses inside {name}");
+    if used.contains(&c.id()) {
+        // A link's address is what is read from it.
+        let read = if name == "category" { category_of(c) } else { Some(text_of(c)) };
+        return (name != "link" && has_unread_address(c, &read.unwrap_or_default())).then(inside);
+    }
+    if nil(c) {
+        return None;
+    }
+    let attribute = match name {
+        "link" => c.attribute("href"),
+        "category" => c.attribute("term"),
+        _ => None,
+    };
+    let mut text = String::new();
+    walk(*c, 0, &mut |d| {
+        if d.is_text() {
+            text.push_str(d.text().unwrap_or_default());
+        }
+        false
+    });
+    let value = attribute.map(str::trim).filter(|v| !v.is_empty()).unwrap_or(text.trim());
+    if value.is_empty() {
+        return (!addresses(c).is_empty()).then(|| name.to_string());
+    }
+    let same = if name == "category" { categories.contains(value) } else { field.as_ref().is_some_and(|(_, v)| v == value) };
+    if !same {
+        return Some(name.to_string());
+    }
+    has_unread_address(c, value).then(inside)
 }
 
-/// Counts, by name, the child elements of an item that aren't read and hold something, and so
-/// are left out of what is read: `elev`, `author`, `enclosure` and the like, and a second place
-/// of another kind, such as a `polygon` beside the `point` that is read. A W3C point beside a
+/// Counts, by name, what an item holds that isn't read, and so is left out: the child elements
+/// that aren't read and hold something (`elev`, `author`, `enclosure` and the like), another
+/// value of a field (see [`field_loss`]), a category's `label` of its own, and a second place of
+/// another kind, such as a `polygon` beside the `point` that is read. A W3C point beside a
 /// `point` is the same place given twice, which feeds do, and not a second one; neither is a
 /// second element of the name that is read. An Atom entry is an item here too, as in the notices
 /// beside this one.
-fn count_left_out(item: &Node, left_out: &mut LeftOut) {
+fn count_left_out(item: &Node, picked: &Picked, left_out: &mut LeftOut) {
     // The place `place` reads, found once for the item: the first it has of `FIRST_PLACES`.
     let placed = FIRST_PLACES.into_iter().find(|n| item.children().any(|e| e.is_element() && local(&e) == *n));
-    count_elements(
-        item,
-        "item",
-        |c| {
-            let name = local(c);
+    let used: HashSet<NodeId> = [&picked.title, &picked.link, &picked.description, &picked.date, &picked.id]
+        .into_iter()
+        .flatten()
+        .chain(&picked.categories)
+        .map(|(n, _)| n.id())
+        .collect();
+    let categories: HashSet<&str> = picked.categories.iter().map(|(_, t)| t.as_str()).collect();
+    // Each name counts once for an item, so the count is of items.
+    let mut lost: BTreeSet<String> = BTreeSet::new();
+    for c in item.children().filter(Node::is_element) {
+        let name = local(&c);
+        // An item inside this one is read as a feature of its own.
+        if matches!(name, "item" | "entry") {
+            continue;
+        }
+        if PLACE_ELEMENTS.contains(&name) {
             let second = placed.is_some_and(|p| name != p && !(p == "point" && GEO_ELEMENTS.contains(&name)));
-            // An item inside this one is read as a feature of its own.
-            let read = (FIELD_ELEMENTS.contains(&name) && field_read(c))
-                || (PLACE_ELEMENTS.contains(&name) && !second)
-                || matches!(name, "item" | "entry");
-            !read && holds_something(c)
-        },
-        left_out,
-    );
+            if second && holds_something(&c) {
+                lost.insert(name.to_string());
+            }
+        } else if name == "category" || name == "link" || [TITLE, DESCRIPTION, DATE, ID].iter().any(|f| f.contains(&name)) {
+            lost.extend(field_loss(&c, picked, &used, &categories));
+            let label = c.attribute("label").map(str::trim).filter(|l| !l.is_empty());
+            if name == "category" && !nil(&c) && label.is_some_and(|l| !categories.contains(l)) {
+                lost.insert("category label".to_string());
+            }
+        } else if holds_something(&c) {
+            lost.insert(name.to_string());
+        }
+    }
+    for name in lost {
+        left_out.add("item", &name, 1);
+    }
 }
 
 /// Reads a GeoRSS feed into its points, lines and polygons layers (those with items).
@@ -277,8 +409,9 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
                     _ => 0,
                 };
                 if let Some(ds) = layers.get_mut(i) {
-                    ds.push_next(Some(g), attrs(&item));
-                    count_left_out(&item, &mut left_out);
+                    let picked = pick(&item);
+                    ds.push_next(Some(g), attrs(&picked));
+                    count_left_out(&item, &picked, &mut left_out);
                 }
             }
             Ok(None) => without += 1,
@@ -528,6 +661,146 @@ mod tests {
         assert_eq!(points.features[1].attrs[2], text("long"));
         assert_eq!(points.features[1].attrs[3], text("2026-12-19T21:36:22Z"));
         assert_eq!(points.features[2].attrs[3], text("2026-12-19"));
+    }
+
+    /// What a one-item feed's feature holds, and what its notice lists (empty without a notice).
+    fn one(body: &str) -> (Vec<Value>, String) {
+        let xml = format!(
+            r#"<rss xmlns:georss="http://www.georss.org/georss" xmlns:media="http://search.yahoo.com/mrss/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><channel><item>{body}<georss:point>45 -110</georss:point></item></channel></rss>"#
+        );
+        let (layer, report) = read("f.rss", xml.as_bytes()).unwrap().remove(0);
+        let mut said = String::new();
+        for m in report.messages.iter() {
+            assert_eq!(m.loss, Some(crate::loss::LossCode::DroppedElement), "{}", m.as_str());
+            said = m.as_str().strip_prefix("f: GeoRSS details this reader doesn't keep were left out: ").unwrap().to_string();
+        }
+        (layer.features[0].attrs.clone(), said)
+    }
+
+    /// Checks each item's value of field `at` and what its notice lists.
+    fn check(at: usize, cases: &[(&str, &str, &str)]) {
+        for (body, value, said) in cases {
+            let (attrs, got) = one(body);
+            let value = if value.is_empty() { Value::Null } else { Value::Text((*value).into()) };
+            assert_eq!((&attrs[at], got.as_str()), (&value, *said), "{body}");
+        }
+    }
+
+    #[test]
+    fn an_empty_element_or_blank_attribute_gives_way_to_a_value() {
+        check(0, &[("<title/><title>Real</title>", "Real", "")]);
+        check(
+            1,
+            &[
+                (r#"<link href=" ">https://x.org/a</link>"#, "https://x.org/a", ""),
+                ("<link/><link>https://x.org/a</link>", "https://x.org/a", ""),
+            ],
+        );
+        check(2, &[("<description> </description><description>d</description>", "d", "")]);
+        check(3, &[("<pubDate/><pubDate>2026</pubDate>", "2026", "")]);
+        check(4, &[("<guid/><guid>urn:1</guid>", "urn:1", "")]);
+        check(5, &[(r#"<category term="">Flood</category>"#, "Flood", "")]);
+    }
+
+    #[test]
+    fn a_second_value_of_a_field_is_said() {
+        check(0, &[("<title>A</title><title>B</title>", "A", "title on 1 item"), ("<title>A</title><title> A </title><title/>", "A", "")]);
+        check(
+            2,
+            &[
+                ("<summary>s</summary><content>c</content>", "s", "content on 1 item"),
+                ("<summary>s</summary><content>s</content>", "s", ""),
+                (r#"<summary>s</summary><content type="html"/>"#, "s", ""),
+            ],
+        );
+        check(
+            3,
+            &[
+                ("<updated>2026-02</updated><published>2026-01</published>", "2026-02", "published on 1 item"),
+                ("<updated>2026-02</updated><published>2026-02</published>", "2026-02", ""),
+            ],
+        );
+        check(4, &[("<id>urn:2</id><guid>urn:1</guid>", "urn:1", "id on 1 item"), ("<id>urn:1</id><guid>urn:1</guid>", "urn:1", "")]);
+        check(
+            1,
+            &[
+                (
+                    r#"<link href="https://x.org/a"/><link rel="enclosure" href="https://x.org/a.kml"/>"#,
+                    "https://x.org/a",
+                    "link on 1 item",
+                ),
+                (r#"<link href="https://x.org/a"/><link rel="self" href=" https://x.org/a "/><link href=""/>"#, "https://x.org/a", ""),
+                (r#"<link href="https://x.org/a"/>"#, "https://x.org/a", ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_plain_element_wins_over_media_rss() {
+        check(0, &[("<media:title>M</media:title><title>T</title>", "T", "title on 1 item"), ("<media:title>M</media:title>", "M", "")]);
+        check(
+            2,
+            &[
+                ("<media:description>M</media:description><summary>S</summary>", "S", "description on 1 item"),
+                ("<media:content>M</media:content><content>C</content>", "C", "content on 1 item"),
+                ("<media:description>S</media:description><description>S</description>", "S", ""),
+                ("<media:description>M</media:description>", "M", ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_category_label_of_its_own_is_said() {
+        check(
+            5,
+            &[
+                (r#"<category term="eq" label="Earthquake"/>"#, "eq", "category label on 1 item"),
+                (r#"<category term="" label="Flood"/>"#, "", "category label on 1 item"),
+                (r#"<category term="Flood" label="Flood"/>"#, "Flood", ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn addresses_inside_read_text_are_said() {
+        let inside = "addresses inside summary on 1 item";
+        check(
+            2,
+            &[
+                (r#"<summary type="xhtml"><div><a href="https://x.org/a">read more</a></div></summary>"#, "read more", inside),
+                (r#"<summary type="xhtml"><div>see<img src="https://x.org/1.png"/></div></summary>"#, "see", inside),
+                (
+                    r#"<summary>s</summary><content type="xhtml"><a href="https://x.org/a">s</a></content>"#,
+                    "s",
+                    "addresses inside content on 1 item",
+                ),
+                (r#"<summary type="xhtml"><a href="https://x.org/a">https://x.org/a</a></summary>"#, "https://x.org/a", ""),
+                (r#"<summary type="html">&lt;a href="x"&gt;m&lt;/a&gt;</summary>"#, r#"<a href="x">m</a>"#, ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn nested_items_and_nil_subtrees_hold_nothing_for_the_outer_item() {
+        check(
+            0,
+            &[
+                ("<x><item><title>in</title><georss:point>1 2</georss:point></item></x><title>out</title>", "out", ""),
+                (r#"<x><y><entry><title>t</title><georss:point>1 2</georss:point></entry></y></x><title>out</title>"#, "out", ""),
+                (r#"<x><y xsi:nil="true"><z a="1">5</z></y></x><title>out</title>"#, "out", ""),
+                (r#"<title>out</title><media:content><media:thumbnail xsi:nil="true" url="u"/></media:content>"#, "out", ""),
+                (r#"<x><y xsi:nil="false">5</y></x><title>out</title>"#, "out", "x on 1 item"),
+            ],
+        );
+    }
+
+    #[test]
+    fn details_nested_to_the_parsers_limit_are_said() {
+        // `rss`, `channel` and `item` are three of the levels.
+        let n = crate::xml::MAX_DEPTH - 3;
+        let nested = |inside: &str| format!("{}{inside}{}", "<x>".repeat(n), "</x>".repeat(n));
+        assert_eq!(one(&nested("deep")).1, "x on 1 item");
+        assert_eq!(one(&nested("")).1, "");
     }
 
     #[test]
