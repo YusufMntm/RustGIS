@@ -369,9 +369,10 @@ pub struct SourceLayer {
     /// copy clears only that failure, on a layer that has read and recovered nothing since.
     #[serde(skip)]
     shared: ((u64, u64), Option<String>),
-    /// [`SourceLayer::take_noted`] dropped a failed window since the last read that landed.
+    /// The view whose failed window [`SourceLayer::take_noted`] dropped, for one more read of it;
+    /// forgotten when a read lands or the source changes.
     #[serde(skip)]
-    retried_failed_window: bool,
+    retried_failed_window: Option<Extent>,
     /// Counts computed on the read worker, including unavailable rows removed by its query.
     #[serde(skip)]
     pub(crate) area_counts: AmbiguousAreas,
@@ -3566,13 +3567,18 @@ impl SourceLayer {
         // A recovery of the copy's, by a read or by a whole-source draw that reads no window. Not
         // of a failure the layer had since: the copy says nothing of that.
         if copy.error.is_none() && self.error.is_some() && (self.history(), &self.error) == (copy.shared.0, &copy.shared.1) {
-            self.clear_error();
-            // Read again rather than take a failed read's empty window for the view's rows, but
-            // only once: a page copy is made anew for each redraw, and one reading well where
-            // this layer fails would otherwise have it read in a loop.
-            if self.has_failed_window() && !self.retried_failed_window {
-                self.retried_failed_window = true;
-                self.window = None;
+            // A failed read's empty window goes with its error, so the view is read again rather than
+            // taken for a view without rows. Once a view: a page copy is made anew for each redraw,
+            // and one reading well where this layer fails would otherwise have it read in a loop.
+            // One that failed again keeps its error, as nothing else says why it draws nothing.
+            match self.window.filter(|w| w.failed).map(|w| w.extent) {
+                None => self.clear_error(),
+                failed if failed != self.retried_failed_window => {
+                    self.clear_error();
+                    self.retried_failed_window = failed;
+                    self.window = None;
+                }
+                Some(_) => {}
             }
         }
         if !copy.take_display_window() {
@@ -3610,6 +3616,7 @@ impl SourceLayer {
     /// Forgets the window, so the next view reads again (after the source changes).
     pub fn reset(&mut self) {
         self.noted_window = None;
+        self.retried_failed_window = None;
         self.render_lod = Default::default();
         self.render_view = Default::default();
         self.render_projection = Default::default();
@@ -3882,7 +3889,7 @@ impl SourceLayer {
                     let (kept, filtered, narrowed, whole) = (b.features.len(), cache.filtered, cache.narrowed, cache.whole);
                     let w =
                         Window { extent, complete: b.complete, whole, matched: b.matched, kept, filtered, narrowed, own, failed: false };
-                    self.retried_failed_window = false;
+                    self.retried_failed_window = None;
                     self.row_order = cache.row_order;
                     self.row_order_refused = cache.row_order_refused;
                     self.ready_cache = Some(cache);
@@ -4856,9 +4863,9 @@ mod tests {
             copy.start(extent, true);
             assert!(matches!(copy.poll(true), super::Polled::Done(..)));
             live.take_noted(&mut copy, false);
-            assert!(live.error.is_none());
         };
         page_read(&mut live);
+        assert!(live.error.is_none());
         assert!(live.wanted_in(&extent, None).is_some(), "one retry");
         outcome.store(0, Ordering::Relaxed);
         live.start(extent, true);
@@ -4866,6 +4873,20 @@ mod tests {
         page_read(&mut live);
         assert!(live.wanted_in(&extent, None).is_none(), "a new copy must not make it read again and again");
         assert!(live.has_failed_window(), "a lock taken now still names the layer");
+        assert!(live.error.is_some(), "a layer left empty still says why");
+
+        // Another view has a retry of its own, and so has the same one once the source changed.
+        let other = rustgis_geom::Extent::new(5.0, 5.0, 6.0, 6.0);
+        for (view, changed) in [(other, false), (other, true)] {
+            if changed {
+                live.reset();
+            }
+            outcome.store(0, Ordering::Relaxed);
+            live.start(view, true);
+            assert!(matches!(live.poll(true), super::Polled::Failed(_)));
+            page_read(&mut live);
+            assert!(live.error.is_none() && live.wanted_in(&view, None).is_some(), "retried (changed: {changed})");
+        }
     }
 
     /// A failure a copy gives with its refusal of the layer's fields carries the refusal.
