@@ -3955,11 +3955,11 @@ fn whole_group(g: usize, rows: i64, cap: usize) -> Result<usize> {
 /// values, with points that have no place in longitude/latitude or with other geometries, which
 /// would be lost without a word. A file whose geometry column's statistics report Z, M or
 /// non-point geometries is refused at once; otherwise the geometry of every row group is read (it
-/// has no bbox covering, and native bounding-box statistics do not exclude empty points) to check
-/// every point's placement, then the vectors of those holding points in the extent: at most
-/// `max_groups` of them and `max_points` points, or an error saying how many the extent needs.
-/// Fails with [`remote::NEED`] until the bytes it needs are fetched (run it with
-/// [`remote::drive`]).
+/// has no bbox covering, and native bounding-box statistics do not exclude empty points; its whole
+/// geometry column must fit [`remote::READ_BUDGET`]) to check every point's placement, then the
+/// vectors of those holding points in the extent: at most `max_groups` of them and `max_points`
+/// points, or an error saying how many the extent needs. Fails with [`remote::NEED`] until the
+/// bytes it needs are fetched (run it with [`remote::drive`]).
 pub fn read_vectors(file: &Arc<Remote>, extent: &Extent, column: &str, max_groups: usize, max_points: usize) -> Result<Vectors> {
     read_vectors_with(file, extent, column, (max_groups, max_points), MAX_GROUP_ROWS)
 }
@@ -4003,8 +4003,13 @@ fn read_vectors_with(file: &Arc<Remote>, extent: &Extent, column: &str, limits: 
     // lists tell `POINT EMPTY` apart, so every row group's geometry column is decoded to check
     // placement; only row groups holding points in the extent fetch their vector column.
     let groups: Vec<usize> = (0..md.num_row_groups()).collect();
-    if groups.iter().map(|&g| chunks_size(md, g, &[geom])).sum::<u64>() > remote::READ_BUDGET {
-        return Err(DataError::Format("GeoParquet: its geometry is too large to read in place".into()));
+    let geom_bytes = groups.iter().map(|&g| chunks_size(md, g, &[geom])).fold(0u64, u64::saturating_add);
+    if geom_bytes > remote::READ_BUDGET {
+        return Err(DataError::Format(format!(
+            "GeoParquet: its geometry ({} MiB) is too large to read in place (limit {} MiB): use a smaller file",
+            geom_bytes.div_ceil(1 << 20),
+            remote::READ_BUDGET >> 20
+        )));
     }
     if !want_chunks(file, md, &groups, &[geom])? {
         return Err(remote::need());
@@ -4016,6 +4021,7 @@ fn read_vectors_with(file: &Arc<Remote>, extent: &Extent, column: &str, limits: 
     let mut hit = 0usize;
     let (mut zm, mut unplaced, mut others) = (0usize, 0usize, 0usize);
     for &g in &groups {
+        crate::progress::check()?;
         let rg = reader.get_row_group(g).map_err(err)?;
         let rows = whole_group(g, rg.metadata().num_rows(), group_rows)?;
         let geoms = read_bytes(rg.as_ref(), geom, &vec![true; rows], &Budget::new(*decoded, g))?;
@@ -6113,7 +6119,7 @@ mod tests {
     /// and decodes every row group's geometry column to check placement while returning only the
     /// points inside the extent.
     #[test]
-    fn read_vectors_checks_the_groups_it_passes_over_by_their_types() {
+    fn read_vectors_checks_every_groups_placement_and_refuses_by_types() {
         use arrow_array::types::Float32Type;
         use arrow_array::{ArrayRef, BinaryArray, ListArray, RecordBatch};
         use arrow_schema::{DataType, Field as AField, Schema};
@@ -6160,7 +6166,15 @@ mod tests {
         let far = file(crate::Geometry::Point(Coord::new(20.0, 20.0)));
         let v = read("https://test.example/vectors-far.parquet", far, [20.0, 20.0, 20.0, 20.0], &[vec![1], vec![1]]).unwrap();
         assert_eq!(v.points, [(1.0, 1.0), (2.0, 2.0)]);
-        // A point inside the extent is read whether its native box meets the extent or not.
+        let near_disjoint_box = file(crate::Geometry::Point(Coord::new(2.5, 2.5)));
+        let v = read(
+            "https://test.example/vectors-near-disjoint-box.parquet",
+            near_disjoint_box,
+            [20.0, 20.0, 20.0, 20.0],
+            &[vec![1], vec![1]],
+        )
+        .unwrap();
+        assert_eq!(v.points, [(1.0, 1.0), (2.0, 2.0), (2.5, 2.5)]);
         let near_box = file(crate::Geometry::Point(Coord::new(2.5, 2.5)));
         let v = read("https://test.example/vectors-near.parquet", near_box, [2.5, 2.5, 2.5, 2.5], &[vec![1], vec![1]]).unwrap();
         assert_eq!(v.points, [(1.0, 1.0), (2.0, 2.0), (2.5, 2.5)]);
