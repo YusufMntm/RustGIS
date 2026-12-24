@@ -369,6 +369,9 @@ pub struct SourceLayer {
     /// copy clears only that failure, on a layer that has read and recovered nothing since.
     #[serde(skip)]
     shared: ((u64, u64), Option<String>),
+    /// [`SourceLayer::take_noted`] dropped a failed window since the last read that landed.
+    #[serde(skip)]
+    retried_failed_window: bool,
     /// Counts computed on the read worker, including unavailable rows removed by its query.
     #[serde(skip)]
     pub(crate) area_counts: AmbiguousAreas,
@@ -959,6 +962,9 @@ pub struct Window {
     /// The same box in map units, when it was read in the map's own system, which is the
     /// source's ([`SourceLayer::wanted_in`]): a later view is tested against it there.
     pub own: Option<Extent>,
+    /// An empty stand-in for a read that failed, so the view isn't read again until it moves;
+    /// dropped, once, when a copy's read clears the failure ([`SourceLayer::take_noted`]).
+    pub failed: bool,
 }
 
 /// A read in flight.
@@ -1621,6 +1627,7 @@ impl SourceLayer {
             noted_window: _,
             recovered: _,
             shared: _,
+            retried_failed_window: _,
             area_counts: _,
             area_features: _,
             gdal: _,
@@ -1873,6 +1880,11 @@ impl SourceLayer {
         self.schema_refused = false;
         self.error = self.row_order_refused.then(|| window::ROW_ORDER_REFUSAL.to_string());
         self.error_said = None;
+    }
+
+    /// Whether the window is the empty stand-in for a failed read ([`Window::failed`]).
+    pub fn has_failed_window(&self) -> bool {
+        self.window.is_some_and(|w| w.failed)
     }
 
     /// A whole-source draw can succeed while the window still cannot number its rows.
@@ -3432,6 +3444,7 @@ impl SourceLayer {
             noted_window: _,
             recovered: _,
             shared: _,
+            retried_failed_window: _,
             area_counts: _,
             area_features: _,
             shown: _,
@@ -3554,6 +3567,13 @@ impl SourceLayer {
         // of a failure the layer had since: the copy says nothing of that.
         if copy.error.is_none() && self.error.is_some() && (self.history(), &self.error) == (copy.shared.0, &copy.shared.1) {
             self.clear_error();
+            // Read again rather than take a failed read's empty window for the view's rows, but
+            // only once: a page copy is made anew for each redraw, and one reading well where
+            // this layer fails would otherwise have it read in a loop.
+            if self.has_failed_window() && !self.retried_failed_window {
+                self.retried_failed_window = true;
+                self.window = None;
+            }
         }
         if !copy.take_display_window() {
             return false;
@@ -3827,8 +3847,17 @@ impl SourceLayer {
                 Err(e) => {
                     self.saved_selection.clear();
                     self.error = Some(format!("couldn't start reading the layer: {e}"));
-                    self.window =
-                        Some(Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, narrowed: None, own });
+                    self.window = Some(Window {
+                        extent,
+                        complete: true,
+                        whole: false,
+                        matched: 0,
+                        kept: 0,
+                        filtered: false,
+                        narrowed: None,
+                        own,
+                        failed: true,
+                    });
                 }
             }
             return;
@@ -3851,7 +3880,9 @@ impl SourceLayer {
                     self.remeasure = false;
                     let (extent, own) = (p.extent, p.own);
                     let (kept, filtered, narrowed, whole) = (b.features.len(), cache.filtered, cache.narrowed, cache.whole);
-                    let w = Window { extent, complete: b.complete, whole, matched: b.matched, kept, filtered, narrowed, own };
+                    let w =
+                        Window { extent, complete: b.complete, whole, matched: b.matched, kept, filtered, narrowed, own, failed: false };
+                    self.retried_failed_window = false;
                     self.row_order = cache.row_order;
                     self.row_order_refused = cache.row_order_refused;
                     self.ready_cache = Some(cache);
@@ -3871,8 +3902,17 @@ impl SourceLayer {
                     self.error = Some(e.clone());
                     // Not read again until the view moves past it.
                     let (extent, own) = (p.extent, p.own);
-                    self.window =
-                        Some(Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, narrowed: None, own });
+                    self.window = Some(Window {
+                        extent,
+                        complete: true,
+                        whole: false,
+                        matched: 0,
+                        kept: 0,
+                        filtered: false,
+                        narrowed: None,
+                        own,
+                        failed: true,
+                    });
                     return Polled::Failed(e);
                 }
                 None if block && cfg!(not(target_arch = "wasm32")) && start.elapsed() < web_time::Duration::from_secs(60) => {
@@ -4081,6 +4121,7 @@ impl SourceLayer {
             noted_window: _,
             recovered: _,
             shared: _,
+            retried_failed_window: _,
             area_counts: _,
             area_features: _,
             conversion_info: _,
@@ -4334,6 +4375,9 @@ mod tests {
         fn reads_fields_alone(&self) -> bool {
             true
         }
+        fn streams_chunks(&self) -> bool {
+            self.info.format == "chunked"
+        }
         fn visit_whole_fields_with_workspace(
             &self,
             _keep: &[usize],
@@ -4426,8 +4470,17 @@ mod tests {
         let mut copy = live.clone();
         copy.area_counts = ambiguous();
         let extent = rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0);
-        let window =
-            super::Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, narrowed: None, own: None };
+        let window = super::Window {
+            extent,
+            complete: true,
+            whole: false,
+            matched: 0,
+            kept: 0,
+            filtered: false,
+            narrowed: None,
+            own: None,
+            failed: false,
+        };
         (copy.window, copy.reads) = (Some(window), 1);
         assert!(live.take_noted(&mut copy, true));
         (copy.window, copy.reads) = (None, 2);
@@ -4482,6 +4535,7 @@ mod tests {
             filtered: false,
             narrowed: None,
             own: None,
+            failed: false,
         });
         // Panned to 14.75 to 44.75: a shadow reaching 10 to the right comes from as far as 54.75,
         // past the window's 45.
@@ -4496,7 +4550,17 @@ mod tests {
 
     fn a_window(west: f64) -> super::Window {
         let extent = rustgis_geom::Extent::new(west, 0.0, west + 1.0, 1.0);
-        super::Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, narrowed: None, own: None }
+        super::Window {
+            extent,
+            complete: true,
+            whole: false,
+            matched: 0,
+            kept: 0,
+            filtered: false,
+            narrowed: None,
+            own: None,
+            failed: false,
+        }
     }
 
     /// Whether the layer, holding `window` as its read `reads`, looks at it.
@@ -4682,6 +4746,126 @@ mod tests {
         copy.clear_whole_draw_error();
         live.take_noted(&mut copy, false);
         assert_eq!(live.error, None);
+    }
+
+    /// #5115 (7): a failed read's empty placeholder window is dropped when `take_noted` /
+    /// `clear_error` clears the failure after a copy's read succeeds, so `wanted_in` asks again;
+    /// a real complete window is kept by `clear_error`.
+    #[test]
+    fn a_failed_window_is_dropped_when_its_error_is_cleared() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering},
+        };
+        let extent = rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0);
+        let outcome = Arc::new(AtomicU8::new(0));
+        let handle = Arc::new(ReadFailure {
+            info: rustgis_data::source::SourceInfo {
+                name: "Retry fixture".into(),
+                format: "test",
+                geometry_type: rustgis_data::GeometryType::Point,
+                fields: Vec::new(),
+                extent,
+                count: None,
+                crs: "EPSG:4326".into(),
+                indexed: false,
+                notes: Default::default(),
+                zm_dropped: false,
+            },
+            outcome: outcome.clone(),
+        }) as Arc<dyn rustgis_data::source::FeatureSource>;
+        let mut live = super::SourceLayer { handle: Some(handle), ..Default::default() };
+        live.start(extent, true);
+        assert!(matches!(live.poll(true), super::Polled::Failed(_)));
+        assert!(live.error.is_some());
+        assert!(live.has_failed_window(), "failed read installs a placeholder window");
+        assert!(live.wanted_in(&extent, None).is_none(), "placeholder suppresses retry while error holds");
+
+        let mut copy = live.clone();
+        copy.leave_unsaid();
+        outcome.store(3, Ordering::Relaxed);
+        copy.start(extent, true);
+        assert!(matches!(copy.poll(true), super::Polled::Done(..)));
+        assert!(copy.error.is_none());
+
+        live.take_noted(&mut copy, false);
+        assert!(live.error.is_none(), "copy's successful read cleared the live error");
+        assert!(live.window.is_none(), "placeholder window must be dropped when error is cleared");
+        assert!(!live.has_failed_window());
+        assert!(live.wanted_in(&extent, None).is_some(), "wanted_in must ask again after placeholder is dropped");
+
+        // A real complete window is kept when clear_error runs.
+        live.start(extent, true);
+        assert!(matches!(live.poll(true), super::Polled::Done(..)));
+        let real = live.window;
+        assert!(real.is_some());
+        live.clear_error();
+        assert_eq!(live.window, real, "a real complete window must be kept by clear_error");
+        assert!(live.wanted_in(&extent, None).is_none());
+    }
+
+    /// #5115 (7): a failed window read's placeholder is dropped for one retry only, by
+    /// `take_noted`: not by an adopted frame of a chunked source (`Map::adopt_caches`), nor again
+    /// by a page copy made after the retry failed too, which would read it in a loop.
+    #[test]
+    fn a_failed_window_is_not_read_again_in_a_loop() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering},
+        };
+        let extent = rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0);
+        let outcome = Arc::new(AtomicU8::new(0));
+        let failing = |format| {
+            let handle = Arc::new(ReadFailure {
+                info: rustgis_data::source::SourceInfo {
+                    name: "Retry fixture".into(),
+                    format,
+                    geometry_type: rustgis_data::GeometryType::Point,
+                    fields: Vec::new(),
+                    extent,
+                    count: None,
+                    crs: "EPSG:4326".into(),
+                    indexed: false,
+                    notes: Default::default(),
+                    zm_dropped: false,
+                },
+                outcome: outcome.clone(),
+            }) as Arc<dyn rustgis_data::source::FeatureSource>;
+            let mut live = super::SourceLayer { handle: Some(handle), ..Default::default() };
+            live.start(extent, true);
+            assert!(matches!(live.poll(true), super::Polled::Failed(_)));
+            live
+        };
+
+        let mut map = crate::Map::new("Map");
+        let id = map.add_streamed("Sites", failing("chunked"));
+        assert!(map.layer(id).unwrap().source.as_ref().unwrap().chunk_source().is_some());
+        // A frame drawn on a copy from the whole file, which read well.
+        let mut drawn = map.clone();
+        drawn.layer_mut(id).unwrap().source.as_mut().unwrap().clear_whole_draw_error();
+        map.adopt_caches(&drawn);
+        let live = map.layer(id).unwrap().source.as_ref().unwrap();
+        assert!(live.error.is_none());
+        assert!(live.wanted_in(&extent, None).is_none(), "an adopted frame must not read the failed window again");
+
+        let mut live = failing("test");
+        let page_read = |live: &mut super::SourceLayer| {
+            outcome.store(3, Ordering::Relaxed);
+            let mut copy = live.clone();
+            copy.leave_unsaid();
+            copy.start(extent, true);
+            assert!(matches!(copy.poll(true), super::Polled::Done(..)));
+            live.take_noted(&mut copy, false);
+            assert!(live.error.is_none());
+        };
+        page_read(&mut live);
+        assert!(live.wanted_in(&extent, None).is_some(), "one retry");
+        outcome.store(0, Ordering::Relaxed);
+        live.start(extent, true);
+        assert!(matches!(live.poll(true), super::Polled::Failed(_)));
+        page_read(&mut live);
+        assert!(live.wanted_in(&extent, None).is_none(), "a new copy must not make it read again and again");
+        assert!(live.has_failed_window(), "a lock taken now still names the layer");
     }
 
     /// A failure a copy gives with its refusal of the layer's fields carries the refusal.
@@ -4930,7 +5114,17 @@ mod tests {
         // first's counts.
         let mut apart = Tally::default();
         let own = Some(Extent::new(0.0, 0.0, 1.0, 1.0));
-        let first = super::Window { extent: a, complete: true, whole: true, matched: 1, kept: 1, filtered: false, narrowed: None, own };
+        let first = super::Window {
+            extent: a,
+            complete: true,
+            whole: true,
+            matched: 1,
+            kept: 1,
+            filtered: false,
+            narrowed: None,
+            own,
+            failed: false,
+        };
         let second = super::Window { own: Some(Extent::new(5.0, 5.0, 6.0, 6.0)), ..first };
         apart.saw(&first, &[1]);
         apart.saw(&second, &[0]);

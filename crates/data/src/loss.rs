@@ -404,8 +404,8 @@ loss_codes! {
     DroppedLockedLabel => (
         "dropped.locked-label",
         Dropped,
-        "Labels were locked while a labelled layer drawn from the rows read for the view was still loading or had failed to read, so features whose rows arrived afterwards have no label while the lock holds.",
-        "Turn Lock off and on once the layer has loaded.",
+        "Labels were locked while a labelled layer was still loading, had failed to read or was drawn as a sample, so features whose rows are drawn afterwards have no label while the lock holds.",
+        "Turn Lock off and on once the layer has loaded, or zoomed in far enough to draw it whole.",
     ),
     DroppedLockedTileLabel => (
         "dropped.locked-tile-label",
