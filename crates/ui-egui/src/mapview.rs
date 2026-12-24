@@ -6761,7 +6761,7 @@ fn say_locked_loading(session: &mut rustgis_engine::Session, loading: &[String])
         return;
     }
     let text = crate::i18n::fmt(
-        "Labels were locked while these layers were not fully drawn: still loading, unreadable or sampled ({count}): {layers}. Features that appear later have no label; turn Lock off and on once they are drawn.",
+        "Labels were locked while these layers were not fully drawn: still loading, unreadable or sampled ({count}): {layers}. Features that appear later have no label; turn Lock off and on once they are drawn (move the view or fix the source of an unreadable one).",
         &[("count", &loading.len().to_string()), ("layers", &loading.join(", "))],
     );
     session.say(Note::loss(LossCode::DroppedLockedLabel, text));
@@ -11460,6 +11460,43 @@ mod tests {
         assert_eq!(said_with(&app, mark, LossCode::DroppedLockedLabel).len(), 1, "not repeated while lock holds");
     }
 
+    /// #5115 (7): the live map reads a failed view again once what a page's copy read is taken back
+    /// ([`Session::land_noted`], as the Layout view's worker does), though it had drawn since the
+    /// copy's read landed and nothing else changes.
+    ///
+    /// [`Session::land_noted`]: rustgis_engine::Session::land_noted
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_failed_view_is_read_again_when_a_page_copy_clears_its_error() {
+        let _turn = crate::fetching::turn();
+        let (mut app, state) = held_map(false);
+        app.map.inline_frames = true;
+        let mut stepper = Stepper::new();
+        stepper.settled(&mut app);
+        state.fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        only(&mut app, "k = 1");
+        stepper.settled(&mut app);
+        let id = app.session.map().layer_by_name("Sites").expect("Sites").id;
+        assert!(app.session.map().layer(id).expect("Sites").source.as_ref().is_some_and(|s| s.has_failed_window()));
+
+        // A page reads another view on its copy, which reads well.
+        let mut copy = app.session.page_maps();
+        state.fails.store(false, std::sync::atomic::Ordering::SeqCst);
+        let source = copy.maps_mut()[0].layer_mut(id).expect("Sites").source.as_mut().expect("streamed");
+        source.start(Extent::new(-80.0, -40.0, 80.0, 40.0), true);
+        assert!(matches!(source.poll(true), rustgis_engine::map::source::Polled::Done(..)));
+        // The map draws while the page is still on its way.
+        stepper.settled(&mut app);
+        let reads = state.reads();
+
+        app.session.land_noted(&mut copy);
+        stepper.settled(&mut app);
+        let layer = app.session.map().layer(id).expect("Sites");
+        assert!(state.reads() > reads, "the view was not read again");
+        assert!(!layer.dataset.features.is_empty(), "the view has its rows");
+        assert_eq!(layer.source.as_ref().expect("streamed").error, None);
+    }
+
     /// #5115 (6): a lock taken while a labelled layer holds a view-window sample (small
     /// `source.limit`) names it once; a complete layer is not named.
     #[cfg(not(target_arch = "wasm32"))]
@@ -11477,8 +11514,15 @@ mod tests {
         assert_eq!(source.sampled(), Some((1, 2)), "the view window is sampled");
         assert!(!reading(&app) && source.error.is_none());
 
+        // Paused, no label is drawn and no lock taken, so nothing is lost yet: the layer is named by
+        // the frame that takes the lock once Pause is off.
         let mark = app.session.notice_mark();
+        app.run("labels.pause", json!({"on": true})).expect("pause");
         app.run("labels.lock", json!({"on": true})).expect("lock");
+        stepper.step(&mut app, 0.5);
+        assert!(app.session.map().label_lock.is_none(), "no lock while paused");
+        assert_eq!(said_with(&app, mark, LossCode::DroppedLockedLabel), Vec::<String>::new());
+        app.run("labels.pause", json!({"on": false})).expect("resume");
         assert!(stepper.step(&mut app, 0.5).is_some(), "live frame rendered inline");
         assert!(app.session.map().label_lock.is_some(), "the live frame took the lock");
         let said = said_with(&app, mark, LossCode::DroppedLockedLabel);
