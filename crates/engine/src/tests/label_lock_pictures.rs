@@ -69,3 +69,59 @@ fn a_time_animation_takes_no_lock() {
     assert!(s.map().label_lock.is_none(), "the animation took the lock");
     assert!(s.map().label_lock_line_anchors.is_empty());
 }
+
+fn export(s: &mut Session, path: &std::path::Path) {
+    s.run("share.exportMap", &json!({"path": path})).unwrap();
+    assert!(path.exists());
+}
+
+/// With no live view, the first export's lock is the one later exports draw with.
+#[test]
+fn exports_without_a_live_view_keep_the_first_ones_labels() {
+    for name in ["map.png", "map.tif"] {
+        let mut s = locked();
+        let dir = scratch(line!());
+        export(&mut s, &dir.join(name));
+        let first = (s.map().label_lock.clone(), s.map().label_lock_line_anchors.clone());
+        assert!(first.0.as_ref().is_some_and(|l| !l.is_empty()), "{name}: no lock kept");
+        s.run("map.zoomOut", &json!({})).unwrap();
+        export(&mut s, &dir.join(format!("again-{name}")));
+        assert_eq!((s.map().label_lock.clone(), s.map().label_lock_line_anchors.clone()), first, "{name}");
+    }
+}
+
+#[test]
+fn an_export_with_a_live_view_leaves_its_lock_alone() {
+    let mut s = locked();
+    s.live_view = true;
+    let dir = scratch(line!());
+    export(&mut s, &dir.join("map.png"));
+    assert!(s.map().label_lock.is_none() && s.map().label_lock_line_anchors.is_empty());
+}
+
+/// An export written on a worker keeps its lock only if nothing changed while it was drawn.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_export_the_map_changed_under_keeps_no_lock() {
+    use crate::cmd::exports::{export_land, export_start};
+    let dir = scratch(line!());
+    for changed in [false, true] {
+        let mut s = locked();
+        let path = dir.join(format!("map-{changed}.png"));
+        let run = export_start(&mut s, "share.exportMap", &json!({"path": path})).unwrap();
+        let (started, control) = (run.started(), std::sync::Arc::new(rustgis_analysis::control::Control::new()));
+        let done = run.run(&control);
+        if changed {
+            s.run("map.zoomOut", &json!({})).unwrap();
+        }
+        export_land(&mut s, started, done).unwrap();
+        assert_eq!(s.map().label_lock.is_some(), !changed, "changed: {changed}");
+    }
+}
+
+/// A folder of its own for one test's files.
+fn scratch(test: u32) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("rustgis-lock-export-{}-{test}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}

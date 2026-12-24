@@ -629,6 +629,12 @@ pub struct Rendered {
 }
 
 impl Rendered {
+    /// For a flat or north-up frame of a map whose Lock was off: what Lock pressed on the view it
+    /// shows would keep (#5115). Only a frame drawn by the CPU has it.
+    pub fn take_lock_candidate(&mut self) -> Option<LockCandidate> {
+        self.label_layers.lock_candidate.take()
+    }
+
     /// Each placed label with the key of its feature, class and repeat, as the placement keeps it
     /// for a lock (#4178); graphics text, graticule labels and a tile style's labels have none and
     /// are left out. Only a frame drawn by the CPU has them: a GPU scene (`RenderOutput::Gpu`)
@@ -659,6 +665,15 @@ pub(crate) struct LabelLayers {
     /// How many of the first placed labels are graphics text, which is always drawn (kept even
     /// when the layers are not).
     fixed: usize,
+    /// The lock a frame of an unlocked map would have taken ([`Rendered::take_lock_candidate`]).
+    lock_candidate: Option<LockCandidate>,
+}
+
+/// Where a frame placed its labels, as a lock keeps them ([`rustgis_map::Map::label_lock`] and
+/// [`rustgis_map::Map::label_lock_line_anchors`]).
+pub struct LockCandidate {
+    pub keys: Vec<(rustgis_map::LabelKey, rustgis_map::LockedPlace)>,
+    pub line_anchors: std::collections::HashMap<rustgis_map::LabelKey, rustgis_geom::Coord>,
 }
 
 impl LabelLayers {
@@ -673,6 +688,7 @@ impl LabelLayers {
             placed: std::iter::repeat_n(u32::MAX, fixed).chain(placement.keys.iter().map(|(key, _)| key.0)).collect(),
             unplaced: placement.unplaced_layers.clone(),
             fixed,
+            lock_candidate: None,
         }
     }
 }
@@ -10934,9 +10950,14 @@ fn render_frame_attempt(
     // (The lock is never taken from a tilted view: its labels' places out of sight are dropped,
     // so the numbers of the places they take aren't those of their class's. Nor while paused: no
     // label is placed, so it would lock none, and the first frame unpaused takes it, #4265.)
-    if display.locked && !display.paused && map.label_lock.is_none() && !matches!(labels_to, Labels::Tilted(..)) {
-        map.label_lock_line_anchors = placed.line_anchors.into_iter().collect();
-        map.label_lock = Some(placed.keys);
+    if !display.paused && map.label_lock.is_none() && !matches!(labels_to, Labels::Tilted(..)) {
+        let line_anchors = placed.line_anchors.into_iter().collect();
+        if display.locked {
+            map.label_lock_line_anchors = line_anchors;
+            map.label_lock = Some(placed.keys);
+        } else {
+            label_layers.lock_candidate = Some(LockCandidate { keys: placed.keys, line_anchors });
+        }
     }
     let unplaced = if display.show_unplaced { placed.unplaced } else { Vec::new() };
     // The placed labels' icons go into the map itself; their text is drawn over it later. A
@@ -15744,7 +15765,7 @@ mod tests {
         let draw = |labels: &[PlacedLabel]| {
             let mut pm = Canvas::new(200, 60).unwrap();
             pm.fill(tiny_skia::Color::WHITE);
-            let layers = LabelLayers { placed: Vec::new(), unplaced: Vec::new(), keys: Vec::new(), fixed: 0 };
+            let layers = LabelLayers { placed: Vec::new(), unplaced: Vec::new(), keys: Vec::new(), fixed: 0, lock_candidate: None };
             draw_labels(&mut pm, (&[], labels, &layers), &Map::new("Map"), 1.0);
             pm.pixels().pixels().to_vec()
         };
