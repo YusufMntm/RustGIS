@@ -201,15 +201,19 @@ fn pick<'a, 'i>(item: &Node<'a, 'i>) -> Picked<'a, 'i> {
     let first = |names: &[&str]| candidates(item, names).find_map(|c| Some((c, Some(bounded_text(&c)).filter(|t| !t.is_empty())?)));
     // An Atom entry can list several links (`self`, `edit`, `enclosure`, `related`): its page is
     // the `alternate` one, then a link without `rel`, which means the same; any link otherwise.
-    let links: Vec<Node> = candidates(item, &["link"]).collect();
+    // Plain links always come before Media RSS links across all tiers.
     let valued = |l: &Node<'a, 'i>| Some((*l, link_of(l)?));
     let alternate = |l: &&Node| l.attribute("rel").is_some_and(|r| r.trim().eq_ignore_ascii_case("alternate"));
-    let link = links
-        .iter()
-        .filter(alternate)
-        .find_map(valued)
-        .or_else(|| links.iter().filter(|l| l.attribute("rel").is_none()).find_map(valued))
-        .or_else(|| links.iter().find_map(valued));
+    let pick_link = |links: &[Node<'a, 'i>]| {
+        links
+            .iter()
+            .filter(alternate)
+            .find_map(valued)
+            .or_else(|| links.iter().filter(|l| l.attribute("rel").is_none()).find_map(valued))
+            .or_else(|| links.iter().find_map(valued))
+    };
+    let (plain_links, media_links): (Vec<Node>, Vec<Node>) = candidates(item, &["link"]).partition(|c| !media(c));
+    let link = pick_link(&plain_links).or_else(|| pick_link(&media_links));
     Picked {
         title: first(TITLE),
         link,
@@ -330,11 +334,12 @@ fn field_loss<'a>(
     };
     let inside = || Cow::Owned(format!("addresses inside {name}"));
     if let Some(&read) = used.get(&c.id()) {
-        if name == "category" {
-            let text = bounded_text(c);
-            if !text.is_empty() && !categories.contains(text.as_str()) {
-                return Some(Cow::Borrowed(name));
-            }
+        let text = bounded_text(c);
+        if name == "category" && !text.is_empty() && !categories.contains(text.as_str()) {
+            return Some(Cow::Borrowed(name));
+        }
+        if name == "link" && !text.is_empty() && text != read {
+            return Some(Cow::Borrowed(name));
         }
         return has_unread_address(c, read).then(inside);
     }
@@ -352,7 +357,7 @@ fn field_loss<'a>(
         return (!addresses(c).is_empty()).then_some(Cow::Borrowed(name));
     }
     let same = if name == "category" { categories.contains(value) } else { field.as_ref().is_some_and(|(_, v)| v == value) };
-    if !same {
+    if !same || (name == "link" && !text.is_empty() && text != value) {
         return Some(Cow::Borrowed(name));
     }
     has_unread_address(c, value).then(inside)
@@ -780,6 +785,27 @@ mod tests {
                 ("<media:description>M</media:description>", "M", ""),
             ],
         );
+        check(
+            1,
+            &[
+                (
+                    r#"<media:link rel="alternate" href="https://x.org/m"/><link>https://x.org/p</link>"#,
+                    "https://x.org/p",
+                    "link on 1 item",
+                ),
+                (
+                    r#"<link>https://x.org/p</link><media:link rel="alternate" href="https://x.org/m"/>"#,
+                    "https://x.org/p",
+                    "link on 1 item",
+                ),
+                (
+                    r#"<media:link rel="alternate" href="https://x.org/m"/><link href="https://x.org/p"/>"#,
+                    "https://x.org/p",
+                    "link on 1 item",
+                ),
+                (r#"<media:link rel="alternate" href="https://x.org/m"/>"#, "https://x.org/m", ""),
+            ],
+        );
     }
 
     #[test]
@@ -817,6 +843,13 @@ mod tests {
             1,
             &[
                 (r#"<link href=" "><a href="https://x.org/a">page</a></link>"#, "page", "addresses inside link on 1 item"),
+                (r#"<link href="https://x.org/a">Read the story</link>"#, "https://x.org/a", "link on 1 item"),
+                (
+                    r#"<link href="https://x.org/a"/><link href="https://x.org/a">Read the story</link>"#,
+                    "https://x.org/a",
+                    "link on 1 item",
+                ),
+                (r#"<link href="https://x.org/a">https://x.org/a</link>"#, "https://x.org/a", ""),
                 (r#"<link href="https://x.org/a"/>"#, "https://x.org/a", ""),
                 (r#"<link href="https://x.org/a?q=1 2"/>"#, "https://x.org/a?q=1 2", ""),
             ],
