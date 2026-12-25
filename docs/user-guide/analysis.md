@@ -630,6 +630,32 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Contour | `contour` | Analysis › Terrain |
 | Kernel Density | `kernelDensity` | Analysis › Density |
 
+**Heights and measures.** What a tool does with the Z and M values of the features it reads
+(`gp.tools` gives it as `heights`):
+
+- *Keeps them*: Export Features, Join Field, Calculate Geometry Attributes, Near, Spatial Join (the
+  target's), Summarize Within (the polygons'), Zonal Statistics, Hot Spot Analysis, Polygon To Line,
+  Split Line At Vertices, Feature Vertices To Points, Simplify and Unsplit Line. Simplify keeps
+  those of the vertices it keeps, and chooses them by x and y alone, so a rise or dip along a
+  straight stretch can go. A line Unsplit Line makes has heights when every line in it had them;
+  where two ends that meet have different ones, it keeps the first line's, with a notice.
+- *Keeps them where every input has them*: Merge. When a layer merged has none, those of the others
+  are dropped, with a notice. Minimum Bounding Geometry gives a hull the values of the vertices it
+  runs through (where several are at one place, the first's), and the one hull of a whole layer has
+  them when every feature in it does.
+- *Keeps those of the features it leaves unchanged*: Repair Geometry, Check Geometry, Clip and
+  Erase. A repaired or cut feature has none, nor has one written without its geometry, with a
+  notice.
+- *Interpolates them along the edge*: Points Along Lines, with a notice. Between a vertex with a
+  height and one without, a point has none.
+- *Drops them*, with a notice: every other tool that makes features from its input's, such as
+  Buffer, Intersect and Dissolve, which work in x and y.
+
+No tool makes up a height, and one the data doesn't give is never written as 0. A result's heights
+are recorded in the vertical system of the layer they came from. Heights are not converted: when
+a tool such as Merge reads heights in different ones, the result's vertical system is unknown, with
+a notice.
+
 **Raster to PMTiles** (`rasterToPmtiles`) writes Web Mercator PNG tiles using the raster's current
 bands, colors, mask and resampling. Set the minimum and maximum zoom from 0 to 16 and choose a
 `.pmtiles` output; without one it uses the last component of the layer name. Layer and group
@@ -970,7 +996,9 @@ with no geometry, or whose field isn't a finite number, and coordinates that are
 are left out and said, once for each kind with its count (`dropped.feature`, `dropped.geometry`);
 when fewer than two points are left, the error says how many were left out. The
 **Geostatistical Wizard** is a separate IDW workflow, with its coordinate system from Environments
-(below): it uses 12 nearest neighbours by default (`neighbors`), rather than every point.
+(below): it uses 12 nearest neighbours by default (`neighbors`), rather than every point. It uses a
+layer's selected features, or all of them when none is selected, less those the definition query
+hides. Of a streamed layer it reads only the features held for the current view.
 
 **Ordinary Kriging** fits its variogram to the points when `nugget`, `sill` or `range` is left
 empty (`fit`, on by default): it takes the empirical semivariogram over `lags` lags (12 by
@@ -2286,6 +2314,9 @@ click them on the map:
 | Data Interop | KML, GPX, CSV with WKT, GeoJSON or CSV |
 
 Data Engineering uses every resident row, independently of the layer's selection and map filters.
+Its min, max and mean of a numeric field leave out values that aren't finite numbers (NaN,
+infinity or other text), counted in a notice ([`dropped.value`](loss-codes.md#dropped.value));
+empty values are skipped.
 Exploratory Analysis follows the layer's definition query (independently of selection), leaving
 out hidden rows with a notice and reporting `rows`, `definitionQuery` and `hiddenByQuery`; an
 unreadable definition query is ignored with a notice. Values that aren't finite numbers (NaN,
@@ -2463,9 +2494,10 @@ Rasters these make are kept in the project. **Environments** (`gp.env`) set an e
 view, full extent, a layer or a longitude/latitude box (or `null` to clear it). For tools that
 honour it, this restricts an unselected main feature input (`target`, `input`, `polygons`, `zones`,
 or every layer in Merge's `inputs`) by bounding-box intersection, not by clipping its geometry; an
-existing selection takes precedence and overlay inputs stay whole. Tools that read a whole layer
-instead, such as the network tools (a cut network would break routes) and raster tools, say in the run
-that the environment's extent wasn't used.
+existing selection takes precedence, except on Summarize Within's `polygons`, whose selection it
+ignores, and overlay inputs stay whole. Tools that read a whole layer instead, such as the network
+tools (a cut network would break routes), the Select tools and raster tools, say in the run that the
+environment's extent wasn't used.
 The environment can also set a projected coordinate system for the Geostatistical Wizard's rasters
 (`gp.env={"crs": "EPSG:32616"}`, or **Set Coordinate System**; `null` clears it), and
 `cellSize` is then in its units. That cell size is kept apart from the cell size in degrees, so an
@@ -3070,7 +3102,8 @@ commands described here aren't on the tab or part of the extension, and run whet
     its `classes` lists the first 256, and `classCount` gives the total. With no field, every
     polygon gives `value` (1 by default), a mask.
   - Where polygons overlap, the later feature wins, as GDAL burns. With a selection, only the
-    selected features are burned. Features with no value in the field, with no valid polygon, or
+    selected features are burned. Features the layer's definition query hides are never burned, and
+    don't size the default extent. Features with no value in the field, with no valid polygon, or
     holding no cell centre are skipped, and the result and a notice count them.
   - Cells under no polygon take `nodata` (0 by default). A polygon whose value is the no-data
     value is refused, so give another `nodata`, such as 255, when 0 is a class.
@@ -3567,7 +3600,9 @@ four bands, so Mosaic Rasters refuses it beside three-band tiles, saying how man
 has: clip the others the same way, or mosaic first and clip the result.
 
 For `raster.process` polygon clipping, `selectedOnly: true` requires a selection,
-`selectedOnly: false` uses every polygon, and omitting it uses the selection when present.
+`selectedOnly: false` uses every polygon, and omitting it uses the selection when present. A
+polygon the layer's definition query hides is left out; a query that can't be read isn't applied,
+and a notice says so.
 The Process section of the Workflows pane (Analyze › Raster › Process) initially checks Selected
 only when the chosen layer has a selection, and sends the choice explicitly. Clipping and Zonal
 Statistics share polygon transformation rules so a failed hole cannot silently enlarge the sampled
