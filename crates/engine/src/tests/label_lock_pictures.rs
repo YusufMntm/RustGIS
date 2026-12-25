@@ -119,6 +119,23 @@ fn an_export_the_map_changed_under_keeps_no_lock() {
     }
 }
 
+/// A failed first headless locked export still reports its error and keeps no lock.
+#[test]
+fn a_failed_headless_locked_export_keeps_no_lock() {
+    let dir = scratch(line!());
+    let blocker = dir.join("not-a-folder");
+    std::fs::write(&blocker, b"x").unwrap();
+    for name in ["map.png", "map.tif"] {
+        let mut s = locked();
+        let path = blocker.join(name);
+        let res = s.run("share.exportMap", &json!({"path": path}));
+        assert!(res.is_err(), "{name}: write under a file succeeded");
+        assert!(s.map().label_lock.is_none(), "{name}: a failed export kept a lock");
+        assert!(s.map().label_lock_line_anchors.is_empty(), "{name}: a failed export kept anchors");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A folder of its own for one test's files.
 fn scratch(test: u32) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("rustgis-lock-export-{}-{test}", std::process::id()));

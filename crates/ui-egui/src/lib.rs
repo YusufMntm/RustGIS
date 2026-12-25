@@ -5380,12 +5380,21 @@ impl RustGisApp {
 
     /// Runs a command by id: `ui.*` here, everything else in the engine.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        if id == "labels.lock" {
-            // Pressed by hand, Lock takes the view as it is: no wait for rows.
-            self.map.forget_lock_wait(self.session.map().instance_id());
-        }
         let started = self.holds.start();
         let out = panes::without_drag_previews(self, !matches!(id, "edit.undo" | "edit.redo"), |app| app.run_inner(id, params));
+        if id == "labels.lock" && out.is_ok() {
+            // Pressed by hand, Lock takes the view as it is: initialise a newly opened project's
+            // waits first so only this map's is forgotten, and keep its camera as pressed (#5115).
+            mapview::follow_opened(self);
+            let map = self.session.map();
+            let (map_id, camera, locked) = (map.instance_id(), map.camera, map.label_display.locked);
+            self.map.forget_lock_wait(map_id);
+            if locked {
+                self.map.note_lock_pressed(map_id, self.session.revision, camera);
+            } else {
+                self.map.clear_lock_pressed();
+            }
+        }
         if let Some(text) = self.holds.finish(started, || i18n::fmt_raw("command {id}", &[("id", id)])) {
             self.say_hold(&text);
         }

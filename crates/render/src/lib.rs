@@ -669,11 +669,11 @@ pub(crate) struct LabelLayers {
     lock_candidate: Option<LockCandidate>,
 }
 
-/// Where a frame placed its labels, as a lock keeps them ([`rustgis_map::Map::label_lock`] and
-/// [`rustgis_map::Map::label_lock_line_anchors`]).
+/// Where a frame placed its labels, as a lock keeps them ([`rustgis_map::Map::label_lock`]). None
+/// is offered where a label tries other places along its line or in its polygon: a lock keeps those
+/// by their anchors on the map, which only a locked frame works out.
 pub struct LockCandidate {
     pub keys: Vec<(rustgis_map::LabelKey, rustgis_map::LockedPlace)>,
-    pub line_anchors: std::collections::HashMap<rustgis_map::LabelKey, rustgis_geom::Coord>,
 }
 
 impl LabelLayers {
@@ -6801,6 +6801,8 @@ fn render_frame_attempt(
 
     // Layers, bottom first.
     let mut label_candidates: Vec<Candidate> = Vec::new();
+    // Whether a lock of this frame's labels needs places on the map ([`LockCandidate`]).
+    let mut lock_needs_anchors = false;
     let mut compacted_labels: Vec<(rustgis_map::LabelKey, String)> = Vec::new();
     let mut label_obstacles: Vec<Obstacle> = Vec::new();
     // How many obstacles a frame may hold, asked of the system once a frame, when a layer needs it.
@@ -9556,6 +9558,7 @@ fn render_frame_attempt(
                             let key = (lid, label_id(row), ci, 0);
                             let repeat = class.repeat.map(|r| r * 1.33 * label_factor);
                             let try_others = class.other_positions && repeat.is_none();
+                            lock_needs_anchors |= try_others;
                             let saved_anchor = lock.as_ref().and(map.label_lock_line_anchors.get(&key)).copied().filter(|_| try_others);
                             // A lock naming this label without its saved anchor (a failed back-projection) has
                             // no place to hold: sliding it to whatever stretch shows now would move it.
@@ -9913,6 +9916,7 @@ fn render_frame_attempt(
                             // shape fits best inside (a pole of inaccessibility), then here. A curved
                             // or guided one has its own course, which this is only what's left of.
                             let tries = moved.is_none() && goes_inside(class, g);
+                            lock_needs_anchors |= tries;
                             let key = (lid, label_id(row), ci, 0);
                             // A polygon's label that may take another form (stack, shrink) and tries
                             // other places keeps a slot for each it may try, so a lock's number in
@@ -10951,12 +10955,11 @@ fn render_frame_attempt(
     // so the numbers of the places they take aren't those of their class's. Nor while paused: no
     // label is placed, so it would lock none, and the first frame unpaused takes it, #4265.)
     if !display.paused && map.label_lock.is_none() && !matches!(labels_to, Labels::Tilted(..)) {
-        let line_anchors = placed.line_anchors.into_iter().collect();
         if display.locked {
-            map.label_lock_line_anchors = line_anchors;
+            map.label_lock_line_anchors = placed.line_anchors.into_iter().collect();
             map.label_lock = Some(placed.keys);
-        } else {
-            label_layers.lock_candidate = Some(LockCandidate { keys: placed.keys, line_anchors });
+        } else if !lock_needs_anchors {
+            label_layers.lock_candidate = Some(LockCandidate { keys: placed.keys });
         }
     }
     let unplaced = if display.show_unplaced { placed.unplaced } else { Vec::new() };

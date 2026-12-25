@@ -40,6 +40,25 @@ struct Key {
     map: u64,
 }
 
+/// Where `labels.lock` turned Lock on: the map, the revision after it, and its camera then.
+#[derive(Clone, Copy)]
+struct LockPressed {
+    map: u64,
+    rev: u64,
+    camera: Camera,
+}
+
+/// Quantises `cam` for frame cache keys and pressed-view matching.
+fn quantised_camera(cam: Camera) -> (i64, i64, i64, i64, i64) {
+    (
+        (cam.center.x * 100.0) as i64,
+        (cam.center.y * 100.0) as i64,
+        (cam.res * 1000.0) as i64,
+        (cam.bearing * 1000.0) as i64,
+        (cam.pitch * 1000.0) as i64,
+    )
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum DragKind {
     Pan,
@@ -613,11 +632,16 @@ pub struct MapView {
     /// are in): the first frame that may is drawn though nothing else changed.
     lock_owed: bool,
     split_lock_owed: bool,
+    /// The main map is moving or playing an animation: kept apart from its row wait so a linked
+    /// split map defers only for motion that can move it.
+    lock_moving: bool,
     /// Frames drawn now may not take a lock: the map moves or waits for rows.
     lock_deferred: bool,
     /// Where the frame on screen placed its labels while Lock was off, and what it was a frame of:
     /// Lock pressed on that view keeps them ([`lock_pressed_view`]).
     lock_candidate: Option<(Key, rustgis_engine::map::LabelDisplay, rustgis_engine::render::LockCandidate)>,
+    /// Where `labels.lock` last turned Lock on ([`lock_pressed_view`]).
+    lock_pressed: Option<LockPressed>,
     /// The change (revision, camera and size) whose frame waits for streamed reads still on their
     /// way, and since when ([`STREAM_WAIT_S`]).
     stream_wait: Option<(StreamWait, f64)>,
@@ -756,8 +780,10 @@ impl Default for MapView {
             lock_waits: Default::default(),
             lock_owed: false,
             split_lock_owed: false,
+            lock_moving: false,
             lock_deferred: false,
             lock_candidate: None,
+            lock_pressed: None,
             stream_wait: None,
             stream_waiting: false,
             change_waiting: false,
@@ -803,6 +829,17 @@ impl MapView {
         self.lock_waits.remove(&map);
     }
 
+    /// Records where `labels.lock` turned Lock on, so [`lock_pressed_view`] keeps that view's
+    /// labels even if navigation moves the camera before the next paint.
+    pub(crate) fn note_lock_pressed(&mut self, map: u64, rev: u64, camera: Camera) {
+        self.lock_pressed = Some(LockPressed { map, rev, camera });
+    }
+
+    /// Drops any recorded `labels.lock` press.
+    pub(crate) fn clear_lock_pressed(&mut self) {
+        self.lock_pressed = None;
+    }
+
     /// Retire old drawings before any of them can report errors for a replacement project.
     fn follow_project(&mut self, opened: u64) {
         if self.project.is_some_and(|p| p != opened) {
@@ -827,7 +864,10 @@ impl MapView {
             self.lock_waits.clear();
             self.lock_owed = false;
             self.split_lock_owed = false;
+            self.lock_moving = false;
+            self.lock_deferred = false;
             self.lock_candidate = None;
+            self.lock_pressed = None;
             self.drape = Default::default();
             // With their relays: what the old project's frames approximated on workers isn't the
             // new one's. The drape's mesh builds still take turns with the old project's.
@@ -1402,9 +1442,12 @@ fn paint_split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect,
     let ppp = ui.ctx().pixels_per_point();
     let revision = app.session.revision;
     let time = ui.input(|i| i.time);
-    let Some(camera) = app.session.project.maps.get(other).map(|m| m.camera) else { return };
+    let Some((camera, globe)) = app.session.project.maps.get(other).map(|m| (m.camera, m.projection.is_globe())) else { return };
     let view = View { width: w, height: h, pixels_per_point: ppp as f64, camera, sky: true };
-    let defer = lock_waits_for_rows(app, ui.ctx(), other, &view, time) || app.map.lock_deferred;
+    // The split map is read-only and follows the main map only when views are linked and it is
+    // flat (`Session::sync_linked_views` skips globe maps); main-map row waits never defer it.
+    let linked_moving = app.session.project.link_views && !globe && app.map.lock_moving;
+    let defer = lock_waits_for_rows(app, ui.ctx(), other, &view, time) || linked_moving;
     if app.map.split_lock_owed && !defer {
         // Its frame was not one a lock is taken from: draw it again.
         app.map.split = None;
@@ -1601,7 +1644,12 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     // does a frame of a project just opened whose rows are still on their way.
     let active = app.session.project.active_map;
     let waiting = lock_waits_for_rows(app, ui.ctx(), active, &turned_view, time);
-    app.map.lock_deferred = moving || app.ws.playing.is_some() || waiting;
+    let was_moving = app.map.lock_moving;
+    app.map.lock_moving = moving || app.ws.playing.is_some();
+    app.map.lock_deferred = app.map.lock_moving || waiting;
+    if was_moving && !app.map.lock_moving && app.map.split_lock_owed {
+        ui.ctx().request_repaint();
+    }
     // The GPU backend draws effect-free flat maps, turned and tilted ones too unless they need
     // pictures drawn on the CPU (tiles, rasters…). Vector scenes re-project in the vertex
     // shader; image scenes shift and scale as cached pictures while navigating.
@@ -1627,13 +1675,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     let render_ppp = if draft { (ppp * 0.6).max(0.5) } else { ppp };
     let key = Key {
         rev: app.session.revision,
-        cam: (
-            (cam.center.x * 100.0) as i64,
-            (cam.center.y * 100.0) as i64,
-            (cam.res * 1000.0) as i64,
-            (cam.bearing * 1000.0) as i64,
-            (cam.pitch * 1000.0) as i64,
-        ),
+        cam: quantised_camera(cam),
         size: [(w as f32 * ppp).round() as usize, (h as f32 * ppp).round() as usize],
         draft,
         tiles: 0,
@@ -6776,7 +6818,7 @@ pub(crate) fn awaits_rows(map: &rustgis_engine::map::Map, view: &View) -> bool {
 
 /// Follows the project on screen ([`MapView::follow_project`]): one just opened with maps that are
 /// locked holds their locks back a while for their rows ([`lock_waits_for_rows`]).
-fn follow_opened(app: &mut RustGisApp) {
+pub(crate) fn follow_opened(app: &mut RustGisApp) {
     let opened = app.session.opened;
     if app.map.project != Some(opened) {
         app.map.follow_project(opened);
@@ -6796,15 +6838,23 @@ fn wants_lock(map: &rustgis_engine::map::Map) -> bool {
 /// Draws `map` with `draw`, taking no label lock where `defer`: the frame places its labels as an
 /// unlocked one does. A lock already held is drawn with.
 fn keeping_unlocked<T>(map: &mut rustgis_engine::map::Map, defer: bool, draw: impl FnOnce(&mut rustgis_engine::map::Map) -> T) -> T {
+    struct Restore<'a> {
+        map: &'a mut rustgis_engine::map::Map,
+        restore: bool,
+    }
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            if self.restore {
+                self.map.label_display.locked = true;
+            }
+        }
+    }
     let skip = defer && map.label_display.locked && map.label_lock.is_none();
     if skip {
         map.label_display.locked = false;
     }
-    let drawn = draw(map);
-    if skip {
-        map.label_display.locked = true;
-    }
-    drawn
+    let guard = Restore { map, restore: skip };
+    draw(guard.map)
 }
 
 /// A frame was shown that no lock could be taken from: see [`MapView::lock_owed`].
@@ -6849,28 +6899,33 @@ fn lock_waits_for_rows(app: &mut RustGisApp, ctx: &egui::Context, index: usize, 
 }
 
 /// Lock pressed on the view a frame on screen shows keeps that frame's labels where they are, even
-/// if the map moves before the next one (#5115). Only while nothing but Lock changed since it was
-/// drawn: one revision on, the same map, camera, size, layers and rows taken in.
+/// if navigation moves the camera before the next paint (#5115). Only while nothing but Lock
+/// changed since it was drawn: one revision on, the same map, pressed camera, size, layers and
+/// rows taken in.
 fn lock_pressed_view(app: &mut RustGisApp, key: Key) {
     if !wants_lock(app.session.map()) {
         return;
     }
+    let Some(pressed) = app.map.lock_pressed.filter(|p| p.map == key.map && p.rev == key.rev) else {
+        return;
+    };
     let display = app.session.map().label_display;
-    let pressed = app.map.lock_candidate.as_ref().is_some_and(|(of, was, _)| {
+    let matches = app.map.lock_candidate.as_ref().is_some_and(|(of, was, _)| {
         of.rev.wrapping_add(1) == key.rev
-            && (of.map, of.cam, of.size, of.shown) == (key.map, key.cam, key.size, key.shown)
+            && (of.map, of.cam, of.size, of.shown) == (key.map, quantised_camera(pressed.camera), key.size, key.shown)
             && !was.locked
             && rustgis_engine::map::LabelDisplay { locked: true, ..*was } == display
     });
-    if !pressed {
+    if !matches {
         return;
     }
     let Some((_, _, candidate)) = app.map.lock_candidate.take() else { return };
+    app.map.lock_pressed = None;
     let map = app.session.map_mut();
     map.label_lock = Some(candidate.keys);
-    map.label_lock_line_anchors = candidate.line_anchors;
-    let (active, camera) = (app.session.project.active_map, app.session.map().camera);
-    say_locked_loading_labels_for(&mut app.session, active, &camera);
+    map.label_lock_line_anchors.clear();
+    let active = app.session.project.active_map;
+    say_locked_loading_labels_for(&mut app.session, active, &pressed.camera);
 }
 
 /// The streamed layers of `map` with labels drawn at `camera`'s scale that read the view's rows.
@@ -11356,33 +11411,192 @@ mod tests {
         }
     }
 
-    /// #5115: Lock keeps the labels of the view it was pressed on, though the map moves before the
-    /// next frame; not where something else changed since that view was drawn.
+    /// #5115: Lock keeps the labels of the view it was pressed on, even if navigation moves the
+    /// camera before the next paint; not where the camera or another command changed before Lock
+    /// was pressed, or another command ran after.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn lock_keeps_the_view_it_was_pressed_on() {
         let _turn = crate::fetching::turn();
+        // Lock pressed, then a pan in the same frame before paint keeps the displayed frame's places.
         let (mut app, _state, mut stepper) = labelled_held_map();
+        let expected = app.map.lock_candidate.as_ref().expect("candidate from settled frame").2.keys.clone();
+        assert!(!expected.is_empty());
+        app.run("labels.lock", json!({"on": true})).expect("lock");
+        stepper.time += 0.01;
+        let input = egui::RawInput {
+            time: Some(stepper.time),
+            events: vec![egui::Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let before_center = app.session.map().camera.center;
+        let mut output = stepper.ctx.run_ui(input, |ui| {
+            ui.set_max_size(vec2(300.0, 200.0));
+            main_view(&mut app, ui, &Tokens::light());
+        });
+        output.textures_delta.clear();
+        assert_ne!(app.session.map().camera.center, before_center, "arrow key panned before paint_map");
+        assert_eq!(app.session.map().label_lock.as_ref(), Some(&expected), "kept the pressed view's places across the pan");
+        stepper.settled(&mut app);
+        assert_eq!(app.session.map().label_lock.as_ref(), Some(&expected), "kept once settled");
+
+        // A pan BEFORE Lock is pressed still refuses the displayed frame's candidate.
+        let (mut app, _state, mut stepper) = labelled_held_map();
+        app.session.map_mut().camera.res *= 1.5;
         app.run("labels.lock", json!({"on": true})).expect("lock");
         stepper.step(&mut app, 0.01);
-        let lock = app.session.map().label_lock.clone().expect("the pressed view's lock, at once");
-        assert!(!lock.is_empty());
-        app.session.map_mut().camera.res *= 3.0;
-        app.map.last_interaction = stepper.time;
+        assert!(app.session.map().label_lock.is_none(), "a pan before Lock refuses the old view's candidate");
         stepper.settled(&mut app);
-        assert_eq!(app.session.map().label_lock.as_ref(), Some(&lock), "kept through the pan");
+        assert!(app.session.map().label_lock.is_some(), "settled frame at new camera takes the lock");
 
-        for change in ["another command", "a moved camera"] {
+        // Another command after Lock also refuses the displayed frame's candidate.
+        let (mut app, _state, mut stepper) = labelled_held_map();
+        app.run("labels.lock", json!({"on": true})).expect("lock");
+        only(&mut app, "k = 1");
+        stepper.step(&mut app, 0.01);
+        assert!(app.session.map().label_lock.is_none(), "another command: the old view's lock");
+        stepper.settled(&mut app);
+        assert!(app.session.map().label_lock.is_some(), "another command");
+
+        // Notice for loading layers is judged at the pressed camera, even if zoomed out before paint.
+        let (mut app, state) = held_map(false);
+        app.run("labels.enable", json!({"layer": "Sites", "on": true})).expect("labels");
+        let drawn = app.session.map().camera;
+        let scale = app.session.map().ground_res_at(&drawn) / rustgis_engine::geom::PIXEL_M;
+        let id = app.session.map().layer_by_name("Sites").expect("Sites").id;
+        app.session.map_mut().layer_mut(id).expect("Sites").min_scale = Some(scale * 2.5);
+        let mut stepper = Stepper::new();
+        stepper.settled(&mut app);
+        app.session.map_mut().layer_mut(id).expect("Sites").source.as_mut().expect("streamed").error = Some("lost".into());
+        let mark = app.session.notice_mark();
+        app.run("labels.lock", json!({"on": true})).expect("lock");
+        app.session.map_mut().camera.res *= 5.0;
+        stepper.step(&mut app, 0.01);
+        assert!(app.session.map().label_lock.is_some(), "took the pressed view's candidate");
+        let said = locked_without(&app, mark);
+        assert!(said.len() == 1 && said[0].contains("Sites"), "notice used pressed camera: {said:?}");
+        state.hold(false);
+
+        // Stale `lock_pressed` records (wrong map or wrong revision) are never used.
+        for wrong_map in [true, false] {
             let (mut app, _state, mut stepper) = labelled_held_map();
-            app.run("labels.lock", json!({"on": true})).expect("lock");
-            match change {
-                "another command" => only(&mut app, "k = 1"),
-                _ => app.session.map_mut().camera.res *= 1.5,
-            }
+            let pressed_camera = app.session.map().camera;
+            let map_id = app.session.map().instance_id();
+            app.session.run("labels.lock", &json!({"on": true})).expect("lock");
+            let rev = app.session.revision;
+            app.map.lock_pressed = Some(LockPressed {
+                map: if wrong_map { map_id.wrapping_add(1) } else { map_id },
+                rev: if wrong_map { rev } else { rev.wrapping_sub(1) },
+                camera: pressed_camera,
+            });
+            app.session.map_mut().camera.res *= 1.5;
             stepper.step(&mut app, 0.01);
-            assert!(app.session.map().label_lock.is_none(), "{change}: the old view's lock");
+            assert!(app.session.map().label_lock.is_none(), "wrong_map {wrong_map}: stale record used");
             stepper.settled(&mut app);
-            assert!(app.session.map().label_lock.is_some(), "{change}");
+            assert!(app.session.map().label_lock.is_some(), "wrong_map {wrong_map}: settled frame takes lock");
+        }
+    }
+
+    /// #5115 (point 1): `keeping_unlocked` restores `label_display.locked` even when `draw` panics.
+    #[test]
+    fn keeping_unlocked_restores_locked_after_panic() {
+        let mut map = rustgis_engine::map::Map::new("Map");
+        map.label_display.locked = true;
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            keeping_unlocked(&mut map, true, |m| {
+                assert!(!m.label_display.locked, "unlocked inside draw");
+                panic!("boom");
+            });
+        }));
+        assert!(caught.is_err());
+        assert!(map.label_display.locked, "locked restored after panic");
+    }
+
+    /// #5115 (point 5): running `labels.lock` on a newly opened project before any draw forgets
+    /// only this map's wait and keeps the other locked map's wait.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lock_before_first_draw_forgets_only_this_maps_wait() {
+        let _turn = crate::fetching::turn();
+        let (mut app, state) = held_map(false);
+        app.run("labels.enable", json!({"layer": "Sites", "on": true})).expect("labels");
+        let first_id = app.session.map().instance_id();
+        app.session.map_mut().label_display.locked = true;
+        state.hold(true);
+        app.run("map.new", json!({"name": "Second"})).expect("second map");
+        let second_id = app.session.map().instance_id();
+        assert_ne!(first_id, second_id);
+        // Simulate a newly opened project before its first draw.
+        app.session.opened = app.session.opened.wrapping_add(1);
+        assert_ne!(app.map.project, Some(app.session.opened));
+
+        app.run("labels.lock", json!({"on": true})).expect("lock second map");
+        follow_opened(&mut app);
+        assert!(!app.map.lock_waits.contains_key(&second_id), "pressed map must not wait");
+        assert!(app.map.lock_waits.contains_key(&first_id), "other locked map keeps its wait");
+        state.hold(false);
+    }
+
+    /// #5115 (point 6): while the main map waits for its rows, a ready split map at rest still
+    /// takes its label lock.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn split_map_takes_lock_while_main_map_waits_for_rows() {
+        let _turn = crate::fetching::turn();
+        let (mut app, state) = held_map(false);
+        app.run("labels.enable", json!({"layer": "Sites", "on": true})).expect("labels");
+        let main_idx = app.session.project.active_map;
+        app.session.project.maps[main_idx].label_display.locked = true;
+        state.hold(true);
+
+        // Add a second map with an in-memory labelled layer (ready immediately), locked at open.
+        app.run("map.new", json!({"name": "Split"})).expect("split map");
+        let split_idx = app.session.project.active_map;
+        let sample = RustGisApp::with_sample();
+        let mut cities = sample.session.map().layer_by_name("Cities").expect("Cities").clone();
+        cities.labels.enabled = true;
+        app.session.project.maps[split_idx].layers.push(cities);
+        app.session.project.maps[split_idx].label_display.locked = true;
+        app.session.project.active_map = main_idx;
+        app.session.opened = app.session.opened.wrapping_add(1);
+
+        // Paint the main map first: it waits for its held rows, setting `lock_deferred`.
+        let mut stepper = Stepper::new();
+        stepper.step(&mut app, 0.05);
+        assert!(app.session.project.maps[main_idx].label_lock.is_none(), "main map waits for rows");
+        assert!(app.map.lock_deferred, "main map deferred its lock while waiting for rows");
+
+        // Paint the split map while the main map is still waiting for rows and at rest.
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { time: Some(stepper.time), max_texture_side: Some(4096), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            split_view(&mut app, ui, split_idx, Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)), &Tokens::light());
+        });
+        output.textures_delta.clear();
+        let split_locked = app.session.project.maps[split_idx].label_lock.is_some();
+        let main_still_unlocked = app.session.project.maps[main_idx].label_lock.is_none();
+        state.hold(false);
+        assert!(split_locked, "ready split map took its lock while main map waited for rows");
+        assert!(main_still_unlocked, "main map still waiting for rows");
+
+        // Linked vs unlinked motion: main-map motion defers a flat linked split map, not an unlinked one.
+        for linked in [false, true] {
+            app.session.project.link_views = linked;
+            app.session.project.maps[split_idx].label_lock = None;
+            app.map.split = None;
+            app.map.lock_moving = true;
+            let input = egui::RawInput { time: Some(stepper.time), max_texture_side: Some(4096), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                split_view(&mut app, ui, split_idx, Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)), &Tokens::light());
+            });
+            output.textures_delta.clear();
+            assert_eq!(app.session.project.maps[split_idx].label_lock.is_some(), !linked, "linked {linked}: split map motion deferral");
         }
     }
 

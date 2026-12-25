@@ -717,7 +717,11 @@ fn first_export_lock(s: &Session) -> Option<FirstLock> {
 /// map or anything else in the session changed while it was drawn.
 fn keeping_first_lock(mut wrote: Wrote, first: Option<FirstLock>, drawn: rustgis_map::Map) -> Wrote {
     if let Some(first) = first {
-        wrote.then = Some(Box::new(move |s, _| {
+        let prev = wrote.then.take();
+        wrote.then = Some(Box::new(move |s, answer| {
+            if let Some(prev) = prev {
+                prev(s, answer)?;
+            }
             if s.revision == first.revision
                 && let Some(live) = s.project.maps.iter_mut().find(|m| m.instance_id() == first.map && m.camera == first.camera)
             {

@@ -1278,8 +1278,8 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   drawing labels for faster navigation; **View Unplaced** draws the labels that didn't fit in red.
   They apply to the whole map, so they are on the ribbon (Labeling › Map Labeling), not in the
   pane. Lock keeps what a map at rest shows: pressed, it keeps the labels of the view then on
-  screen (where that view's frame was drawn on the GPU, those of the first frame once the map
-  rests), and no frame drawn while the map moves takes it. A project saved with Lock on opens with
+  screen (where that view's frame was drawn on the GPU, or some of its line or polygon labels try
+  other places, those of the first frame once the map rests), and no frame drawn while the map moves takes it. A project saved with Lock on opens with
   it on and takes the lock once the rows of its labelled layers are in, waiting a few seconds at
   most; labels left out are named in a notice. Pressing Lock waits for nothing. Where no window
   shows the map (the command line, a Python session, a headless server), the first Export Map
