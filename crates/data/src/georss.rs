@@ -6,7 +6,8 @@
 //! The file is hostile: no DTD is read, the node count is capped, and items whose coordinates
 //! can't be read are skipped and counted; unreadable polygon holes are omitted and counted.
 
-use std::collections::{BTreeSet, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use roxmltree::{Node, NodeId, ParsingOptions};
 use rustgis_geom::Coord;
@@ -162,20 +163,26 @@ fn media(n: &Node) -> bool {
 /// which are read only when there is nothing else.
 fn candidates<'s, 'a, 'i>(item: &'s Node<'a, 'i>, names: &'s [&'s str]) -> impl Iterator<Item = Node<'a, 'i>> + 's {
     [false, true].into_iter().flat_map(move |m| {
-        names.iter().flat_map(move |&name| item.children().filter(move |c| c.is_element() && local(c) == name && media(c) == m))
+        names.iter().flat_map(move |&name| item.children().filter(move |c| c.is_element() && !nil(c) && local(c) == name && media(c) == m))
     })
 }
 
 /// A `link`'s address: Atom's `href`, or RSS's text. A blank one is no address.
 fn link_of(l: &Node) -> Option<String> {
+    if nil(l) {
+        return None;
+    }
     let href = l.attribute("href").map(str::trim).filter(|h| !h.is_empty());
-    href.map(str::to_string).or_else(|| Some(text_of(l))).filter(|t| !t.is_empty())
+    href.map(str::to_string).or_else(|| Some(bounded_text(l))).filter(|t| !t.is_empty())
 }
 
 /// A `category`'s name: Atom's `term`, or RSS's text.
 fn category_of(c: &Node) -> Option<String> {
+    if nil(c) {
+        return None;
+    }
     let term = c.attribute("term").map(str::trim).filter(|t| !t.is_empty());
-    term.map(str::to_string).or_else(|| Some(text_of(c))).filter(|t| !t.is_empty())
+    term.map(str::to_string).or_else(|| Some(bounded_text(c))).filter(|t| !t.is_empty())
 }
 
 /// The elements an item's fields are read from, and what each says.
@@ -191,7 +198,7 @@ struct Picked<'a, 'i> {
 
 /// Picks, for each field, the first of its elements that has a value.
 fn pick<'a, 'i>(item: &Node<'a, 'i>) -> Picked<'a, 'i> {
-    let first = |names: &[&str]| candidates(item, names).find_map(|c| Some((c, Some(text_of(&c)).filter(|t| !t.is_empty())?)));
+    let first = |names: &[&str]| candidates(item, names).find_map(|c| Some((c, Some(bounded_text(&c)).filter(|t| !t.is_empty())?)));
     // An Atom entry can list several links (`self`, `edit`, `enclosure`, `related`): its page is
     // the `alternate` one, then a link without `rel`, which means the same; any link otherwise.
     let links: Vec<Node> = candidates(item, &["link"]).collect();
@@ -211,7 +218,7 @@ fn pick<'a, 'i>(item: &Node<'a, 'i>) -> Picked<'a, 'i> {
         id: first(ID),
         categories: item
             .children()
-            .filter(|c| c.is_element() && local(c) == "category")
+            .filter(|c| c.is_element() && !nil(c) && local(c) == "category")
             .filter_map(|c| Some((c, category_of(&c)?)))
             .collect(),
     }
@@ -262,6 +269,18 @@ fn walk<'a, 'i>(n: Node<'a, 'i>, depth: usize, visit: &mut impl FnMut(Node<'a, '
     visit(n) || n.children().any(|c| walk(c, depth + 1, visit))
 }
 
+/// The text of an element, as [`walk`] reads it: a nil element and nested items add none.
+fn bounded_text(n: &Node) -> String {
+    let mut text = String::new();
+    walk(*n, 0, &mut |d| {
+        if d.is_text() {
+            text.push_str(d.text().unwrap_or_default());
+        }
+        false
+    });
+    text.trim().to_string()
+}
+
 /// Whether an element holds anything: text, or an attribute's value (an `enclosure`'s address),
 /// its own or of an element inside it. An empty element has nothing to leave out, and neither
 /// has one that says it has no value, whatever else it carries.
@@ -287,13 +306,19 @@ fn has_unread_address(n: &Node, read: &str) -> bool {
         return false;
     }
     let words: HashSet<&str> = read.split_whitespace().collect();
-    found.iter().any(|a| !words.contains(a))
+    found.iter().any(|a| *a != read && !words.contains(a))
 }
 
 /// What is lost of an element of a field's kind, as the notice names it. One that was picked
-/// loses the addresses inside it, such as the links of an XHTML `summary`. Another loses what it
-/// holds, unless it is empty or says what was read for its field.
-fn field_loss(c: &Node, picked: &Picked, used: &HashSet<NodeId>, categories: &HashSet<&str>) -> Option<String> {
+/// loses text beside a category's `term` or the addresses inside it, such as the links of an
+/// XHTML `summary`. Another loses what it holds, unless it is empty or says what was read for its
+/// field.
+fn field_loss<'a>(
+    c: &Node<'a, '_>,
+    picked: &Picked<'a, '_>,
+    used: &HashMap<NodeId, &str>,
+    categories: &HashSet<&str>,
+) -> Option<Cow<'a, str>> {
     let name = local(c);
     let field = match name {
         "link" => &picked.link,
@@ -303,11 +328,15 @@ fn field_loss(c: &Node, picked: &Picked, used: &HashSet<NodeId>, categories: &Ha
         _ if DATE.contains(&name) => &picked.date,
         _ => &picked.id,
     };
-    let inside = || format!("addresses inside {name}");
-    if used.contains(&c.id()) {
-        // A link's address is what is read from it.
-        let read = if name == "category" { category_of(c) } else { Some(text_of(c)) };
-        return (name != "link" && has_unread_address(c, &read.unwrap_or_default())).then(inside);
+    let inside = || Cow::Owned(format!("addresses inside {name}"));
+    if let Some(&read) = used.get(&c.id()) {
+        if name == "category" {
+            let text = bounded_text(c);
+            if !text.is_empty() && !categories.contains(text.as_str()) {
+                return Some(Cow::Borrowed(name));
+            }
+        }
+        return has_unread_address(c, read).then(inside);
     }
     if nil(c) {
         return None;
@@ -317,20 +346,14 @@ fn field_loss(c: &Node, picked: &Picked, used: &HashSet<NodeId>, categories: &Ha
         "category" => c.attribute("term"),
         _ => None,
     };
-    let mut text = String::new();
-    walk(*c, 0, &mut |d| {
-        if d.is_text() {
-            text.push_str(d.text().unwrap_or_default());
-        }
-        false
-    });
-    let value = attribute.map(str::trim).filter(|v| !v.is_empty()).unwrap_or(text.trim());
+    let text = bounded_text(c);
+    let value = attribute.map(str::trim).filter(|v| !v.is_empty()).unwrap_or(text.as_str());
     if value.is_empty() {
-        return (!addresses(c).is_empty()).then(|| name.to_string());
+        return (!addresses(c).is_empty()).then_some(Cow::Borrowed(name));
     }
     let same = if name == "category" { categories.contains(value) } else { field.as_ref().is_some_and(|(_, v)| v == value) };
     if !same {
-        return Some(name.to_string());
+        return Some(Cow::Borrowed(name));
     }
     has_unread_address(c, value).then(inside)
 }
@@ -342,18 +365,29 @@ fn field_loss(c: &Node, picked: &Picked, used: &HashSet<NodeId>, categories: &Ha
 /// `point` is the same place given twice, which feeds do, and not a second one; neither is a
 /// second element of the name that is read. An Atom entry is an item here too, as in the notices
 /// beside this one.
-fn count_left_out(item: &Node, picked: &Picked, left_out: &mut LeftOut) {
+fn count_left_out<'a>(item: &Node<'a, '_>, picked: &Picked<'a, '_>, left_out: &mut LeftOut) {
     // The place `place` reads, found once for the item: the first it has of `FIRST_PLACES`.
     let placed = FIRST_PLACES.into_iter().find(|n| item.children().any(|e| e.is_element() && local(&e) == *n));
-    let used: HashSet<NodeId> = [&picked.title, &picked.link, &picked.description, &picked.date, &picked.id]
+    let used: HashMap<NodeId, &str> = [&picked.title, &picked.link, &picked.description, &picked.date, &picked.id]
         .into_iter()
         .flatten()
         .chain(&picked.categories)
-        .map(|(n, _)| n.id())
+        .map(|(n, v)| (n.id(), v.as_str()))
         .collect();
     let categories: HashSet<&str> = picked.categories.iter().map(|(_, t)| t.as_str()).collect();
-    // Each name counts once for an item, so the count is of items.
-    let mut lost: BTreeSet<String> = BTreeSet::new();
+    // Each name counts once for an item, so the count is of items. Keep the per-item set bounded
+    // to the kinds `left_out` tracks so crafted feeds with many unique tags don't grow it.
+    let mut seen: HashSet<Cow<'a, str>> = HashSet::new();
+    let mut record = |name: Cow<'a, str>| {
+        if seen.contains(&name) {
+            return;
+        }
+        let tracked = left_out.tracks("item", &name) || !left_out.is_full();
+        left_out.add("item", &name, 1);
+        if tracked {
+            seen.insert(name);
+        }
+    };
     for c in item.children().filter(Node::is_element) {
         let name = local(&c);
         // An item inside this one is read as a feature of its own.
@@ -363,20 +397,19 @@ fn count_left_out(item: &Node, picked: &Picked, left_out: &mut LeftOut) {
         if PLACE_ELEMENTS.contains(&name) {
             let second = placed.is_some_and(|p| name != p && !(p == "point" && GEO_ELEMENTS.contains(&name)));
             if second && holds_something(&c) {
-                lost.insert(name.to_string());
+                record(Cow::Borrowed(name));
             }
         } else if name == "category" || name == "link" || [TITLE, DESCRIPTION, DATE, ID].iter().any(|f| f.contains(&name)) {
-            lost.extend(field_loss(&c, picked, &used, &categories));
+            if let Some(loss) = field_loss(&c, picked, &used, &categories) {
+                record(loss);
+            }
             let label = c.attribute("label").map(str::trim).filter(|l| !l.is_empty());
             if name == "category" && !nil(&c) && label.is_some_and(|l| !categories.contains(l)) {
-                lost.insert("category label".to_string());
+                record(Cow::Borrowed("category label"));
             }
         } else if holds_something(&c) {
-            lost.insert(name.to_string());
+            record(Cow::Borrowed(name));
         }
-    }
-    for name in lost {
-        left_out.add("item", &name, 1);
     }
 }
 
@@ -757,6 +790,8 @@ mod tests {
                 (r#"<category term="eq" label="Earthquake"/>"#, "eq", "category label on 1 item"),
                 (r#"<category term="" label="Flood"/>"#, "", "category label on 1 item"),
                 (r#"<category term="Flood" label="Flood"/>"#, "Flood", ""),
+                (r#"<category term="eq">Earthquake</category>"#, "eq", "category on 1 item"),
+                (r#"<category term="eq">eq</category>"#, "eq", ""),
             ],
         );
     }
@@ -778,6 +813,14 @@ mod tests {
                 (r#"<summary type="html">&lt;a href="x"&gt;m&lt;/a&gt;</summary>"#, r#"<a href="x">m</a>"#, ""),
             ],
         );
+        check(
+            1,
+            &[
+                (r#"<link href=" "><a href="https://x.org/a">page</a></link>"#, "page", "addresses inside link on 1 item"),
+                (r#"<link href="https://x.org/a"/>"#, "https://x.org/a", ""),
+                (r#"<link href="https://x.org/a?q=1 2"/>"#, "https://x.org/a?q=1 2", ""),
+            ],
+        );
     }
 
     #[test]
@@ -790,8 +833,13 @@ mod tests {
                 (r#"<x><y xsi:nil="true"><z a="1">5</z></y></x><title>out</title>"#, "out", ""),
                 (r#"<title>out</title><media:content><media:thumbnail xsi:nil="true" url="u"/></media:content>"#, "out", ""),
                 (r#"<x><y xsi:nil="false">5</y></x><title>out</title>"#, "out", "x on 1 item"),
+                (r#"<title xsi:nil="true">junk</title><title>Real</title>"#, "Real", ""),
+                (r#"<title xsi:nil="true">junk</title>"#, "", ""),
             ],
         );
+        check(2, &[(r#"<description/><description><x xsi:nil="true">ignored</x></description><summary>Real</summary>"#, "Real", "")]);
+        check(1, &[(r#"<link href=" "><x xsi:nil="true">ignored</x></link><link href="https://x.org/a"/>"#, "https://x.org/a", "")]);
+        check(5, &[(r#"<category xsi:nil="true" term="bad"/><category term="good"/>"#, "good", "")]);
     }
 
     #[test]
@@ -801,6 +849,18 @@ mod tests {
         let nested = |inside: &str| format!("{}{inside}{}", "<x>".repeat(n), "</x>".repeat(n));
         assert_eq!(one(&nested("deep")).1, "x on 1 item");
         assert_eq!(one(&nested("")).1, "");
+    }
+
+    #[test]
+    fn many_left_out_kinds_respect_the_cap_without_double_counting() {
+        let cap = crate::xml::MAX_LEFT_OUT_KINDS;
+        let mut extra: String = (0..cap + 20).map(|i| format!("<t{i:04}>1</t{i:04}>")).collect();
+        // Repeat a tracked kind twice on the same item to ensure it still counts once per item.
+        extra.push_str("<t0000>2</t0000>");
+        let (_, got) = one(&extra);
+        let tail = format!("at least {} more kinds (from first {cap} tracked)", cap - 6 + 1);
+        assert!(got.contains("t0000 on 1 item"), "{got}");
+        assert!(got.ends_with(&tail), "{got}");
     }
 
     #[test]
