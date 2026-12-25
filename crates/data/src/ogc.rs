@@ -1795,8 +1795,19 @@ fn wfs(url: &str, root: &Node) -> Service {
         service.notes.push("the service offers no GeoJSON output, so its feature types can't be added".into());
         return service;
     };
+    // Keep a non-empty `sortBy` the user put in the service address unless GetFeature already sets one.
+    let sort_by = crate::login_address::inner(url)
+        .split('#')
+        .next()
+        .and_then(|u| u.split_once('?'))
+        .map(|(_, q)| q)
+        .unwrap_or_default()
+        .split('&')
+        .find(|kv| kv.split_once('=').is_some_and(|(k, v)| k.eq_ignore_ascii_case("sortby") && !v.trim().is_empty()))
+        .filter(|_| query_value(&get, "sortby").is_none());
     let Some(list) = child(root, "FeatureTypeList") else { return service };
-    let (per_layer, limit) = (get.len() + json.len(), read_limit(get.len() + json.len()));
+    let per_layer = get.len() + json.len() + sort_by.map_or(0, |s| s.len() + 1);
+    let limit = read_limit(per_layer);
     let left = children(&list, "FeatureType").count().saturating_sub(limit);
     if left > 0 {
         note_past_read_limit(&mut service, left, "feature types", limit);
@@ -1862,6 +1873,10 @@ fn wfs(url: &str, root: &Node) -> Service {
             )
         };
         let url = with_query(&get, &query);
+        let url = match sort_by {
+            Some(s) => with_query(&url, s),
+            None => url,
+        };
         service.layers.push(ServiceLayer {
             zooms: None,
             name,
@@ -4124,10 +4139,10 @@ fn wfs_type_name(url: &str) -> Option<String> {
     (!local.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:-.".contains(&b))).then(|| local.to_string())
 }
 
-/// A DescribeFeatureType can expose a candidate without declaring a unique constraint.
-/// Use the sole required scalar property, and check its values at page boundaries.
-fn wfs_schema_order(url: &str, root: Node<'_, '_>) -> Option<String> {
-    const XSD: &str = "http://www.w3.org/2001/XMLSchema";
+const XSD: &str = "http://www.w3.org/2001/XMLSchema";
+
+/// The feature type's property sequence in a DescribeFeatureType schema.
+fn wfs_schema_sequence<'a, 'i>(url: &str, root: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
     let name = wfs_type_name(url)?;
     if !root.has_tag_name((XSD, "schema")) {
         return None;
@@ -4140,21 +4155,85 @@ fn wfs_schema_order(url: &str, root: Node<'_, '_>) -> Option<String> {
         }
         None => child(&layer, "complexType")?,
     };
-    let seq = child(&ty, "sequence").or_else(|| child(&child(&child(&ty, "complexContent")?, "extension")?, "sequence"))?;
+    child(&ty, "sequence").or_else(|| child(&child(&child(&ty, "complexContent")?, "extension")?, "sequence"))
+}
+
+/// The XSD type local name in `attr`, if it resolves to the XML Schema namespace.
+fn xsd_type<'a>(n: &Node<'a, '_>, attr: &str) -> Option<&'a str> {
+    let ty = n.attribute(attr)?;
+    let (prefix, local) = ty.split_once(':').map_or((None, ty), |(p, t)| (Some(p), t));
+    (n.lookup_namespace_uri(prefix) == Some(XSD)).then_some(local)
+}
+
+/// Whether `key` is a safe property name to send in `SORTBY`.
+fn valid_wfs_sort_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 128 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+/// A DescribeFeatureType can expose a candidate without declaring a unique constraint.
+/// Use the sole required scalar property, and check its values at page boundaries.
+fn wfs_schema_order(url: &str, root: Node<'_, '_>) -> Option<String> {
+    let seq = wfs_schema_sequence(url, root)?;
     let mut keys = children(&seq, "element").filter(|n| {
         n.has_tag_name((XSD, "element"))
             && n.attribute("minOccurs").unwrap_or("1") == "1"
             && n.attribute("maxOccurs").unwrap_or("1") == "1"
             && matches!(n.attribute("nillable"), None | Some("false" | "0"))
-            && n.attribute("type").is_some_and(|ty| {
-                let (prefix, ty) = ty.split_once(':').map_or((None, ty), |(p, t)| (Some(p), t));
-                n.lookup_namespace_uri(prefix) == Some(XSD)
-                    && matches!(ty, "ID" | "string" | "integer" | "int" | "long" | "short" | "unsignedInt" | "unsignedLong")
-            })
+            && xsd_type(n, "type")
+                .is_some_and(|ty| matches!(ty, "ID" | "string" | "integer" | "int" | "long" | "short" | "unsignedInt" | "unsignedLong"))
     });
     let key = keys.next()?.attribute("name")?;
-    (keys.next().is_none() && !key.is_empty() && key.len() <= 128 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)))
-        .then(|| key.to_string())
+    (keys.next().is_none() && valid_wfs_sort_key(key)).then(|| key.to_string())
+}
+
+/// For a second pass after overlapping pages: `wfs_schema_order` first, else the feature type's
+/// first simple XSD scalar property (maxOccurs 1, never a geometry, optional and nillable allowed).
+fn wfs_second_pass_order(url: &str, root: Node<'_, '_>) -> Option<String> {
+    if let Some(key) = wfs_schema_order(url, root) {
+        return Some(key);
+    }
+    let seq = wfs_schema_sequence(url, root)?;
+    children(&seq, "element").find_map(|n| {
+        if !n.has_tag_name((XSD, "element")) || n.attribute("maxOccurs").unwrap_or("1") != "1" {
+            return None;
+        }
+        let ty = xsd_type(&n, "type").or_else(|| {
+            let st = child(&n, "simpleType").filter(|s| s.has_tag_name((XSD, "simpleType")))?;
+            let r = child(&st, "restriction").filter(|r| r.has_tag_name((XSD, "restriction")))?;
+            xsd_type(&r, "base")
+        })?;
+        let scalar = matches!(
+            ty,
+            "ID" | "string"
+                | "integer"
+                | "nonPositiveInteger"
+                | "negativeInteger"
+                | "long"
+                | "int"
+                | "short"
+                | "byte"
+                | "nonNegativeInteger"
+                | "unsignedLong"
+                | "unsignedInt"
+                | "unsignedShort"
+                | "unsignedByte"
+                | "positiveInteger"
+                | "decimal"
+                | "double"
+                | "float"
+                | "date"
+                | "dateTime"
+        );
+        scalar.then(|| n.attribute("name").filter(|k| valid_wfs_sort_key(k)).map(str::to_string)).flatten()
+    })
+}
+
+/// Parses a bounded DescribeFeatureType XML document (BOM and leading space skipped, DTDs refused).
+fn parse_wfs_schema(bytes: &[u8]) -> Option<roxmltree::Document<'_>> {
+    std::str::from_utf8(bytes).ok().and_then(|text| {
+        let text = text.trim_start_matches('\u{feff}').trim_start();
+        crate::xml::parse(text, ParsingOptions { nodes_limit: 4096, ..ParsingOptions::default() }).ok()
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4392,8 +4471,17 @@ enum Phase {
     },
 }
 
+/// Identifies a feature on a second-pass page to spot a server repeating the previous page.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum WfsPageMark {
+    Id(String),
+    Hash(u64),
+}
+
 /// WFS offsets normally use the service's default order. On a rejection, try one schema
 /// and restart in its order while retaining the original rows until a usable replacement lands.
+/// After overlapping pages miss rows, fetch the schema once and make one ordered second pass
+/// that only adds missing service ids.
 #[derive(Debug)]
 enum WfsOrder {
     FirstOffset,
@@ -4406,6 +4494,14 @@ enum WfsOrder {
         key: String,
         last: Option<WfsSortValue>,
         refusal: String,
+    },
+    /// Fetching DescribeFeatureType to choose a sort key after overlapping pages missed rows.
+    OverlapDescribe,
+    /// One ordered second pass after overlapping pages, adding only missing service ids.
+    OverlapSecondPass {
+        key: String,
+        prev_page: std::collections::HashSet<WfsPageMark>,
+        pages_left: usize,
     },
 }
 
@@ -4612,7 +4708,10 @@ pub const DESCRIPTION_MAX: usize = 4 << 20;
 impl Pages {
     /// Whether the next request is a bounded layer description rather than a feature page.
     pub fn describing(&self) -> bool {
-        matches!(self.phase, Phase::Describe { .. } | Phase::WfsOffsets { order: WfsOrder::Describe { .. }, .. })
+        matches!(
+            self.phase,
+            Phase::Describe { .. } | Phase::WfsOffsets { order: WfsOrder::Describe { .. } | WfsOrder::OverlapDescribe, .. }
+        )
     }
 
     /// Leaves time for smaller-page retries within a blocking reader's total deadline.
@@ -4746,7 +4845,7 @@ impl Pages {
             };
             return self.advance();
         }
-        if let Phase::WfsOffsets { size, order, .. } = &mut self.phase {
+        if let Phase::WfsOffsets { matched, offset, size, order, .. } = &mut self.phase {
             if let WfsOrder::Describe { refusal } = order {
                 let bytes = match answer {
                     Ok(bytes) => bytes,
@@ -4759,15 +4858,7 @@ impl Pages {
                     }
                 };
                 // Bound the XML tree while the original feature rows are still held.
-                let Some(schema) = std::str::from_utf8(&bytes)
-                    .ok()
-                    // A byte order mark and leading space set aside, as the other XML readers do;
-                    // DTDs still refused.
-                    .and_then(|text| {
-                        let text = text.trim_start_matches('\u{feff}').trim_start();
-                        crate::xml::parse(text, ParsingOptions { nodes_limit: 4096, ..ParsingOptions::default() }).ok()
-                    })
-                else {
+                let Some(schema) = parse_wfs_schema(&bytes) else {
                     return self.stop(crate::loss::Note::loss(
                         crate::loss::LossCode::DroppedFeature,
                         "the feature description couldn't be parsed or is too large; the rest aren't read",
@@ -4784,6 +4875,36 @@ impl Pages {
                 *size = (*size).min(FEATURE_LIMIT);
                 let next = wfs_page_url(&self.url, Some(0), *size, Some(&key));
                 *order = WfsOrder::Sorted { key, last: None, refusal: std::mem::take(refusal) };
+                self.from = std::mem::replace(&mut self.next, next);
+                return self.advance();
+            }
+            if matches!(order, WfsOrder::OverlapDescribe) {
+                let bytes = match answer {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        let why = page_error_detail(&e);
+                        return self.stop(crate::loss::Note::plain(format!(
+                            "the WFS pages overlap or its total changed; a second ordered read couldn't be made because the feature description couldn't be read{why}; the features read may be incomplete"
+                        )));
+                    }
+                };
+                let Some(schema) = parse_wfs_schema(&bytes) else {
+                    return self.stop(crate::loss::Note::plain(
+                        "the WFS pages overlap or its total changed; a second ordered read couldn't be made because the feature description couldn't be parsed or is too large; the features read may be incomplete",
+                    ));
+                };
+                let Some(key) = wfs_second_pass_order(&self.url, schema.root_element()) else {
+                    return self.stop(crate::loss::Note::plain(
+                        "the WFS pages overlap or its total changed; a second ordered read couldn't be made because the feature description gave no usable sort key; the features read may be incomplete",
+                    ));
+                };
+                let page_size = (*size).clamp(1, FEATURE_LIMIT);
+                *size = page_size;
+                *offset = 0;
+                // Bound requests in the second pass even if the server caps sorted pages smaller.
+                let pages_left = usize::try_from((*matched).div_ceil(page_size as u64)).unwrap_or(usize::MAX).saturating_add(1);
+                let next = wfs_page_url(&self.url, Some(0), page_size, Some(&key));
+                *order = WfsOrder::OverlapSecondPass { key, prev_page: std::collections::HashSet::new(), pages_left };
                 self.from = std::mem::replace(&mut self.next, next);
                 return self.advance();
             }
@@ -4878,8 +4999,17 @@ impl Pages {
         }
         let read = self.features.len();
         let restart = matches!(self.phase, Phase::WfsOffsets { order: WfsOrder::Sorted { last: None, .. }, .. });
+        let second_pass_key = match &self.phase {
+            Phase::WfsOffsets { order: WfsOrder::OverlapSecondPass { key, .. }, .. } => Some(key.clone()),
+            _ => None,
+        };
         let (mut page, mut more) = match answer.and_then(|b| split_page(&b)) {
             Ok(Some(page)) => page,
+            Ok(None) if let Some(key) = second_pass_key => {
+                return self.stop(crate::loss::Note::plain(format!(
+                    "the WFS pages overlap or its total changed; a second read ordered by {key} couldn't finish (page isn't a feature collection); the features read may be incomplete"
+                )));
+            }
             Ok(None) if restart => {
                 return self.stop(crate::loss::Note::loss(
                     crate::loss::LossCode::DroppedFeature,
@@ -4891,6 +5021,12 @@ impl Pages {
                     crate::loss::LossCode::DroppedFeature,
                     format!("the page after feature {read} isn't a feature collection; the rest aren't read"),
                 ));
+            }
+            Err(e) if let Some(key) = second_pass_key => {
+                let why = page_error_detail(&e);
+                return self.stop(crate::loss::Note::plain(format!(
+                    "the WFS pages overlap or its total changed; a second read ordered by {key} couldn't finish{why}; the features read may be incomplete"
+                )));
             }
             Err(e) => {
                 let why = if arcgis {
@@ -4907,6 +5043,70 @@ impl Pages {
         let mut unfollowable_next = false;
         let following = match &mut self.phase {
             Phase::WfsOffsets { matched, offset, size, ids, unidentified, overlap, duplicates, order } => {
+                if let WfsOrder::OverlapSecondPass { key, prev_page, pages_left } = order {
+                    let returned = more.len();
+                    if returned == 0 {
+                        let key = key.clone();
+                        return self.stop(crate::loss::Note::plain(format!(
+                            "the WFS pages overlap or its total changed; a second read ordered by {key} didn't find the rest (empty page); the features read may be incomplete"
+                        )));
+                    }
+                    let mut current_page = std::collections::HashSet::with_capacity(returned);
+                    for f in &more {
+                        if let Some(id) = feature_id(f) {
+                            current_page.insert(WfsPageMark::Id(id));
+                        } else if let Some(hash) = unidentified_hash(f) {
+                            current_page.insert(WfsPageMark::Hash(hash));
+                        }
+                    }
+                    if !prev_page.is_empty() && !current_page.is_empty() && current_page.iter().all(|m| prev_page.contains(m)) {
+                        let key = key.clone();
+                        return self.stop(crate::loss::Note::plain(format!(
+                            "the WFS pages overlap or its total changed; a second read ordered by {key} didn't find the rest (the server repeated the previous page); the features read may be incomplete"
+                        )));
+                    }
+                    // Only add rows whose service id is not held yet; rows without an id are skipped.
+                    for f in more {
+                        if let Some(id) = feature_id(&f)
+                            && ids.insert(id)
+                        {
+                            self.features.push(f);
+                        }
+                    }
+                    if self.features.len() > self.max {
+                        return self.finish_at_max();
+                    }
+                    if self.features.len() as u64 == *matched {
+                        // First-pass repeated ids are resolved now that every row is held.
+                        *duplicates = 0;
+                        if *overlap {
+                            return self.stop(crate::loss::Note::plain(
+                                "possible overlap in rows without ids; all returned rows are kept and the read may be incomplete",
+                            ));
+                        }
+                        return self.finish(None);
+                    }
+                    if (self.features.len() as u64) > *matched {
+                        return self.stop(crate::loss::Note::plain(
+                            "the WFS pages overlap or its total changed; the features read may be incomplete",
+                        ));
+                    }
+                    if self.features.len() == self.max {
+                        return self.finish_at_max();
+                    }
+                    *offset = offset.saturating_add(returned);
+                    *pages_left = pages_left.saturating_sub(1);
+                    *prev_page = current_page;
+                    if (*offset as u64) >= *matched || *pages_left == 0 {
+                        let key = key.clone();
+                        return self.stop(crate::loss::Note::plain(format!(
+                            "the WFS pages overlap or its total changed; a second read ordered by {key} didn't find the rest; the features read may be incomplete"
+                        )));
+                    }
+                    let next = wfs_page_url(&self.url, Some(*offset), *size, Some(key));
+                    self.from = std::mem::replace(&mut self.next, next);
+                    return self.advance();
+                }
                 let returned = more.len();
                 if returned == 0 {
                     return self.stop(crate::loss::Note::loss(
@@ -4980,6 +5180,22 @@ impl Pages {
                     self.features.extend(more);
                     if self.features.len() > self.max {
                         return self.finish_at_max();
+                    }
+                    // Overlapping unsorted pages missed rows: try one ordered second pass from the start.
+                    if (self.features.len() as u64) < matched
+                        && *duplicates > 0
+                        && self.features.len() < self.max
+                        && query_value(&self.url, "SORTBY").is_none()
+                        && matches!(order, WfsOrder::FirstOffset | WfsOrder::Original)
+                    {
+                        if let Some(next) = wfs_schema_url(&self.url) {
+                            *order = WfsOrder::OverlapDescribe;
+                            self.from = std::mem::replace(&mut self.next, next);
+                            return self.advance();
+                        }
+                        return self.stop(crate::loss::Note::plain(
+                            "the WFS pages overlap or its total changed; a second ordered read couldn't be made (the address names no single feature type); the features read may be incomplete",
+                        ));
                     }
                     if self.features.len() as u64 != matched {
                         return self.stop(crate::loss::Note::plain(
@@ -8422,11 +8638,12 @@ mod tests {
             let note = note.unwrap();
             assert!(note.contains("incomplete") && !note.contains("abc123"), "{note}");
         }
-        for last in [
-            Err("timeout".into()),
-            Ok(br#"{"features":[]}"#.to_vec()),
-            Ok(first.to_vec()),
-            Ok(br#"{"features":[{"id":2},{"id":3}]}"#.to_vec()),
+        for (last, expected_calls) in [
+            (Err("timeout".into()), 2),
+            (Ok(br#"{"features":[]}"#.to_vec()), 2),
+            (Ok(first.to_vec()), 2),
+            // Overlapping unsorted page short of matched triggers DescribeFeatureType for a second pass.
+            (Ok(br#"{"features":[{"id":2},{"id":3}]}"#.to_vec()), 3),
         ] {
             let mut calls = 0;
             let (bytes, note) = join_pages(url, first.to_vec(), 100, |_| {
@@ -8436,7 +8653,7 @@ mod tests {
             let n = count(&bytes);
             assert!((2..=3).contains(&n));
             assert!(note.unwrap().contains("of 4 WFS features read"));
-            assert_eq!(calls, 2);
+            assert_eq!(calls, expected_calls);
         }
         let mut calls = 0;
         let (bytes, note) = join_pages(url, first.to_vec(), 3, |_| {
@@ -8457,6 +8674,386 @@ mod tests {
                 join_pages(&format!("{url}{suffix}"), first.to_vec(), 100, |_| panic!("explicit request must stay unchanged"));
             assert_eq!((bytes, note), (first.to_vec(), None));
         }
+    }
+
+    /// Overlapping unsorted WFS pages trigger one ordered second pass using an optional schema
+    /// property when no unique required candidate exists, completing cleanly without duplicates.
+    #[test]
+    fn wfs_overlap_second_pass_completes_with_optional_schema_key() {
+        let url = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads&COUNT=50000";
+        let schema = br#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:gml="http://www.opengis.net/gml/3.2">
+            <xsd:complexType name="roadsType"><xsd:sequence>
+                <xsd:element name="geom" type="gml:MultiSurfacePropertyType" minOccurs="1" maxOccurs="1"/>
+                <xsd:element name="tags" type="xsd:string" maxOccurs="unbounded"/>
+                <xsd:element name="label" type="xsd:string" minOccurs="0" maxOccurs="1" nillable="true"/>
+            </xsd:sequence></xsd:complexType>
+            <xsd:element name="roads" type="roadsType"/>
+        </xsd:schema>"#;
+        let first = br#"{"features":[{"id":"roads.1","properties":{"label":"same"}},{"id":"roads.2","properties":{"label":"same"}}]}"#;
+        let mut saw_describe = false;
+        let (bytes, note) = join_pages(url, first.to_vec(), 100, |next| {
+            match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "SORTBY")) {
+                (Some("DescribeFeatureType"), None, None) => {
+                    saw_describe = true;
+                    Ok(schema.to_vec())
+                }
+                (_, None, None) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
+                (_, Some("2"), None) => {
+                    Ok(br#"{"features":[{"id":"roads.2","properties":{"label":"same"}},{"id":"roads.3","properties":{"label":"same"}}]}"#
+                        .to_vec())
+                }
+                // Second pass: no boundary-value check (all keys equal / null), id-less rows skipped.
+                (_, Some("0"), Some("label")) => {
+                    Ok(br#"{"features":[{"id":"roads.1","properties":{"label":"same"}},{"properties":{"label":"same"}}]}"#.to_vec())
+                }
+                (_, Some("2"), Some("label")) => {
+                    Ok(br#"{"features":[{"id":"roads.3","properties":{"label":null}},{"id":"roads.4","properties":{}}]}"#.to_vec())
+                }
+                _ => panic!("unexpected request: {next}"),
+            }
+        });
+        assert!(saw_describe);
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["roads.1", "roads.2", "roads.3", "roads.4"]);
+        assert_eq!(note, None);
+
+        // Ends immediately as soon as held rows reach matched (doesn't fetch later pages).
+        let (bytes, note) = join_pages(url, first.to_vec(), 100, |next| {
+            match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "SORTBY")) {
+                (Some("DescribeFeatureType"), None, None) => Ok(schema.to_vec()),
+                (_, None, None) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
+                (_, Some("2"), None) => Ok(br#"{"features":[{"id":"roads.2"},{"id":"roads.3"}]}"#.to_vec()),
+                (_, Some("0"), Some("label")) => Ok(br#"{"features":[{"id":"roads.4"},{"id":"roads.1"}]}"#.to_vec()),
+                _ => panic!("unexpected request after reaching matched: {next}"),
+            }
+        });
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["roads.1", "roads.2", "roads.3", "roads.4"]);
+        assert_eq!(note, None);
+
+        // Respects max during the second pass.
+        let (bytes, note) = join_pages(url, first.to_vec(), 4, |next| {
+            match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "SORTBY")) {
+                (Some("DescribeFeatureType"), None, None) => Ok(schema.to_vec()),
+                (_, None, None) => Ok(br#"<FeatureCollection numberMatched="5"/>"#.to_vec()),
+                (_, Some("2"), None) => Ok(br#"{"features":[{"id":"roads.2"},{"id":"roads.2"},{"id":"roads.3"}]}"#.to_vec()),
+                (_, Some("0"), Some("label")) => Ok(br#"{"features":[{"id":"roads.4"},{"id":"roads.5"}]}"#.to_vec()),
+                _ => panic!("unexpected request past max: {next}"),
+            }
+        });
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["features"].as_array().unwrap().len(), 4);
+        assert!(note.unwrap().contains("the first 4 of 5 WFS features are read"));
+    }
+
+    /// A failed or incomplete second pass keeps every first-pass row, reports the final count
+    /// and reason without leaking addresses, bounds its requests, and never runs a third pass.
+    #[test]
+    fn wfs_overlap_second_pass_failures_keep_first_pass_rows_and_report_why() {
+        let url = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads&COUNT=50000";
+        let schema = br#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+            <xsd:complexType name="roadsType"><xsd:sequence>
+                <xsd:element name="label" type="xsd:string" minOccurs="0"/>
+            </xsd:sequence></xsd:complexType>
+            <xsd:element name="roads" type="roadsType"/>
+        </xsd:schema>"#;
+        let first = br#"{"features":[{"id":"roads.1"},{"id":"roads.2"}]}"#;
+
+        // HTTP 500 on the second page of the second pass; first sorted page's new row is kept.
+        let (bytes, note) = join_pages(url, first.to_vec(), 100, |next| {
+            match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "SORTBY")) {
+                (Some("DescribeFeatureType"), None, None) => Ok(schema.to_vec()),
+                (_, None, None) => Ok(br#"<FeatureCollection numberMatched="6"/>"#.to_vec()),
+                (_, Some("2"), None) => Ok(br#"{"features":[{"id":"roads.2"},{"id":"roads.3"}]}"#.to_vec()),
+                (_, Some("4"), None) => Ok(br#"{"features":[{"id":"roads.3"},{"id":"roads.4"}]}"#.to_vec()),
+                (_, Some("0"), Some("label")) => Ok(br#"{"features":[{"id":"roads.1"},{"id":"roads.5"}]}"#.to_vec()),
+                (_, Some("2"), Some("label")) => Err("http status: 500: https://wfs.example.org/secret-path?token=xyz".into()),
+                _ => panic!("unexpected request: {next}"),
+            }
+        });
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["roads.1", "roads.2", "roads.3", "roads.4", "roads.5"]);
+        let note = note.unwrap();
+        assert!(note.contains("5 of 6 WFS features read"), "{note}");
+        assert!(note.contains("ordered by label") && note.contains("HTTP 500"), "{note}");
+        assert!(!note.contains("secret-path") && !note.contains("xyz"), "{note}");
+
+        // Schema unreadable (fetch error with address, and broken XML).
+        for (schema_res, expected) in [
+            (Err("cannot read https://wfs.example.org/private-schema".into()), HIDDEN_CAUSE),
+            (Ok(b"<schema".to_vec()), "couldn't be parsed"),
+        ] {
+            let (bytes, note) = join_pages(url, first.to_vec(), 100, |next| {
+                match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "SORTBY")) {
+                    (Some("DescribeFeatureType"), None, None) => schema_res.clone(),
+                    (_, None, None) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
+                    (_, Some("2"), None) => Ok(br#"{"features":[{"id":"roads.2"},{"id":"roads.3"}]}"#.to_vec()),
+                    _ => panic!("unexpected request: {next}"),
+                }
+            });
+            let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
+            assert_eq!(ids, ["roads.1", "roads.2", "roads.3"]);
+            let note = note.unwrap();
+            assert!(note.contains("3 of 4 WFS features read") && note.contains(expected), "{note}");
+            assert!(!note.contains("private-schema"), "{note}");
+        }
+
+        // Sort refused with HTTP 400 on the second pass.
+        let (bytes, note) = join_pages(url, first.to_vec(), 100, |next| {
+            match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "SORTBY")) {
+                (Some("DescribeFeatureType"), None, None) => Ok(schema.to_vec()),
+                (_, None, None) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
+                (_, Some("2"), None) => Ok(br#"{"features":[{"id":"roads.2"},{"id":"roads.3"}]}"#.to_vec()),
+                (_, Some("0"), Some("label")) => Err("http status: 400".into()),
+                _ => panic!("unexpected request: {next}"),
+            }
+        });
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["features"].as_array().unwrap().len(), 3);
+        let note = note.unwrap();
+        assert!(note.contains("3 of 4 WFS features read") && note.contains("ordered by label") && note.contains("400"), "{note}");
+
+        // Still missing rows after reading all offsets, an empty page, or a repeated previous page.
+        for (page0, page1, expected) in [
+            (
+                r#"{"features":[{"id":"roads.1"},{"id":"roads.2"}]}"#,
+                r#"{"features":[{"id":"roads.2"},{"id":"roads.3"}]}"#,
+                "didn't find the rest",
+            ),
+            (r#"{"features":[]}"#, "", "empty"),
+            (r#"{"features":[{"id":"roads.1"},{"id":"roads.2"}]}"#, r#"{"features":[{"id":"roads.1"},{"id":"roads.2"}]}"#, "repeated"),
+        ] {
+            let mut second_pass_calls = 0usize;
+            let (bytes, note) = join_pages(url, first.to_vec(), 100, |next| {
+                match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "SORTBY")) {
+                    (Some("DescribeFeatureType"), None, None) => Ok(schema.to_vec()),
+                    (_, None, None) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
+                    (_, Some("2"), None) => Ok(br#"{"features":[{"id":"roads.2"},{"id":"roads.3"}]}"#.to_vec()),
+                    (_, Some("0"), Some("label")) => {
+                        second_pass_calls += 1;
+                        Ok(page0.as_bytes().to_vec())
+                    }
+                    (_, Some("2"), Some("label")) => {
+                        second_pass_calls += 1;
+                        Ok(page1.as_bytes().to_vec())
+                    }
+                    _ => panic!("unexpected request: {next}"),
+                }
+            });
+            let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
+            assert_eq!(ids, ["roads.1", "roads.2", "roads.3"]);
+            let note = note.unwrap();
+            assert!(note.contains("3 of 4 WFS features read") && note.contains("ordered by label") && note.contains(expected), "{note}");
+            assert!(second_pass_calls <= 2);
+        }
+
+        // Request budget: at most ceil(matched / size) + 1 = ceil(4 / 2) + 1 = 3 pages.
+        let mut sorted_pages = 0usize;
+        let (bytes, note) = join_pages(url, first.to_vec(), 100, |next| {
+            match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "SORTBY")) {
+                (Some("DescribeFeatureType"), None, None) => Ok(schema.to_vec()),
+                (_, None, None) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
+                (_, Some("2"), None) => Ok(br#"{"features":[{"id":"roads.2"},{"id":"roads.3"}]}"#.to_vec()),
+                (_, Some(idx), Some("label")) => {
+                    sorted_pages += 1;
+                    // Distinct already-held id each time so repeat detection doesn't trip first.
+                    let id = match idx {
+                        "0" => "roads.1",
+                        "1" => "roads.2",
+                        _ => "roads.3",
+                    };
+                    Ok(format!(r#"{{"features":[{{"id":"{id}"}}]}}"#).into_bytes())
+                }
+                _ => panic!("unexpected request: {next}"),
+            }
+        });
+        assert_eq!(sorted_pages, 3);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["features"].as_array().unwrap().len(), 3);
+        let note = note.unwrap();
+        assert!(note.contains("3 of 4 WFS features read") && note.contains("ordered by label"), "{note}");
+    }
+
+    /// An address that already asks for SORTBY keeps it on every page and never runs a second pass.
+    #[test]
+    fn wfs_overlap_with_sortby_in_address_does_not_run_second_pass() {
+        for param in ["sortBy=name", "SORTBY=name%20D"] {
+            let url =
+                format!("https://wfs.example.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads&COUNT=50000&{param}");
+            let first = br#"{"features":[{"id":"roads.1"},{"id":"roads.2"}]}"#;
+            let (bytes, note) = join_pages(&url, first.to_vec(), 100, |next| {
+                assert!(next.contains(param), "page must keep caller's sort: {next}");
+                assert_ne!(query_value(next, "REQUEST"), Some("DescribeFeatureType"));
+                if query_value(next, "RESULTTYPE") == Some("hits") {
+                    Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec())
+                } else {
+                    assert_eq!(query_value(next, "STARTINDEX"), Some("2"));
+                    Ok(br#"{"features":[{"id":"roads.2"},{"id":"roads.3"}]}"#.to_vec())
+                }
+            });
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["features"].as_array().unwrap().len(), 3);
+            let note = note.unwrap();
+            assert!(
+                note.contains("3 of 4 WFS features read") && note.contains("overlap") && note.contains("1 repeated service-id"),
+                "{note}"
+            );
+            assert!(!note.contains("second read"), "{note}");
+        }
+    }
+
+    /// Clean unsorted reads, excess held rows, id-less overlaps and reads at max never ask for a schema.
+    #[test]
+    fn wfs_clean_unsorted_read_and_non_trigger_cases_skip_second_pass() {
+        let url = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads&COUNT=50000";
+        let first = br#"{"features":[{"id":"roads.1"},{"id":"roads.2"}]}"#;
+        // Clean unsorted read: no DescribeFeatureType.
+        let (bytes, note) = join_pages(url, first.to_vec(), 100, |next| {
+            assert_ne!(query_value(next, "REQUEST"), Some("DescribeFeatureType"));
+            if query_value(next, "RESULTTYPE") == Some("hits") {
+                Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec())
+            } else {
+                Ok(br#"{"features":[{"id":"roads.3"},{"id":"roads.4"}]}"#.to_vec())
+            }
+        });
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["features"].as_array().unwrap().len(), 4);
+        assert_eq!(note, None);
+
+        // Held rows exceed matched: no DescribeFeatureType.
+        let (bytes, note) = join_pages(url, first.to_vec(), 100, |next| {
+            assert_ne!(query_value(next, "REQUEST"), Some("DescribeFeatureType"));
+            if query_value(next, "RESULTTYPE") == Some("hits") {
+                Ok(br#"<FeatureCollection numberMatched="3"/>"#.to_vec())
+            } else {
+                Ok(br#"{"features":[{"id":"roads.2"},{"id":"roads.3"},{"id":"roads.4"}]}"#.to_vec())
+            }
+        });
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["features"].as_array().unwrap().len(), 4);
+        assert!(note.unwrap().contains("4 of 3 WFS features read"));
+
+        // Max already reached at end of first pass: no DescribeFeatureType.
+        let (bytes, note) = join_pages(url, first.to_vec(), 3, |next| {
+            assert_ne!(query_value(next, "REQUEST"), Some("DescribeFeatureType"));
+            if query_value(next, "RESULTTYPE") == Some("hits") {
+                Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec())
+            } else {
+                Ok(br#"{"features":[{"id":"roads.2"},{"id":"roads.3"}]}"#.to_vec())
+            }
+        });
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["features"].as_array().unwrap().len(), 3);
+        assert!(note.is_some());
+    }
+
+    /// A WFS address carrying sortBy keeps it once on every layer's GetFeature address (WFS 1.x and 2.0).
+    #[test]
+    fn wfs_parse_preserves_sortby_from_service_address() {
+        let v20 = r#"<wfs:WFS_Capabilities version="2.0.0" xmlns:wfs="http://www.opengis.net/wfs/2.0" xmlns:ows="http://www.opengis.net/ows/1.1" xmlns:xlink="http://www.w3.org/1999/xlink">
+            <ows:OperationsMetadata><ows:Operation name="GetFeature"><ows:DCP><ows:HTTP><ows:Get xlink:href="https://x.org/wfs?"/></ows:HTTP></ows:DCP></ows:Operation></ows:OperationsMetadata>
+            <wfs:FeatureTypeList>
+                <wfs:FeatureType><wfs:Name>roads</wfs:Name></wfs:FeatureType>
+                <wfs:FeatureType><wfs:Name>rivers</wfs:Name></wfs:FeatureType>
+            </wfs:FeatureTypeList>
+        </wfs:WFS_Capabilities>"#;
+        let v11 = r#"<wfs:WFS_Capabilities version="1.1.0" xmlns:wfs="http://www.opengis.net/wfs" xmlns:ows="http://www.opengis.net/ows" xmlns:xlink="http://www.w3.org/1999/xlink">
+            <ows:OperationsMetadata><ows:Operation name="GetFeature"><ows:DCP><ows:HTTP><ows:Get xlink:href="https://x.org/wfs?"/></ows:HTTP></ows:DCP></ows:Operation></ows:OperationsMetadata>
+            <wfs:FeatureTypeList>
+                <wfs:FeatureType><wfs:Name>roads</wfs:Name></wfs:FeatureType>
+                <wfs:FeatureType><wfs:Name>rivers</wfs:Name></wfs:FeatureType>
+            </wfs:FeatureTypeList>
+        </wfs:WFS_Capabilities>"#;
+        let count_sortby = |u: &str| {
+            crate::login_address::inner(u).split_once('?').map_or(0, |(_, q)| {
+                q.split('&').filter(|kv| kv.split('=').next().is_some_and(|k| k.eq_ignore_ascii_case("sortby"))).count()
+            })
+        };
+        for caps in [v20, v11] {
+            let with_sort = capabilities_url("https://x.org/wfs?sortBy=name", Some("wfs"));
+            assert_eq!(query_value(&with_sort, "sortBy"), Some("name"));
+            let svc = parse(&with_sort, caps.as_bytes()).unwrap();
+            assert_eq!(svc.layers.len(), 2);
+            for layer in &svc.layers {
+                let Offer::Features { url } = &layer.offer else { panic!("{:?}", layer.offer) };
+                assert_eq!(count_sortby(url), 1, "{url}");
+                assert!(url.contains("sortBy=name"), "{url}");
+            }
+            // Without sortBy (or empty sortBy=), none has it.
+            for plain in ["https://x.org/wfs", "https://x.org/wfs?sortBy="] {
+                let svc = parse(&capabilities_url(plain, Some("wfs")), caps.as_bytes()).unwrap();
+                for layer in &svc.layers {
+                    let Offer::Features { url } = &layer.offer else { panic!("{:?}", layer.offer) };
+                    assert_eq!(count_sortby(url), 0, "{url}");
+                }
+            }
+        }
+        // Fallback without advertised GetFeature endpoint, and login-wrapped address: still once.
+        let no_ops = r#"<WFS_Capabilities version="2.0.0"><FeatureTypeList><FeatureType><Name>roads</Name></FeatureType></FeatureTypeList></WFS_Capabilities>"#;
+        let bound = crate::login_address::bind("0123456789abcdef", "https://x.org", "https://x.org/wfs?SortBy=name%20D").unwrap();
+        let caps_bound = capabilities_url(&bound, Some("wfs"));
+        for doc in [v20, no_ops] {
+            let svc = parse(&caps_bound, doc.as_bytes()).unwrap();
+            let Offer::Features { url } = &svc.layers[0].offer else { panic!("{:?}", svc.layers[0].offer) };
+            assert_eq!(count_sortby(url), 1, "{url}");
+            assert!(url.contains("SortBy=name%20D"), "{url}");
+        }
+        // Advertised GetFeature already carrying SORTBY is not duplicated.
+        let already = v20.replace("https://x.org/wfs?", "https://x.org/wfs?SORTBY=id");
+        let svc = parse("https://x.org/wfs?sortBy=name", already.as_bytes()).unwrap();
+        let Offer::Features { url } = &svc.layers[0].offer else { panic!("{:?}", svc.layers[0].offer) };
+        assert_eq!(count_sortby(url), 1, "{url}");
+        assert_eq!(query_value(url, "SORTBY"), Some("id"));
+    }
+
+    /// Geometry properties are never chosen as a sort key for the overlap second pass.
+    #[test]
+    fn wfs_overlap_schema_never_chooses_geometry_property() {
+        let url = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads&COUNT=50000";
+        let first = br#"{"features":[{"id":"roads.1"},{"id":"roads.2"}]}"#;
+        let geom_only = br#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:gml="http://www.opengis.net/gml/3.2">
+            <xsd:complexType name="roadsType"><xsd:sequence>
+                <xsd:element name="geom" type="gml:GeometryPropertyType" minOccurs="1" maxOccurs="1"/>
+                <xsd:element name="the_geom" type="gml:MultiSurfacePropertyType" minOccurs="0" maxOccurs="1"/>
+            </xsd:sequence></xsd:complexType>
+            <xsd:element name="roads" type="roadsType"/>
+        </xsd:schema>"#;
+        let (bytes, note) = join_pages(url, first.to_vec(), 100, |next| {
+            match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "SORTBY")) {
+                (Some("DescribeFeatureType"), None, None) => Ok(geom_only.to_vec()),
+                (_, None, None) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
+                (_, Some("2"), None) => Ok(br#"{"features":[{"id":"roads.2"},{"id":"roads.3"}]}"#.to_vec()),
+                _ => panic!("geometry must never be chosen as sort key: {next}"),
+            }
+        });
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["features"].as_array().unwrap().len(), 3);
+        let note = note.unwrap();
+        assert!(note.contains("3 of 4 WFS features read") && note.contains("no usable sort key"), "{note}");
+
+        // Geometry first, then optional dateTime: chooses dateTime, never geom.
+        let geom_then_date = br#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:gml="http://www.opengis.net/gml/3.2">
+            <xsd:complexType name="roadsType"><xsd:sequence>
+                <xsd:element name="geom" type="gml:PointPropertyType"/>
+                <xsd:element name="updated" type="xsd:dateTime" minOccurs="0" nillable="true"/>
+            </xsd:sequence></xsd:complexType>
+            <xsd:element name="roads" type="roadsType"/>
+        </xsd:schema>"#;
+        let mut chosen = None;
+        let (bytes, note) = join_pages(url, first.to_vec(), 100, |next| {
+            match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "SORTBY")) {
+                (Some("DescribeFeatureType"), None, None) => Ok(geom_then_date.to_vec()),
+                (_, None, None) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
+                (_, Some("2"), None) => Ok(br#"{"features":[{"id":"roads.2"},{"id":"roads.3"}]}"#.to_vec()),
+                (_, Some("0"), Some(k)) => {
+                    chosen = Some(k.to_string());
+                    Ok(br#"{"features":[{"id":"roads.4"},{"id":"roads.1"}]}"#.to_vec())
+                }
+                _ => panic!("unexpected request: {next}"),
+            }
+        });
+        assert_eq!(chosen.as_deref(), Some("updated"));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["features"].as_array().unwrap().len(), 4);
+        assert_eq!(note, None);
     }
 
     #[test]
