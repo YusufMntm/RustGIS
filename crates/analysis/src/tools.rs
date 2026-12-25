@@ -9100,6 +9100,9 @@ enum SummaryKind {
 
 /// One prepared zone polygon for Summarize Within.
 struct SummarizeZone {
+    /// Position in the active zone list (`poly_rows`), indexing per-zone accumulators.
+    slot: usize,
+    /// Zero-based row in the input polygon layer (kept for `zone_row` in group tables).
     row: usize,
     mask: MultiPolygon<f64>,
     ext: Extent,
@@ -9219,9 +9222,14 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     let (mut zones_unsplit, mut feats_unsplit, mut zones_polar, mut feats_polar) = (0usize, 0usize, 0usize, 0usize);
     let detect = !own_plane && kind != SummaryKind::Points;
 
-    // Prepare each polygon zone: row index, oriented/valid mask, plane extent, and pole flags.
+    // Prepare each polygon zone: slot in the active zone list (the environment's extent when one
+    // restricts it, else every row), input row index, oriented/valid mask, plane extent, and pole
+    // flags.
+    let extent_polys = inp.extent_rows(s(p, "polygons"));
+    let restricted_polys = !extent_polys.is_empty();
+    let poly_rows = each_once(selected_rows(extent_polys, polys.features.len()).collect());
     let mut zones: Vec<SummarizeZone> = Vec::new();
-    for row in 0..polys.features.len() {
+    for (slot, &row) in poly_rows.iter().enumerate() {
         if kind != SummaryKind::Points {
             crate::control::check()?;
         }
@@ -9232,9 +9240,9 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
         let Some(mp) = to_multipolygon(g) else { continue };
         let mask = if kind == SummaryKind::Points { mp } else { zone_of(mp) };
         let ext = merc_extent(&mask);
-        zones.push(SummarizeZone { row, mask, ext, at_poles: poles(&g.extent()) });
+        zones.push(SummarizeZone { slot, row, mask, ext, at_poles: poles(&g.extent()) });
     }
-    let no_polygon = polys.features.len() - zones.len();
+    let no_polygon = poly_rows.len() - zones.len();
     let index = if kind == SummaryKind::Points {
         ExtentIndex::new(zones.iter().map(|z| z.ext))
     } else {
@@ -9242,7 +9250,7 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     };
     let at_poles = AtPoles::new(zones.iter().map(|z| z.at_poles));
 
-    let zone_count = polys.features.len();
+    let zone_count = poly_rows.len();
     let mut held_bytes: usize = 0;
     let charge = |held: &mut usize, add: usize| -> Result<(), String> {
         *held = held.saturating_add(add);
@@ -9411,17 +9419,18 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
             let group_idx = row_to_group.get(&r).copied();
             for (zi, measure_m, share) in fm.met {
                 let Some(z) = zones.get(zi) else { continue };
+                let slot = z.slot;
                 let row = z.row;
-                if let Some(c) = counts.get_mut(row) {
+                if let Some(c) = counts.get_mut(slot) {
                     *c += 1;
                 }
                 let measure_ok = measure_m.is_finite();
                 if kind != SummaryKind::Points {
                     if !measure_ok {
-                        if let Some(u) = zone_unplaced.get_mut(row) {
+                        if let Some(u) = zone_unplaced.get_mut(slot) {
                             *u = true;
                         }
-                    } else if let Some(m) = measures.get_mut(row) {
+                    } else if let Some(m) = measures.get_mut(slot) {
                         *m += measure_m;
                     }
                 }
@@ -9453,21 +9462,21 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
                         let value = pts.value(r, req.field);
                         // A whole number a decimal can't hold exactly (compared widened, as i64::MAX rounds up).
                         let past_2_53 = matches!(value, ValueRef::Int(i) if (i as f64) as i128 != i128::from(i));
-                        if let Some(slot) = weighted_sum_slots.get(req_i).and_then(|s| *s) {
+                        if let Some(w_slot) = weighted_sum_slots.get(req_i).and_then(|s| *s) {
                             // A part that couldn't be measured is left out, as the loss says.
                             if measure_ok
                                 && let Some(v) = value.as_f64()
-                                && let Some(cell) = w_sums.get_mut(row).and_then(|r| r.get_mut(slot))
+                                && let Some(cell) = w_sums.get_mut(slot).and_then(|r| r.get_mut(w_slot))
                             {
                                 cell.0 += v * share;
                                 cell.1 = true;
                                 cell.2 |= past_2_53;
                             }
-                        } else if let Some(slot) = weighted_mean_slots.get(req_i).and_then(|s| *s)
+                        } else if let Some(w_slot) = weighted_mean_slots.get(req_i).and_then(|s| *s)
                             && measure_ok
                             && measure_m > 0.0
                             && let Some(v) = value.as_f64()
-                            && let Some(cell) = w_means.get_mut(row).and_then(|r| r.get_mut(slot))
+                            && let Some(cell) = w_means.get_mut(slot).and_then(|r| r.get_mut(w_slot))
                         {
                             // Each term scaled before they are added: no difference of two values,
                             // nor product of a value and its weight, that could overflow.
@@ -9478,7 +9487,7 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
                         }
                     }
                 }
-                if let Some(m) = members.get_mut(row) {
+                if let Some(m) = members.get_mut(slot) {
                     charge(&mut held_bytes, std::mem::size_of::<usize>())?;
                     m.try_reserve(1).map_err(|e| {
                         format!("Summarize Within: not enough memory to keep each polygon's features for its statistics: {e}")
@@ -9496,7 +9505,10 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     // The zones some feature met, of those said above.
     let zones_met = counts.iter().filter(|&&c| c > 0).count();
     if detect {
-        for row in (0..zone_count).filter(|&r| counts.get(r).is_some_and(|&c| c > 0)) {
+        for (slot, &row) in poly_rows.iter().enumerate() {
+            if !counts.get(slot).is_some_and(|&c| c > 0) {
+                continue;
+            }
             let Some(g) = polys.features.geometry(row) else { continue };
             zones_unsplit += usize::from(polygon_unsplit(g));
             if kind == SummaryKind::Polygons {
@@ -9506,7 +9518,8 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     }
 
     // Build the output vector dataset.
-    let mut out = if keep_all {
+    let copy_whole = keep_all && !restricted_polys;
+    let mut out = if copy_whole {
         let mut out = polys.clone();
         out.name = out_layer_name;
         out.source = None;
@@ -9521,6 +9534,7 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
         out.crs_incomplete = polys.crs_incomplete;
         out.zm_dropped = polys.zm_dropped;
         out.held_in = polys.held_in;
+        out.polygon_on_left = polys.polygon_on_left;
         out.fields.push(Field::new(count_field_name.clone(), FieldType::Integer));
         if kind != SummaryKind::Points {
             out.fields.push(Field::new(measure_field_name.clone(), FieldType::Double));
@@ -9603,7 +9617,7 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
         Ok(stat_vals)
     };
 
-    if keep_all {
+    if copy_whole {
         for row in 0..zone_count {
             if (row + 1) % CHECK_EVERY == 0 {
                 crate::control::check()?;
@@ -9630,12 +9644,12 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
         }
     } else {
         let base_fields = polys.fields.len();
-        for row in 0..zone_count {
-            if (row + 1) % CHECK_EVERY == 0 {
+        for (slot, &row) in poly_rows.iter().enumerate() {
+            if (slot + 1) % CHECK_EVERY == 0 {
                 crate::control::check()?;
             }
-            let c = counts.get(row).copied().unwrap_or(0);
-            if c == 0 {
+            let c = counts.get(slot).copied().unwrap_or(0);
+            if !keep_all && c == 0 {
                 continue;
             }
             let Some(f) = polys.features.row(row) else { continue };
@@ -9643,25 +9657,25 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
             attrs.try_reserve_exact(width).map_err(|e| format!("Summarize Within: not enough memory for output rows: {e}"))?;
             attrs.extend(f.values().map(|v| v.to_value()));
             attrs.resize(base_fields.max(width), Value::Null);
-            if let Some(slot) = attrs.get_mut(count_field_idx) {
-                *slot = Value::Int(c);
+            if let Some(slot_val) = attrs.get_mut(count_field_idx) {
+                *slot_val = Value::Int(c);
             }
             if let Some(mfi) = measure_field_idx
-                && let Some(slot) = attrs.get_mut(mfi)
+                && let Some(slot_val) = attrs.get_mut(mfi)
             {
-                *slot = if zone_unplaced.get(row).copied().unwrap_or(false) {
+                *slot_val = if zone_unplaced.get(slot).copied().unwrap_or(false) {
                     Value::Null
                 } else {
-                    Value::Float(measures.get(row).copied().unwrap_or(0.0) / divisor)
+                    Value::Float(measures.get(slot).copied().unwrap_or(0.0) / divisor)
                 };
             }
             if !requests.is_empty() {
-                let mut records = members.get_mut(row).map(std::mem::take).unwrap_or_default();
+                let mut records = members.get_mut(slot).map(std::mem::take).unwrap_or_default();
                 let stat_vals =
-                    compute_zone_stats(row, &mut records, &mut unweighted_rounded, &mut weighted_rounded, &mut weighted_unrepresentable)?;
+                    compute_zone_stats(slot, &mut records, &mut unweighted_rounded, &mut weighted_rounded, &mut weighted_unrepresentable)?;
                 for (i, v) in stat_vals.into_iter().enumerate() {
-                    if let Some(slot) = attrs.get_mut(first_stat + i) {
-                        *slot = v;
+                    if let Some(slot_val) = attrs.get_mut(first_stat + i) {
+                        *slot_val = v;
                     }
                 }
             }

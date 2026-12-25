@@ -55,8 +55,15 @@ pub(crate) fn run(inputs: &dyn Inputs, params: &Json) -> Result<ToolResult, Stri
         inputs.selection(name)
     };
     let n = layers.iter().enumerate().try_fold(0usize, |n, (i, ds)| {
+        let name = names.get(i).copied().unwrap_or("");
         let selection = selected(i);
-        let count = if selection.is_empty() { ds.features.len() } else { selection.iter().filter(|row| **row < ds.features.len()).count() };
+        let count = if inputs.is_empty_selection(name) {
+            0
+        } else if selection.is_empty() {
+            ds.features.len()
+        } else {
+            selection.iter().filter(|row| **row < ds.features.len()).count()
+        };
         n.checked_add(count).ok_or("Merge has too many features")
     })?;
     let no_memory = |e: TryReserveError| format!("Merge: not enough memory for {n} features: {e}");
@@ -67,6 +74,10 @@ pub(crate) fn run(inputs: &dyn Inputs, params: &Json) -> Result<ToolResult, Stri
     out.features.try_reserve_rows(n).map_err(no_memory)?;
     for (i, ds) in layers.iter().enumerate() {
         let mapping = mappings.get(i).ok_or("Merge field mapping is missing")?;
+        let name = names.get(i).copied().unwrap_or("");
+        if inputs.is_empty_selection(name) {
+            continue;
+        }
         let selection = selected(i);
         let all = 0..if selection.is_empty() { ds.features.len() } else { 0 };
         for row in selection.iter().copied().chain(all) {
@@ -106,6 +117,9 @@ pub(crate) fn run(inputs: &dyn Inputs, params: &Json) -> Result<ToolResult, Stri
 fn ring_side_loss(names: &[&str], layers: &[&Dataset], inputs: &dyn Inputs) -> Option<rustgis_data::loss::LossMessage> {
     let (mut rings, mut left) = (0usize, Vec::new());
     for (name, ds) in names.iter().zip(layers).filter(|(_, ds)| ds.polygon_on_left) {
+        if inputs.is_empty_selection(name) {
+            continue;
+        }
         // The rows Merge copies: the selected ones, or all where none is.
         let selection = inputs.selection(name);
         let all = 0..if selection.is_empty() { ds.features.len() } else { 0 };

@@ -236,6 +236,18 @@ pub trait Inputs {
     /// The rows of a layer a tool reads: its selection, and the features its definition query
     /// keeps. Empty means every row.
     fn selection(&self, layer: &str) -> &[usize];
+    /// Whether `layer` has a row restriction that admits no rows (such as one input of Merge
+    /// lying wholly outside the environment's extent), so an empty [`Inputs::selection`] means
+    /// no rows rather than every row.
+    fn is_empty_selection(&self, _layer: &str) -> bool {
+        false
+    }
+    /// The rows of `layer` inside the environment's extent, for a tool that ignores a layer's
+    /// selection and definition query on that input (`countPoints`'s `polygons`). Empty means
+    /// no environment extent restricts the layer.
+    fn extent_rows(&self, _layer: &str) -> &[usize] {
+        &[]
+    }
     /// The rows of a layer a tool told to read every feature whatever is selected reads (Check
     /// Geometry's `selectedOnly: false`): those its definition query keeps. Empty means every row,
     /// as where there is no definition query.
@@ -1086,10 +1098,8 @@ impl<'a> LoopsRead<'a> {
             reads: &mut Vec<(SourceKey, Option<&'d Dataset>, Option<Vec<usize>>)>,
             key: SourceKey,
             ds: Option<&'d Dataset>,
-            selected: &[usize],
-            all_rows: bool,
+            these: Option<Vec<usize>>,
         ) {
-            let these = if selected.is_empty() || all_rows { None } else { Some(selected.to_vec()) };
             match reads.iter_mut().find(|(k, ..)| *k == key) {
                 Some((_, _, rows)) => match (rows.as_mut(), these) {
                     (Some(rows), Some(these)) => rows.extend(these),
@@ -1099,11 +1109,23 @@ impl<'a> LoopsRead<'a> {
                 None => reads.push((key, ds, these)),
             }
         }
+        let rows_of = |selected: &[usize], all_rows: bool| if selected.is_empty() || all_rows { None } else { Some(selected.to_vec()) };
         let push_layer = |reads: &mut Vec<_>, name: &str, all_rows: bool| {
             let key = SourceKey::Layer(name.to_ascii_lowercase());
             let ds = self.inner.dataset(name);
-            let selected = if ignored_selection { self.inner.query_rows(name) } else { self.inner.selection(name) };
-            push_source(reads, key, ds, selected, all_rows);
+            let these = if !all_rows && !ignored_selection && self.inner.is_empty_selection(name) {
+                Some(Vec::new())
+            } else {
+                let selected = if all_rows {
+                    self.inner.extent_rows(name)
+                } else if ignored_selection {
+                    self.inner.query_rows(name)
+                } else {
+                    self.inner.selection(name)
+                };
+                rows_of(selected, false)
+            };
+            push_source(reads, key, ds, these);
         };
         for param in spec.params.iter().filter(|param| contributes_geometry(spec, param.name, p)) {
             let Some(val) = p.get(param.name) else { continue };
@@ -1113,7 +1135,12 @@ impl<'a> LoopsRead<'a> {
                     if let Some(name) = val.as_str() {
                         push_layer(&mut reads, name, all_rows);
                     } else if let Some(id) = val.as_u64().and_then(|id| u32::try_from(id).ok()) {
-                        push_source(&mut reads, SourceKey::Table(id), self.inner.table(id), self.inner.table_selection(id), all_rows);
+                        push_source(
+                            &mut reads,
+                            SourceKey::Table(id),
+                            self.inner.table(id),
+                            rows_of(self.inner.table_selection(id), all_rows),
+                        );
                     }
                 }
                 ParamKind::VectorLayers => {
@@ -1191,6 +1218,12 @@ impl Inputs for LoopsRead<'_> {
     }
     fn selection(&self, layer: &str) -> &[usize] {
         self.inner.selection(layer)
+    }
+    fn is_empty_selection(&self, layer: &str) -> bool {
+        self.inner.is_empty_selection(layer)
+    }
+    fn extent_rows(&self, layer: &str) -> &[usize] {
+        self.inner.extent_rows(layer)
     }
     fn query_rows(&self, layer: &str) -> &[usize] {
         self.inner.query_rows(layer)
@@ -1379,8 +1412,12 @@ fn pole_loop_note(spec: &ToolSpec, inputs: &dyn Inputs, p: &Value, read: impl Fn
         if !read(&ds.name) {
             continue;
         }
-        let selected = inputs.selection(name);
-        let these = if selected.is_empty() || reads_all_rows(spec.id, param.name) { None } else { Some(selected.to_vec()) };
+        let all_rows = reads_all_rows(spec.id, param.name);
+        if !all_rows && inputs.is_empty_selection(name) {
+            continue;
+        }
+        let selected = if all_rows { inputs.extent_rows(name) } else { inputs.selection(name) };
+        let these = if selected.is_empty() { None } else { Some(selected.to_vec()) };
         match reads.iter_mut().find(|(s, ..)| std::ptr::eq(*s, ds)) {
             Some((_, rows, _)) => match (rows.as_mut(), these) {
                 (Some(rows), Some(these)) => rows.extend(these),
@@ -1440,8 +1477,12 @@ fn validate_pole_inputs(spec: &ToolSpec, inputs: &dyn Inputs, p: &Value) -> Resu
             if let Some(name) = p.get(param.name).and_then(Value::as_str)
                 && let Some(ds) = inputs.dataset(name)
             {
-                let selected = inputs.selection(name);
-                if selected.is_empty() || reads_all_rows(spec.id, param.name) {
+                let all_rows = reads_all_rows(spec.id, param.name);
+                if !all_rows && inputs.is_empty_selection(name) {
+                    continue;
+                }
+                let selected = if all_rows { inputs.extent_rows(name) } else { inputs.selection(name) };
+                if selected.is_empty() {
                     validate_latitudes(ds, 0..ds.features.len())?;
                 } else {
                     validate_latitudes(ds, selected.iter().copied())?;
