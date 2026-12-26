@@ -2132,9 +2132,15 @@ fn inputs_of<'a>(
         gathered = gather_inputs(&snap, spec, params, false)?;
     }
     let Gathered { full, mut messages, mut losses, left_out_whole, work, unread, pieced, engineering, .. } = gathered;
-    let mut rows = env_inputs(&snap.map, &full, &snap.env, spec, params, &mut messages)?;
-    let mut extent_rows = own_extent_rows(&snap.map, spec, params, &mut rows);
-    narrow_to_queries(&snap.map, &snap.tables, spec, params, &full, &mut rows, &mut messages, &mut losses)?;
+    let mut env = env_inputs(&snap.map, &full, &snap.env, spec, params, &mut messages, &mut losses)?;
+    let mut extent_rows = own_extent_rows(&snap.map, spec, params, &mut env.rows);
+    let keep_empty: std::collections::HashSet<String> =
+        if env.multi_input { env.rows.keys().cloned().collect() } else { Default::default() };
+    narrow_to_queries(&snap.map, &snap.tables, spec, params, &full, &mut env.rows, &keep_empty, &mut messages, &mut losses)?;
+    if env.multi_input && !env.restricted.is_empty() && !env.selection_used && !env.rows.values().any(|r| !r.is_empty()) {
+        return Err(format!("no features of {} are inside the environment's extent", env.restricted.join(", ")));
+    }
+    let rows = env.rows;
     // Zones that are the classes too: those the layer's definition query keeps, as elsewhere.
     for (key, inside) in &mut extent_rows {
         let Some(kept) = rows.get(key).filter(|_| spec.is_some_and(|t| t.id == "tabulateIntersection")) else { continue };
@@ -2748,6 +2754,7 @@ fn narrow_to_queries(
     params: &Value,
     full: &std::collections::HashMap<String, Dataset>,
     rows: &mut std::collections::HashMap<String, Vec<usize>>,
+    keep_empty: &std::collections::HashSet<String>,
     messages: &mut Vec<String>,
     losses: &mut Vec<LossMessage>,
 ) -> Result<(), String> {
@@ -2815,16 +2822,17 @@ fn narrow_to_queries(
             continue;
         }
         let dataset = full.get(&key).unwrap_or(&layer.dataset);
-        // One input of Merge can lie wholly outside the environment's extent (`rows` already
-        // empty); keep that empty subset instead of refusing it as a definition query.
-        let already_empty = rows.get(&key).is_some_and(Vec::is_empty);
+        // An input of Merge that the environment's extent restricted can end up empty after its
+        // definition query; keep that empty subset so other Merge inputs can still contribute, and
+        // let `inputs_of` refuse only when none does.
+        let allow_empty = keep_empty.contains(&key);
         let resolved = layer.resolve_rows(dataset, rustgis_map::rows::Policy::SelectionAndQuery, rows.get(&key).map(Vec::as_slice))?;
         if let Some(error) = resolved.query_error {
             layer_errors = true;
             query_errors.push(format!("{}: {error}", layer.name));
         }
         if let rustgis_map::rows::Rows::Subset(narrowed) = resolved.rows {
-            if narrowed.is_empty() && !already_empty && !dataset.features.is_empty() {
+            if narrowed.is_empty() && !allow_empty && !dataset.features.is_empty() {
                 return Err(format!("{}: its definition query hides every feature the tool would read", layer.name));
             }
             rows.insert(key, narrowed);
@@ -3976,8 +3984,9 @@ fn own_extent_rows(
     spec.params.iter().filter(|p| own(p.name)).filter_map(|p| rows.remove_entry(&key(p.name)?)).collect()
 }
 
-/// The rows of `ds` whose bounding box in longitude/latitude meets `e`.
-fn extent_rows_of(name: &str, ds: &Dataset, e: rustgis_geom::Extent) -> Result<Vec<usize>, String> {
+/// The rows of `ds` whose bounding box in longitude/latitude meets `e`, plus how many features had
+/// no geometry and so were left out.
+fn extent_rows_of(name: &str, ds: &Dataset, e: rustgis_geom::Extent) -> Result<(Vec<usize>, usize), String> {
     // A feature is admitted when its box in longitude/latitude meets the extent, as in a run in
     // longitude/latitude (which reads the whole layer converted too): no box in the layer's own
     // system tests that, a box there around the extent missing a feature whose box in
@@ -3996,22 +4005,38 @@ fn extent_rows_of(name: &str, ds: &Dataset, e: rustgis_geom::Extent) -> Result<V
     };
     // (Each feature converted: a Cancel is looked for every 256 of them.)
     let mut rows = Vec::new();
+    let mut no_geometry = 0usize;
     for (i, r) in ds.features.rows().enumerate() {
         if i.is_multiple_of(256) {
             rustgis_data::progress::check().map_err(|e| format!("{name}: {e}"))?;
         }
-        if r.geometry().is_some_and(meets) {
-            rows.push(i);
+        match r.geometry() {
+            Some(g) if meets(g) => rows.push(i),
+            Some(_) => {}
+            None => no_geometry += 1,
         }
     }
-    Ok(rows)
+    Ok((rows, no_geometry))
+}
+
+/// Loss notice for null-geometry features left out by the environment's extent.
+fn extent_null_geometry_loss(name: &str, count: usize) -> LossMessage {
+    let text = if count == 1 {
+        format!("{name}: 1 feature without a geometry is not inside the environment's extent, so it was left out")
+    } else {
+        format!("{name}: {count} features without a geometry are not inside the environment's extent, so they were left out")
+    };
+    LossMessage { code: LossCode::DroppedFeature, text }
 }
 
 /// What [`env_rows`] did for the run's environment extent.
+#[derive(Default)]
 struct EnvRows {
     rows: std::collections::HashMap<String, Vec<usize>>,
     /// Display names of layers restricted by the extent, in parameter order.
     restricted: Vec<String>,
+    /// True when the extent applied to Merge's multi-layer `inputs` parameter.
+    multi_input: bool,
     /// True when at least one main input's selection took precedence over the extent.
     selection_used: bool,
     /// True when at least one main input contributes at least one row (selected or inside extent).
@@ -4029,11 +4054,12 @@ fn env_inputs(
     spec: Option<&rustgis_analysis::ToolSpec>,
     params: &Value,
     messages: &mut Vec<String>,
-) -> Result<std::collections::HashMap<String, Vec<usize>>, String> {
+    losses: &mut Vec<LossMessage>,
+) -> Result<EnvRows, String> {
     if env.extent.is_none() {
-        return Ok(std::collections::HashMap::new());
+        return Ok(EnvRows::default());
     }
-    let out = env_rows(map, full, env, spec, params)?;
+    let out = env_rows(map, full, env, spec, params, losses)?;
     if !out.restricted.is_empty() && !out.any_contributed {
         return Err(format!("no features of {} are inside the environment's extent", out.restricted.join(", ")));
     }
@@ -4048,7 +4074,7 @@ fn env_inputs(
             messages.push(msg);
         }
     }
-    Ok(out.rows)
+    Ok(out)
 }
 
 /// The rows of the tool's main input(s) inside the environment's extent, when unselected: `target`,
@@ -4060,8 +4086,9 @@ fn env_rows(
     env: &crate::project::GpEnvironment,
     spec: Option<&rustgis_analysis::ToolSpec>,
     params: &Value,
+    losses: &mut Vec<LossMessage>,
 ) -> Result<EnvRows, String> {
-    let mut out = EnvRows { rows: std::collections::HashMap::new(), restricted: Vec::new(), selection_used: false, any_contributed: false };
+    let mut out = EnvRows::default();
     let Some(e) = env.extent else { return Ok(out) };
     let single = ["target", "input", "polygons", "zones"]
         .into_iter()
@@ -4082,7 +4109,10 @@ fn env_rows(
             } else {
                 let key = l.name.to_ascii_lowercase();
                 let ds = full.get(&key).unwrap_or(&l.dataset);
-                let rows = extent_rows_of(&l.name, ds, e)?;
+                let (rows, no_geometry) = extent_rows_of(&l.name, ds, e)?;
+                if no_geometry > 0 {
+                    losses.push(extent_null_geometry_loss(&l.name, no_geometry));
+                }
                 out.any_contributed = !rows.is_empty();
                 out.restricted.push(l.name.clone());
                 out.rows.insert(key, rows);
@@ -4093,6 +4123,7 @@ fn env_rows(
     if let Some(v) = params.get("inputs")
         && let Ok(names) = rustgis_analysis::layer_list(v)
     {
+        out.multi_input = true;
         let mut seen = std::collections::HashSet::new();
         for name in names {
             if let Some(l) = map.layer_by_name(name) {
@@ -4108,7 +4139,10 @@ fn env_rows(
                     out.any_contributed = true;
                 } else {
                     let ds = full.get(&key).unwrap_or(&l.dataset);
-                    let rows = extent_rows_of(&l.name, ds, e)?;
+                    let (rows, no_geometry) = extent_rows_of(&l.name, ds, e)?;
+                    if no_geometry > 0 {
+                        losses.push(extent_null_geometry_loss(&l.name, no_geometry));
+                    }
                     out.any_contributed |= !rows.is_empty();
                     out.restricted.push(l.name.clone());
                     out.rows.insert(key, rows);
@@ -4116,7 +4150,10 @@ fn env_rows(
             } else if let Some(ds) = full.get(name)
                 && seen.insert(name.to_string())
             {
-                let rows = extent_rows_of(name, ds, e)?;
+                let (rows, no_geometry) = extent_rows_of(name, ds, e)?;
+                if no_geometry > 0 {
+                    losses.push(extent_null_geometry_loss(name, no_geometry));
+                }
                 out.any_contributed |= !rows.is_empty();
                 out.restricted.push(name.to_string());
                 out.rows.insert(name.to_string(), rows);
@@ -11804,6 +11841,72 @@ mod env_extent_tests {
         assert!(!notices_from(&s, mark).iter().any(|m| m.contains("wasn't used")), "{:?}", notices_from(&s, mark));
     }
 
+    #[test]
+    fn env_extent_restricts_tabulate_area_zones() {
+        let mut s = Session::new(crate::Project::default());
+        let mut zones = Dataset::new("Zones", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
+        zones.push_next(Some(square(0.0, 0.0, 4.0, 4.0)), vec![Attr::Text("Near".into())]);
+        zones.push_next(Some(square(20.0, 20.0, 24.0, 24.0)), vec![Attr::Text("Far".into())]);
+        s.map_mut().add_dataset(zones);
+
+        let gt = rustgis_data::raster::GeoTransform { origin_x: 0.0, origin_y: 24.0, pixel_width: 4.0, pixel_height: -4.0 };
+        let cat = rustgis_data::raster::Raster::new(
+            "Cat",
+            6,
+            6,
+            vec![vec![1.0; 36]],
+            gt,
+            Crs::LonLat,
+            None,
+            rustgis_data::raster::ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        s.map_mut().add_raster("Cat", rustgis_map::RasterLayer::from_path(cat, "cat.tif"));
+
+        s.project.gp_env.extent = Some(rustgis_geom::Extent::new(-1.0, -1.0, 5.0, 5.0));
+        let mark = s.notice_mark();
+        s.run(
+            "gp.run",
+            &json!({
+                "tool": "tabulateArea",
+                "params": {"raster": "Cat", "zones": "Zones", "zoneField": "name", "measure": "Count", "output": "TabAreaNear"}
+            }),
+        )
+        .unwrap();
+        let tab = &s.project.tables.iter().find(|t| t.name == "TabAreaNear").unwrap().dataset;
+        assert_eq!(text_col(tab, "name"), vec!["Near"]);
+        assert!(!notices_from(&s, mark).iter().any(|m| m.contains("wasn't used")), "{:?}", notices_from(&s, mark));
+    }
+
+    #[test]
+    fn env_extent_summarize_within_keep_all_keeps_admitted_empty_zones_only() {
+        let mut s = Session::new(crate::Project::default());
+        let mut zones = Dataset::new("Zones", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
+        zones.push_next(Some(square(0.0, 0.0, 2.0, 2.0)), vec![Attr::Text("NearWithPt".into())]);
+        zones.push_next(Some(square(3.0, 0.0, 4.0, 2.0)), vec![Attr::Text("NearEmpty".into())]);
+        zones.push_next(Some(square(20.0, 20.0, 22.0, 22.0)), vec![Attr::Text("Far".into())]);
+        s.map_mut().add_dataset(zones);
+        s.map_mut().add_dataset(named_points("Pts", &[("p1", 1.0, 1.0), ("p2", 21.0, 21.0)]));
+
+        s.project.gp_env.extent = Some(rustgis_geom::Extent::new(-1.0, -1.0, 5.0, 5.0));
+        let mark = s.notice_mark();
+        s.run(
+            "gp.run",
+            &json!({
+                "tool": "countPoints",
+                "params": {"polygons": "Zones", "points": "Pts", "keepAll": true, "output": "KeepAllNear"}
+            }),
+        )
+        .unwrap();
+        let out = &s.map().layer_by_name("KeepAllNear").unwrap().dataset;
+        assert_eq!(text_col(out, "name"), vec!["NearWithPt", "NearEmpty"]);
+        let count_fi = out.field_index("point_count").unwrap();
+        assert_eq!(out.value(0, count_fi).as_f64(), Some(1.0));
+        assert_eq!(out.value(1, count_fi).as_f64(), Some(0.0));
+        assert!(!notices_from(&s, mark).iter().any(|m| m.contains("wasn't used")), "{:?}", notices_from(&s, mark));
+    }
+
     /// Tabulate Intersection with one layer as zones and classes: the extent cuts the zones alone.
     #[test]
     fn env_extent_cuts_zones_not_the_same_layers_classes() {
@@ -11985,5 +12088,113 @@ mod env_extent_tests {
         let mark = s.notice_mark();
         s.run("gp.run", &json!({"tool": "tissot", "params": {"spacing": 90, "radius": 100, "output": "TissotEnv"}})).unwrap();
         assert!(!notices_from(&s, mark).iter().any(|m| m.contains("wasn't used")), "{:?}", notices_from(&s, mark));
+    }
+
+    #[test]
+    fn env_extent_notes_null_geometry_features_left_out() {
+        let mut s = Session::new(crate::Project::default());
+        let mut a = named_points("A", &[("a_in", 1.0, 1.0)]);
+        a.push_next(None, vec![Attr::Text("a_null".into())]);
+        let id_a = s.map_mut().add_dataset(a);
+
+        let mut b = named_points("B", &[("b_in", 2.0, 2.0)]);
+        b.push_next(None, vec![Attr::Text("b_null1".into())]);
+        b.push_next(None, vec![Attr::Text("b_null2".into())]);
+        s.map_mut().add_dataset(b);
+
+        s.map_mut().add_dataset(named_points("Clean", &[("c_in", 1.5, 1.5)]));
+
+        // Without an extent, null-geometry features are kept and no extent notice fires.
+        let mark = s.notice_mark();
+        s.run("gp.run", &json!({"tool": "merge", "params": {"inputs": ["A", "Clean"], "output": "NoExtent"}})).unwrap();
+        assert_eq!(text_col(&s.map().layer_by_name("NoExtent").unwrap().dataset, "name"), vec!["a_in", "a_null", "c_in"]);
+        assert!(!notices_from(&s, mark).iter().any(|m| m.contains("without a geometry")), "{:?}", notices_from(&s, mark));
+
+        // Under an extent, null-geometry rows are left out and reported once per restricted layer.
+        s.project.gp_env.extent = Some(rustgis_geom::Extent::new(-1.0, -1.0, 5.0, 5.0));
+        let mark = s.notice_mark();
+        s.run("gp.run", &json!({"tool": "merge", "params": {"inputs": ["A", "B"], "output": "WithNulls"}})).unwrap();
+        assert_eq!(text_col(&s.map().layer_by_name("WithNulls").unwrap().dataset, "name"), vec!["a_in", "b_in"]);
+        let notices = s.notices_since(mark);
+        assert!(
+            notices.iter().any(|n| n.loss() == Some(LossCode::DroppedFeature)
+                && n.text.contains("A: 1 feature without a geometry is not inside the environment's extent, so it was left out")),
+            "{notices:?}"
+        );
+        assert!(
+            notices.iter().any(|n| n.loss() == Some(LossCode::DroppedFeature)
+                && n.text.contains("B: 2 features without a geometry are not inside the environment's extent, so they were left out")),
+            "{notices:?}"
+        );
+
+        // Clean input under an extent: no null-geometry notice.
+        let mark = s.notice_mark();
+        s.run("gp.run", &json!({"tool": "merge", "params": {"inputs": ["Clean"], "output": "CleanOnly"}})).unwrap();
+        assert!(!notices_from(&s, mark).iter().any(|m| m.contains("without a geometry")), "{:?}", notices_from(&s, mark));
+
+        // Selected layer is not restricted by the extent, so no null-geometry notice fires for it.
+        s.map_mut().layer_mut(id_a).unwrap().selection = vec![0];
+        let mark = s.notice_mark();
+        s.run("gp.run", &json!({"tool": "merge", "params": {"inputs": ["A", "Clean"], "output": "SelectedA"}})).unwrap();
+        assert!(!notices_from(&s, mark).iter().any(|m| m.contains("without a geometry")), "{:?}", notices_from(&s, mark));
+    }
+
+    #[test]
+    fn env_extent_merge_input_emptied_by_extent_and_query() {
+        let mut s = Session::new(crate::Project::default());
+        let id_a = s.map_mut().add_dataset(named_points("A", &[("near", 1.0, 1.0), ("far", 20.0, 20.0)]));
+        s.map_mut().layer_mut(id_a).unwrap().definition_query = Some("name = 'far'".into());
+        s.map_mut().add_dataset(named_points("B", &[("b_in", 2.0, 2.0)]));
+        s.map_mut().add_dataset(named_points("C", &[("c_out", 30.0, 30.0)]));
+
+        s.project.gp_env.extent = Some(rustgis_geom::Extent::new(-1.0, -1.0, 5.0, 5.0));
+
+        // Extent leaves A with `near`, query empties A, but B contributes: Merge succeeds with B only.
+        s.run("gp.run", &json!({"tool": "merge", "params": {"inputs": ["A", "B"], "output": "MergedAB"}})).unwrap();
+        assert_eq!(text_col(&s.map().layer_by_name("MergedAB").unwrap().dataset, "name"), vec!["b_in"]);
+
+        // Same with C wholly outside too: no input contributes, so the run is refused.
+        let err = s.run("gp.run", &json!({"tool": "merge", "params": {"inputs": ["A", "C"], "output": "MergedAC"}})).unwrap_err();
+        assert!(err.contains("inside the environment's extent"), "{err}");
+
+        // Single-input tool still refuses when extent + query empties its input.
+        let err = s.run("gp.run", &json!({"tool": "buffer", "params": {"input": "A", "distance": 1, "output": "BufA"}})).unwrap_err();
+        assert!(err.contains("definition query hides every feature"), "{err}");
+
+        // Without an extent, a query that hides every feature by itself is still refused for Merge.
+        s.project.gp_env.extent = None;
+        s.map_mut().layer_mut(id_a).unwrap().definition_query = Some("name = 'nobody'".into());
+        let err = s.run("gp.run", &json!({"tool": "merge", "params": {"inputs": ["A", "B"], "output": "NoExtentHidden"}})).unwrap_err();
+        assert!(err.contains("definition query hides every feature"), "{err}");
+    }
+
+    #[test]
+    fn env_extent_merge_input_without_rows_keeps_zm() {
+        let mut s = Session::new(crate::Project::default());
+        let mut a = Dataset::new("A", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        let zm = rustgis_data::Zm::new(Some(vec![12.5]), Some(vec![3.25])).unwrap();
+        let shape = rustgis_data::Shape::with_zm(Geometry::Point(Coord::new(0.0, 0.0)), zm).unwrap();
+        a.push_next_shape(Some(shape), vec![Attr::Text("a_zm".into())]);
+        s.map_mut().add_dataset(a);
+        s.map_mut().add_dataset(named_points("B", &[("b_flat", 30.0, 0.0)]));
+
+        // With extent around A only: B contributes no rows, so output keeps A's Z and M.
+        s.project.gp_env.extent = Some(rustgis_geom::Extent::new(-1.0, -1.0, 5.0, 5.0));
+        let mark = s.notice_mark();
+        s.run("gp.run", &json!({"tool": "merge", "params": {"inputs": ["A", "B"], "output": "MergedZM"}})).unwrap();
+        let kept = &s.map().layer_by_name("MergedZM").unwrap().dataset;
+        assert_eq!(kept.features.len(), 1);
+        assert_eq!(kept.features.zm(0).and_then(rustgis_data::Zm::z), Some(&[12.5][..]));
+        assert_eq!(kept.features.zm(0).and_then(rustgis_data::Zm::m), Some(&[3.25][..]));
+        assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedZm)));
+
+        // Without an extent, both contribute so the agreement rule drops Z and M with a notice.
+        s.project.gp_env.extent = None;
+        let mark = s.notice_mark();
+        s.run("gp.run", &json!({"tool": "merge", "params": {"inputs": ["A", "B"], "output": "MergedBoth"}})).unwrap();
+        let dropped = &s.map().layer_by_name("MergedBoth").unwrap().dataset;
+        assert_eq!(dropped.features.len(), 2);
+        assert_eq!(dropped.features.zm(0), None);
+        assert!(s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedZm)));
     }
 }

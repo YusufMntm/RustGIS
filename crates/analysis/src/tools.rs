@@ -9415,7 +9415,7 @@ enum SummaryKind {
 
 /// One prepared zone polygon for Summarize Within.
 struct SummarizeZone {
-    /// Position in the active zone list (`poly_rows`), indexing per-zone accumulators.
+    /// Position in the active zone sequence, indexing per-zone accumulators.
     slot: usize,
     /// Zero-based row in the input polygon layer (kept for `zone_row` in group tables).
     row: usize,
@@ -9542,9 +9542,11 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     // flags.
     let extent_polys = inp.extent_rows(s(p, "polygons"));
     let restricted_polys = !extent_polys.is_empty();
-    let poly_rows = each_once(selected_rows(extent_polys, polys.features.len()).collect());
+    let poly_rows = || selected_rows(extent_polys, polys.features.len());
+    let mut zone_count = 0usize;
     let mut zones: Vec<SummarizeZone> = Vec::new();
-    for (slot, &row) in poly_rows.iter().enumerate() {
+    for (slot, row) in poly_rows().enumerate() {
+        zone_count += 1;
         if kind != SummaryKind::Points {
             crate::control::check()?;
         }
@@ -9557,11 +9559,9 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
         let ext = merc_extent(&mask);
         zones.push(SummarizeZone { slot, row, mask, ext, at_poles: poles(&g.extent()) });
     }
-    let no_polygon = poly_rows.len() - zones.len();
+    let no_polygon = zone_count - zones.len();
     let index = ExtentIndex::with_checks(zones.iter().map(|z| z.ext), crate::control::check)?;
     let at_poles = AtPoles::new(zones.iter().map(|z| z.at_poles));
-
-    let zone_count = poly_rows.len();
     let mut held_bytes: usize = 0;
     let charge = |held: &mut usize, add: usize| -> Result<(), String> {
         *held = held.saturating_add(add);
@@ -9816,7 +9816,7 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     // The zones some feature met, of those said above.
     let zones_met = counts.iter().filter(|&&c| c > 0).count();
     if detect {
-        for (slot, &row) in poly_rows.iter().enumerate() {
+        for (slot, row) in poly_rows().enumerate() {
             if !counts.get(slot).is_some_and(|&c| c > 0) {
                 continue;
             }
@@ -9955,7 +9955,7 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
         }
     } else {
         let base_fields = polys.fields.len();
-        for (slot, &row) in poly_rows.iter().enumerate() {
+        for (slot, row) in poly_rows().enumerate() {
             if (slot + 1) % CHECK_EVERY == 0 {
                 crate::control::check()?;
             }

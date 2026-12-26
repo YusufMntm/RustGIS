@@ -72,6 +72,10 @@ pub(crate) fn run(inputs: &dyn Inputs, params: &Json) -> Result<ToolResult, Stri
     // measures (#726): a layer without a geometry to give takes nothing from the others.
     let (mut z, mut m) = (true, true);
     for (i, ds) in layers.iter().enumerate() {
+        let name = names.get(i).copied().unwrap_or("");
+        if inputs.is_empty_selection(name) {
+            continue;
+        }
         let selection = selected(i);
         let all = 0..if selection.is_empty() { ds.features.len() } else { 0 };
         let (mut shaped, mut has_z, mut has_m) = (false, false, false);
@@ -251,6 +255,7 @@ mod tests {
     struct MergeInputs {
         data: HashMap<String, Dataset>,
         selected: HashMap<String, Vec<usize>>,
+        empty: std::collections::HashSet<String>,
     }
 
     impl Inputs for MergeInputs {
@@ -260,6 +265,10 @@ mod tests {
 
         fn selection(&self, layer: &str) -> &[usize] {
             self.selected.get(layer).map(Vec::as_slice).unwrap_or(&[])
+        }
+
+        fn is_empty_selection(&self, layer: &str) -> bool {
+            self.empty.contains(layer)
         }
     }
 
@@ -394,5 +403,34 @@ mod tests {
         assert!(err.contains("cancelled"), "{err}");
         assert_eq!(cancel_schema.looked(), 1);
         assert_eq!(cancel_schema.progress(), None);
+    }
+
+    #[test]
+    fn merge_zm_skips_empty_selection_input() {
+        let mut a = Dataset::new("A", GeometryType::Point, vec![]);
+        let zm = Zm::new(Some(vec![12.5]), Some(vec![3.25])).unwrap();
+        a.push_next_shape(Some(Shape::with_zm(Geometry::Point(Coord::new(0.0, 0.0)), zm).unwrap()), vec![]);
+        let mut b = Dataset::new("B", GeometryType::Point, vec![]);
+        b.push_next(Some(Geometry::Point(Coord::new(30.0, 0.0))), vec![]);
+
+        let mut inputs = MergeInputs {
+            data: HashMap::from([("A".to_string(), a), ("B".to_string(), b)]),
+            selected: HashMap::new(),
+            empty: std::collections::HashSet::from(["B".to_string()]),
+        };
+        let params = serde_json::json!({"inputs": ["A", "B"], "attributes": false});
+        let res = crate::run("merge", &inputs, &params).unwrap();
+        let Output::Layer(out) = res.output else { panic!("expected layer") };
+        assert_eq!(out.features.len(), 1);
+        assert_eq!(out.features.zm(0).and_then(Zm::z), Some(&[12.5][..]));
+        assert_eq!(out.features.zm(0).and_then(Zm::m), Some(&[3.25][..]));
+        assert!(res.losses.iter().all(|l| l.code != rustgis_data::loss::LossCode::DroppedZm));
+
+        inputs.empty.clear();
+        let res_both = crate::run("merge", &inputs, &params).unwrap();
+        let Output::Layer(out_both) = res_both.output else { panic!("expected layer") };
+        assert_eq!(out_both.features.len(), 2);
+        assert_eq!(out_both.features.zm(0), None);
+        assert!(res_both.losses.iter().any(|l| l.code == rustgis_data::loss::LossCode::DroppedZm));
     }
 }
