@@ -149,6 +149,12 @@ loss_codes! {
         "A session script leaves out commands, or has them only as comments: the session log no longer held them (past its limit, cleared, or run while it was off), or they can't be run as they ran (they failed, their parameters were cut or had secrets taken out, or a file they read is gone).",
         "Read the comments in the script: fill in what was taken out, or do the steps it names again by hand. Turn the session log on before work you want a script of.",
     ),
+    DroppedRecordedStep => (
+        "dropped.recorded-step",
+        Dropped,
+        "A recording stopped while a tool started in it was still running, so the tool's step was left out. When that was its only step, no task was made.",
+        "Add the tool to the task as a step by hand. With no task made, record again and stop the recording once the tool has ended.",
+    ),
     DroppedSourceDetails => (
         "dropped.source-details",
         Dropped,
@@ -189,7 +195,7 @@ loss_codes! {
         "dropped.zm",
         Dropped,
         "Z (height) or M (measure) values were not kept.",
-        "Keep the source file where heights or measures matter: RustGIS keeps x and y only when it reads one. To export features that have heights with them, write GeoJSON."
+        "Keep the source file where heights or measures matter: only the heights of GeoJSON and TopoJSON are kept so far. To export features that have heights with them, write GeoJSON."
     ),
     DroppedUnreadableZ => (
         "dropped.unreadable-z",
@@ -316,6 +322,12 @@ loss_codes! {
         Dropped,
         "A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box drawn under a point across not to its share, a line of its key wider than the chart cut short with an ellipsis, and nothing but its placeholder when its title or its key leaves its boxes no room; a range draws its rows as bars when its second field is gone from its layer, a row past its maximum to the end of its scale, and nothing but its placeholder when its labels, values and marks leave its rows no room.",
         "Give the chart a larger box, a shorter title, shorter names or fewer bars (a lower \"bars\" count, with an Other bar). A chart of a bar per feature can leave its values of zero and below out with a definition query; a grouped chart can't, as the query changes each group's sum."
+    ),
+    DroppedBentVertices => (
+        "dropped.bent-vertices",
+        Dropped,
+        "A line with more than two vertices was bent between its two ends, so the vertices between them were left out.",
+        "Keep the input layer where its path matters, or run Split Line At Vertices first to bend each segment on its own.",
     ),
     DroppedCurve => (
         "dropped.curve",
@@ -946,6 +958,12 @@ loss_codes! {
         Assumed,
         "A layer's or table's heights are recorded in a vertical coordinate system RustGIS cannot use, so RustGIS takes them as in an unknown vertical system.",
         "Open the project in a RustGIS release that reads that vertical system (a newer one, if a newer release saved it), or correct the layer's vertical system in the project file."
+    ),
+    AssumedShapefileOrder => (
+        "assumed.shapefile-order",
+        Assumed,
+        "A Shapefile read in place had an unreadable or invalid .shx index, so RustGIS paired its shapes with the .dbf rows in the order the .shp holds them.",
+        "Repair or rebuild the Shapefile's .shx index, or remove a corrupt .shx if file order is intended, then add the layer again."
     ),
 }
 

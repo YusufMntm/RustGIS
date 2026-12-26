@@ -92,7 +92,7 @@ pub mod zip_range;
 pub use date::{Date, DateTime};
 pub use geometry::{AMBIGUOUS_WHY, Geometry, GeometryType, Measure, VertexId, ambiguous_area_message, pole_loop_count, pole_loop_message};
 pub use geometry_z::{CoordZ, GeometryZ, Inserted};
-pub use row_access::{RowRef, RowsIter, SavedValues, Values};
+pub use row_access::{PerVertex, RowRef, RowsIter, SavedValues, Values};
 pub use rustgis_geom::{Coord, Extent};
 pub use shape::{Shape, Zm, ZmDrops, ZmError};
 pub use value::{Field, FieldType, Value, ValueRef};
@@ -1506,7 +1506,7 @@ pub fn zm_note(features: Option<u64>) -> String {
         Some(n) => format!("{n} features had Z or M values (heights or measures), which were"),
         None => "its Z or M values (heights or measures) were".to_string(),
     };
-    format!("{what} dropped: RustGIS keeps x and y only, so exports won't have them")
+    format!("{what} dropped: they are read in x and y only, so exports won't have them")
 }
 
 /// What an export of `layers` says when any lost Z or M values on import, or `None`: one notice,
