@@ -4586,9 +4586,64 @@ pub struct Pages {
     /// Notice carried when the server refused the service address's `sortBy` for this layer and
     /// the read continued without it.
     sort_dropped: Option<String>,
+    /// Rows already collected in the address's `sortBy` order when a later request is refused for
+    /// that sort, kept until the unsorted replacement holds at least as many rows.
+    sort_fallback: Option<SortFallback>,
     /// How an ArcGIS layer's description says it is drawn (its `drawingInfo`, an object), or what
     /// says why it couldn't be read, until taken ([`Pages::take_drawing_info`]).
     drawing_info: Option<Result<serde_json::Value, String>>,
+}
+
+/// Collected rows kept aside when a WFS address's `sortBy` is refused part way through a read.
+#[derive(Debug)]
+struct SortFallback {
+    url: String,
+    doc: serde_json::Value,
+    features: Vec<Box<RawValue>>,
+    decoded: Option<(crate::Dataset, crate::ReadReport, crate::esripbf::Losses)>,
+    placed_as: Option<PlacedAs>,
+    duplicates: usize,
+    matched: Option<u64>,
+}
+
+impl SortFallback {
+    fn count(&self) -> usize {
+        self.features.len() + self.decoded.as_ref().map_or(0, |(ds, ..)| ds.features.len())
+    }
+
+    fn into_step(self, detail: String) -> Step {
+        let count = self.count();
+        let prefix = match self.matched {
+            Some(matched) => format!("{count} of {matched} WFS features read: "),
+            None => format!("{count} WFS features read: "),
+        };
+        let note = crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedFeature,
+            format!(
+                "{prefix}the address's sortBy was refused part way and the unsorted read couldn't be completed{detail}; the rows read before the refusal are kept"
+            ),
+        );
+        Pages {
+            url: self.url,
+            doc: self.doc,
+            features: self.features,
+            max: usize::MAX,
+            seen: std::collections::HashSet::new(),
+            next: String::new(),
+            from: String::new(),
+            phase: Phase::WfsHits { received: 0, duplicates: self.duplicates, ids: None },
+            decoded: self.decoded,
+            placed_as: self.placed_as,
+            decoded_bytes: 0,
+            decoded_budget: 0,
+            pbf_failed: None,
+            paging_failed: None,
+            sort_dropped: None,
+            sort_fallback: None,
+            drawing_info: None,
+        }
+        .finish(Some(note))
+    }
 }
 
 /// What the answer being fetched is.
@@ -4696,7 +4751,7 @@ fn split_page(bytes: &[u8]) -> Result<Option<(serde_json::Value, Vec<Box<RawValu
 
 /// Most linked pages (`Phase::Linked`) followed in one read, even if each page returns few items.
 const MAX_LINKED_PAGES: usize = 10_000;
-/// Most consecutive empty linked pages followed before stopping an endless chain of empty `next` links.
+/// Most consecutive linked pages without a new feature followed before stopping an endless chain of `next` links.
 const MAX_EMPTY_LINKED_PAGES: usize = 50;
 
 /// Most arrays and objects a page may nest, as reading it into values allows (serde_json's limit).
@@ -4802,6 +4857,7 @@ fn start(url: &str, max: usize, pbf: bool) -> Step {
         pbf_failed: None,
         paging_failed: None,
         sort_dropped: None,
+        sort_fallback: None,
         // A query asking for a window of its own skips the description that says how it is drawn.
         drawing_info: (is_arcgis_query(url) && !paged).then(|| Err(WINDOW_DRAWING.to_string())),
     }))
@@ -4834,7 +4890,7 @@ fn read_first(url: &str, first: Vec<u8>, max: usize, paging: Option<ArcgisPaging
             Phase::Linked {
                 total: doc.get("totalFeatures").and_then(serde_json::Value::as_u64),
                 pages: 1,
-                empty_streak: usize::from(received == 0),
+                empty_streak: usize::from(features.is_empty()),
                 received,
                 duplicates,
                 ids,
@@ -4876,6 +4932,7 @@ fn read_first(url: &str, first: Vec<u8>, max: usize, paging: Option<ArcgisPaging
         pbf_failed: None,
         paging_failed: None,
         sort_dropped: None,
+        sort_fallback: None,
         drawing_info: None,
     };
     pages.advance()
@@ -4937,6 +4994,7 @@ impl Pages {
     pub fn land(mut self, answer: Result<Vec<u8>, String>) -> Step {
         let paging = self.paging_failed.take();
         let sort_dropped = self.sort_dropped.take();
+        let sort_fallback = self.sort_fallback.take();
         let step = match self.pbf_failed.take() {
             None => self.land_page(answer),
             Some(why) => match self.land_page(answer) {
@@ -4950,24 +5008,54 @@ impl Pages {
                 step => step,
             },
         };
-        let step = if let Some(why) = sort_dropped {
-            let join = |note: Option<crate::loss::Note>| {
-                Some(match note {
-                    Some(note) => note.map_text(|t| format!("{why}; {t}")),
-                    None => crate::loss::Note::plain(why.clone()),
-                })
-            };
-            match step {
-                Step::Fetch(mut pages) => {
-                    pages.sort_dropped.get_or_insert(why);
-                    Step::Fetch(pages)
+        let join_sort_dropped = |why: Option<String>, note: Option<crate::loss::Note>| match (why, note) {
+            (Some(why), Some(note)) => Some(note.map_text(|t| format!("{why}; {t}"))),
+            (Some(why), None) => Some(crate::loss::Note::plain(why)),
+            (None, note) => note,
+        };
+        let is_incomplete = |note: &crate::loss::Note| note.loss.is_some() || note.text.contains("incomplete");
+        let step = match (step, sort_fallback) {
+            (Step::Fetch(mut pages), Some(fallback)) => {
+                if pages.read() < fallback.count() {
+                    pages.sort_fallback = Some(fallback);
                 }
-                Step::Done(bytes, note) => Step::Done(bytes, join(note)),
-                Step::Decoded(ds, report, note) => Step::Decoded(ds, report, join(note)),
-                Step::Failed(e) => Step::Failed(format!("{e} ({why})")),
+                if let Some(why) = sort_dropped {
+                    pages.sort_dropped.get_or_insert(why);
+                }
+                Step::Fetch(pages)
             }
-        } else {
-            step
+            (Step::Failed(e), Some(fallback)) => fallback.into_step(page_error_detail(&e)),
+            (Step::Done(bytes, note), Some(fallback)) => match split_page(&bytes).ok().flatten().map(|(_, features)| features.len()) {
+                None => fallback.into_step(" (page isn't a feature collection)".into()),
+                Some(n) if n < fallback.count() && note.as_ref().is_some_and(is_incomplete) => {
+                    let detail = note.map_or_else(String::new, |n| format!(" ({})", n.text));
+                    fallback.into_step(detail)
+                }
+                Some(_) => Step::Done(bytes, join_sort_dropped(sort_dropped, note)),
+            },
+            (Step::Decoded(ds, report, note), Some(fallback)) => {
+                if ds.features.len() < fallback.count() && note.as_ref().is_some_and(is_incomplete) {
+                    let detail = note.map_or_else(String::new, |n| format!(" ({})", n.text));
+                    fallback.into_step(detail)
+                } else {
+                    Step::Decoded(ds, report, join_sort_dropped(sort_dropped, note))
+                }
+            }
+            (step, None) => {
+                if let Some(why) = sort_dropped {
+                    match step {
+                        Step::Fetch(mut pages) => {
+                            pages.sort_dropped.get_or_insert(why);
+                            Step::Fetch(pages)
+                        }
+                        Step::Done(bytes, note) => Step::Done(bytes, join_sort_dropped(Some(why), note)),
+                        Step::Decoded(ds, report, note) => Step::Decoded(ds, report, join_sort_dropped(Some(why), note)),
+                        Step::Failed(e) => Step::Failed(format!("{e} ({why})")),
+                    }
+                } else {
+                    step
+                }
+            }
         };
         let Some(why) = paging else { return step };
         // Preserve any loss code from the fallback read's terminal outcome, while keeping a
@@ -5012,15 +5100,27 @@ impl Pages {
             && query_value(&self.next, "SORTBY").is_some()
             && wfs_sort_refused(&answer, sort_by)
         {
+            if self.read() > 0 {
+                let (duplicates, matched) = match &self.phase {
+                    Phase::WfsOffsets { duplicates, matched, .. } => (*duplicates, Some(*matched)),
+                    Phase::Linked { duplicates, total, .. } => (*duplicates, *total),
+                    Phase::WfsHits { duplicates, .. } => (*duplicates, None),
+                    _ => (0, None),
+                };
+                self.sort_fallback = Some(SortFallback {
+                    url: self.url.clone(),
+                    doc: std::mem::take(&mut self.doc),
+                    features: std::mem::take(&mut self.features),
+                    decoded: self.decoded.take(),
+                    placed_as: self.placed_as.take(),
+                    duplicates,
+                    matched,
+                });
+            }
             self.url = without_query_param(&self.url, "SORTBY");
-            self.features.clear();
-            self.doc = serde_json::Value::Null;
             self.seen.clear();
-            self.next = self.url.clone();
-            self.from = self.url.clone();
-            self.phase = Phase::First { paging: None };
             self.sort_dropped = Some("the address's sortBy wasn't applied to this layer".to_string());
-            return Step::Fetch(Box::new(self));
+            return self.ask_as_it_is(None);
         }
         if matches!(self.phase, Phase::WfsHits { .. }) {
             let matched = match answer {
@@ -5063,7 +5163,8 @@ impl Pages {
                     format!("the WFS sent no features of its {matched}; the rest aren't read"),
                 ));
             }
-            let unidentified = self.features.iter().filter_map(|f| unidentified_hash(f)).collect();
+            let unidentified: std::collections::HashSet<u64> = self.features.iter().filter_map(|f| unidentified_hash(f)).collect();
+            let overlap = dup_count > 0 && !unidentified.is_empty();
             let size = offset.min(self.max).max(1);
             if (offset as u64) >= matched {
                 self.phase = Phase::WfsOffsets {
@@ -5072,7 +5173,7 @@ impl Pages {
                     size,
                     ids,
                     unidentified,
-                    overlap: false,
+                    overlap,
                     duplicates: dup_count,
                     order: WfsOrder::Original,
                 };
@@ -5101,7 +5202,7 @@ impl Pages {
                 size,
                 ids,
                 unidentified,
-                overlap: false,
+                overlap,
                 duplicates: dup_count,
                 order: WfsOrder::FirstOffset,
             };
@@ -5352,8 +5453,6 @@ impl Pages {
                         return self.finish_at_max();
                     }
                     if self.features.len() as u64 == *matched {
-                        // First-pass repeated ids are resolved now that every row is held.
-                        *duplicates = 0;
                         if *overlap {
                             return self.stop(crate::loss::Note::plain(
                                 "possible overlap in rows without ids; all returned rows are kept and the read may be incomplete",
@@ -5421,6 +5520,7 @@ impl Pages {
                     self.doc = std::mem::take(&mut page);
                     *ids = replacement_ids;
                     unidentified.clear();
+                    *overlap = false;
                     *offset = 0;
                     *duplicates = 0;
                 } else {
@@ -5513,14 +5613,14 @@ impl Pages {
                 *pages += 1;
                 let returned = more.len();
                 *received = received.saturating_add(returned);
-                if returned == 0 {
-                    *empty_streak += 1;
-                } else {
-                    *empty_streak = 0;
-                }
                 if let Some(seen_ids) = ids {
                     more.retain(|f| feature_id(f).is_none_or(|id| seen_ids.insert(id)));
                     *duplicates = duplicates.saturating_add(returned.saturating_sub(more.len()));
+                }
+                if more.is_empty() {
+                    *empty_streak += 1;
+                } else {
+                    *empty_streak = 0;
                 }
                 let next = next_page(&self.next, &page).map(|n| carry_wfs_sort(&self.url, n));
                 if next.is_some() {
@@ -5528,7 +5628,7 @@ impl Pages {
                         linked_stop = Some(crate::loss::Note::loss(
                             crate::loss::LossCode::DroppedFeature,
                             format!(
-                                "the server sent {MAX_EMPTY_LINKED_PAGES} empty pages in a row while still giving a next link; the rest aren't read"
+                                "the server sent {MAX_EMPTY_LINKED_PAGES} pages in a row without a new feature while still giving a next link; the rest aren't read"
                             ),
                         ));
                     } else if *pages >= MAX_LINKED_PAGES {
@@ -9009,7 +9109,7 @@ mod tests {
         </xsd:schema>"#;
         let first = br#"{"features":[{"id":"roads.1","properties":{"label":"same"}},{"id":"roads.2","properties":{"label":"same"}}]}"#;
         let mut saw_describe = false;
-        let (bytes, note) = join_pages(url, first.to_vec(), 100, |next| {
+        let (bytes, note) = join_pages_note(url, first.to_vec(), 100, |next| {
             match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "SORTBY")) {
                 (Some("DescribeFeatureType"), None, None) => {
                     saw_describe = true;
@@ -9034,10 +9134,12 @@ mod tests {
         let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["roads.1", "roads.2", "roads.3", "roads.4"]);
-        assert_eq!(note, None);
+        let note = note.unwrap();
+        assert_eq!(note.loss, None, "{note:?}");
+        assert_eq!(note.text, "1 repeated service-id rows ignored");
 
         // Ends immediately as soon as held rows reach matched (doesn't fetch later pages).
-        let (bytes, note) = join_pages(url, first.to_vec(), 100, |next| {
+        let (bytes, note) = join_pages_note(url, first.to_vec(), 100, |next| {
             match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "SORTBY")) {
                 (Some("DescribeFeatureType"), None, None) => Ok(schema.to_vec()),
                 (_, None, None) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
@@ -9049,7 +9151,9 @@ mod tests {
         let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["roads.1", "roads.2", "roads.3", "roads.4"]);
-        assert_eq!(note, None);
+        let note = note.unwrap();
+        assert_eq!(note.loss, None, "{note:?}");
+        assert_eq!(note.text, "1 repeated service-id rows ignored");
 
         // Respects max during the second pass.
         let (bytes, note) = join_pages(url, first.to_vec(), 4, |next| {
@@ -9421,7 +9525,7 @@ mod tests {
         });
         assert_eq!(chosen.as_deref(), Some("updated"));
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["features"].as_array().unwrap().len(), 4);
-        assert_eq!(note, None);
+        assert_eq!(note.as_deref(), Some("1 repeated service-id rows ignored"));
     }
 
     /// Two feature types behind one service address with `sortBy`, one lacking the property:
@@ -9534,6 +9638,156 @@ mod tests {
         let note = note.unwrap();
         assert_eq!(note.loss, None, "{note:?}");
         assert!(note.text.contains("sort") && note.text.contains("wasn't applied"), "{note:?}");
+    }
+
+    /// When a WFS address's `sortBy` is refused after earlier sorted rows were collected, those
+    /// rows are kept as a fallback if the unsorted replacement fails or ends incomplete with fewer
+    /// rows, and dropped once the unsorted read catches up or completes cleanly.
+    #[test]
+    fn wfs_late_sortby_refusal_keeps_collected_rows_as_fallback() {
+        let url = "https://x.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads&COUNT=50000&sortBy=road_id";
+
+        // Page 1 ok, page 2 refuses the sort, unsorted first page fails -> page 1's rows and note.
+        let (bytes, note) =
+            super::join_pages(url, 100, |u| match (query_value(u, "RESULTTYPE"), query_value(u, "STARTINDEX"), query_value(u, "SORTBY")) {
+                (None, None, Some("road_id")) => Ok(br#"{"features":[{"id":"roads.9"},{"id":"roads.8"}]}"#.to_vec()),
+                (Some("hits"), _, Some("road_id")) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
+                (None, Some("2"), Some("road_id")) => Err("http status: 400".into()),
+                (None, None, None) => Err("http status: 500: https://x.org/secret-path?token=xyz".into()),
+                _ => panic!("unexpected request: {u}"),
+            })
+            .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["roads.9", "roads.8"]);
+        let note = note.unwrap();
+        assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedFeature), "{note:?}");
+        assert!(
+            note.text.contains("2 of 4 WFS features read")
+                && note.text.contains("sortBy was refused part way")
+                && note.text.contains("unsorted read couldn't be completed")
+                && note.text.contains("HTTP 500")
+                && !note.text.contains("secret-path")
+                && !note.text.contains("xyz"),
+            "{note:?}"
+        );
+
+        // Page 1 ok (2 rows), page 2 refuses sort, unsorted read ends incomplete with 1 row ->
+        // fallback's 2 rows are returned without mixing the two orders.
+        let (bytes, note) =
+            super::join_pages(url, 100, |u| match (query_value(u, "RESULTTYPE"), query_value(u, "STARTINDEX"), query_value(u, "SORTBY")) {
+                (None, None, Some("road_id")) => Ok(br#"{"features":[{"id":"roads.9"},{"id":"roads.8"}]}"#.to_vec()),
+                (Some("hits"), _, Some("road_id")) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
+                (None, Some("2"), Some("road_id")) => Err("http status: 400".into()),
+                (None, None, None) => Ok(br#"{"features":[{"id":"roads.1"}]}"#.to_vec()),
+                (Some("hits"), _, None) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
+                (None, Some("1"), None) => Err("http status: 500".into()),
+                _ => panic!("unexpected request: {u}"),
+            })
+            .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["roads.9", "roads.8"]);
+        let note = note.unwrap();
+        assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedFeature), "{note:?}");
+        assert!(note.text.contains("sortBy was refused part way") && note.text.contains("unsorted read couldn't be completed"), "{note:?}");
+
+        // Page 1 ok, page 2 refuses sort, unsorted read completes -> unsorted rows, no incomplete note.
+        let (bytes, note) =
+            super::join_pages(url, 100, |u| match (query_value(u, "RESULTTYPE"), query_value(u, "STARTINDEX"), query_value(u, "SORTBY")) {
+                (None, None, Some("road_id")) => Ok(br#"{"features":[{"id":"roads.9"},{"id":"roads.8"}]}"#.to_vec()),
+                (Some("hits"), _, Some("road_id")) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
+                (None, Some("2"), Some("road_id")) => Err("http status: 400".into()),
+                (None, None, None) => Ok(br#"{"features":[{"id":"roads.1"},{"id":"roads.2"}]}"#.to_vec()),
+                (Some("hits"), _, None) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
+                (None, Some("2"), None) => Ok(br#"{"features":[{"id":"roads.3"},{"id":"roads.4"}]}"#.to_vec()),
+                _ => panic!("unexpected request: {u}"),
+            })
+            .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["roads.1", "roads.2", "roads.3", "roads.4"]);
+        let note = note.unwrap();
+        assert_eq!(note.loss, None, "{note:?}");
+        assert!(
+            note.text.contains("sortBy wasn't applied")
+                && !note.text.contains("couldn't be completed")
+                && !note.text.contains("incomplete"),
+            "{note:?}"
+        );
+
+        // Refusal on page 1 (nothing collected yet) + failed unsorted page 1 still returns Err.
+        let err = super::join_pages(url, 100, |u| match query_value(u, "SORTBY") {
+            Some("road_id") => Err("http status: 400".into()),
+            None => Err("http status: 500".into()),
+            other => panic!("unexpected sortBy: {other:?}"),
+        })
+        .unwrap_err();
+        assert!(err.contains("500") && err.contains("sortBy wasn't applied"), "{err}");
+    }
+
+    /// Repeated service ids on the hits path while id-less rows are held carry id-less overlap
+    /// uncertainty into the ordered pass, whether the second pass starts immediately or after offsets.
+    #[test]
+    fn wfs_hits_overlap_carries_idless_uncertainty_into_ordered_pass() {
+        let url = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads&COUNT=50000";
+        let schema = br#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+            <xsd:complexType name="roadsType"><xsd:sequence>
+                <xsd:element name="label" type="xsd:string" minOccurs="0"/>
+            </xsd:sequence></xsd:complexType>
+            <xsd:element name="roads" type="roadsType"/>
+        </xsd:schema>"#;
+
+        // Hits path with offset >= matched: dup_count > 0 and an id-less row held -> second pass
+        // starts immediately and completion keeps the possible-overlap note plus the repeat count.
+        let first_at_matched = br#"{"features":[{"id":"roads.1"},{"id":"roads.1"},{"id":"roads.2"},{"properties":{"label":"a"}}]}"#;
+        let (bytes, note) = join_pages_note(url, first_at_matched.to_vec(), 100, |next| {
+            match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "SORTBY")) {
+                (Some("DescribeFeatureType"), None, None) => Ok(schema.to_vec()),
+                (_, None, None) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
+                (_, Some("0"), Some("label")) => Ok(br#"{"features":[{"id":"roads.3","properties":{"label":"b"}}]}"#.to_vec()),
+                _ => panic!("unexpected request: {next}"),
+            }
+        });
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["features"].as_array().unwrap().len(), 4);
+        let note = note.unwrap();
+        assert_eq!(note.loss, None, "{note:?}");
+        assert!(
+            note.text.contains("possible overlap in rows without ids") && note.text.contains("1 repeated service-id rows ignored"),
+            "{note:?}"
+        );
+
+        // Hits path with offset < matched (the second WfsOffsets start): dup_count > 0 and an
+        // id-less row held before offset paging starts, then second pass completes.
+        let first_below_matched = br#"{"features":[{"id":"roads.1"},{"id":"roads.1"},{"properties":{"label":"a"}}]}"#;
+        let (bytes, note) = join_pages_note(url, first_below_matched.to_vec(), 100, |next| {
+            match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "SORTBY")) {
+                (Some("DescribeFeatureType"), None, None) => Ok(schema.to_vec()),
+                (_, None, None) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
+                (_, Some("3"), None) => Ok(br#"{"features":[{"id":"roads.2"}]}"#.to_vec()),
+                (_, Some("0"), Some("label")) => Ok(br#"{"features":[{"id":"roads.3","properties":{"label":"b"}}]}"#.to_vec()),
+                _ => panic!("unexpected request: {next}"),
+            }
+        });
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["features"].as_array().unwrap().len(), 4);
+        let note = note.unwrap();
+        assert_eq!(note.loss, None, "{note:?}");
+        assert!(
+            note.text.contains("possible overlap in rows without ids") && note.text.contains("1 repeated service-id rows ignored"),
+            "{note:?}"
+        );
+
+        // Clean case: id-less rows without any repeated ids produce no overlap note.
+        let first_clean = br#"{"features":[{"id":"roads.1"},{"properties":{"label":"a"}}]}"#;
+        let (bytes, note) = join_pages_note(url, first_clean.to_vec(), 100, |next| {
+            if query_value(next, "RESULTTYPE") == Some("hits") {
+                Ok(br#"<FeatureCollection numberMatched="3"/>"#.to_vec())
+            } else {
+                Ok(br#"{"features":[{"id":"roads.2"}]}"#.to_vec())
+            }
+        });
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["features"].as_array().unwrap().len(), 3);
+        assert_eq!(note, None);
     }
 
     /// KVP GetFeature `next` links keep the first request's `sortBy`; opaque links stay unchanged
@@ -10096,6 +10350,7 @@ mod tests {
             pbf_failed: None,
             paging_failed: None,
             sort_dropped: None,
+            sort_fallback: None,
             drawing_info: None,
         };
         // A page in another coordinate system, or of another geometry type, isn't joined; one
@@ -12533,6 +12788,57 @@ mod tests {
             Ok(empty(calls + 1))
         });
         assert!(calls <= MAX_EMPTY_LINKED_PAGES, "expected cutoff after consecutive empty pages, got {calls} fetches");
-        assert!(note.is_some_and(|n| n.contains("empty pages")), "missing empty-page stop notice");
+        assert!(
+            note.is_some_and(|n| n.contains("pages in a row without a new feature")),
+            "missing stop notice for pages without a new feature"
+        );
+    }
+
+    /// Linked pages carrying only already-seen service ids count towards `MAX_EMPTY_LINKED_PAGES`
+    /// instead of running up to `MAX_LINKED_PAGES`.
+    #[test]
+    fn wfs_linked_pages_stop_on_endless_duplicate_only_next_chain() {
+        let url = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads&sortBy=id";
+        let page = |id: &str, next_page: Option<usize>| {
+            let mut body = serde_json::json!({"type": "FeatureCollection", "features": [{"id": id}]});
+            if let Some(p) = next_page {
+                body["links"] = serde_json::json!([{
+                    "rel": "next",
+                    "type": "application/geo+json",
+                    "href": format!("?service=wfs&version=2.0.0&request=getfeature&typenames=roads&page={p}")
+                }]);
+            }
+            body.to_string().into_bytes()
+        };
+
+        let mut calls = 0usize;
+        let (bytes, note) = join_pages_note(url, page("roads.1", Some(2)), 100, |_u| {
+            calls += 1;
+            assert!(calls <= MAX_EMPTY_LINKED_PAGES * 2, "linked paging did not stop on endless duplicate-only next links");
+            Ok(page("roads.1", Some(calls + 2)))
+        });
+        assert_eq!(calls, MAX_EMPTY_LINKED_PAGES);
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["roads.1"]);
+        let note = note.unwrap();
+        assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedFeature), "{note:?}");
+        assert!(note.text.contains("pages in a row without a new feature") && note.text.contains("repeated service-id"), "{note:?}");
+
+        // Clean case: a few duplicate-only pages followed by a new feature reset the streak and finish.
+        let mut step = 0usize;
+        let (bytes, note) = join_pages_note(url, page("roads.1", Some(2)), 100, |u| {
+            if query_value(u, "RESULTTYPE") == Some("hits") {
+                return Ok(br#"<FeatureCollection numberMatched="2"/>"#.to_vec());
+            }
+            step += 1;
+            if step <= 2 { Ok(page("roads.1", Some(step + 2))) } else { Ok(page("roads.2", None)) }
+        });
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["roads.1", "roads.2"]);
+        let note = note.unwrap();
+        assert_eq!(note.loss, None, "{note:?}");
+        assert_eq!(note.text, "2 repeated service-id rows ignored");
     }
 }
