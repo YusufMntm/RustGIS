@@ -1332,17 +1332,20 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     // A shape held while the map isn't shown never sees its release: it is let go.
     if app.mb.shown() {
         app.map.cancel_graphic_drags();
+        refresh_lock_motion(app, ui.ctx(), false, false);
         crate::modeldesigner::show(app, ui);
         return;
     }
     // A layout in a window of its own leaves the view to the map.
     if app.session.active_layout.is_some() && !crate::layoutview::detached(app) {
         app.map.cancel_graphic_drags();
+        refresh_lock_motion(app, ui.ctx(), false, false);
         crate::layoutview::show(app, ui);
         return;
     }
     if app.ws.catalog_view {
         app.map.cancel_graphic_drags();
+        refresh_lock_motion(app, ui.ctx(), false, false);
         egui::Frame::NONE.inner_margin(egui::Margin::same(16)).show(ui, |ui| crate::workspacepanes::catalog_view(app, ui, &t));
         return;
     }
@@ -1581,6 +1584,7 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let resp = ui.allocate_rect(rect, Sense::click_and_drag());
     let (w, h) = (rect.width() as f64, rect.height() as f64);
     if w < 4.0 || h < 4.0 {
+        refresh_lock_motion(app, ui.ctx(), false, false);
         return;
     }
     app.session.view_size = (w, h);
@@ -1644,12 +1648,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     // does a frame of a project just opened whose rows are still on their way.
     let active = app.session.project.active_map;
     let waiting = lock_waits_for_rows(app, ui.ctx(), active, &turned_view, time);
-    let was_moving = app.map.lock_moving;
-    app.map.lock_moving = moving || app.ws.playing.is_some();
-    app.map.lock_deferred = app.map.lock_moving || waiting;
-    if was_moving && !app.map.lock_moving && app.map.split_lock_owed {
-        ui.ctx().request_repaint();
-    }
+    refresh_lock_motion(app, ui.ctx(), moving, waiting);
     // The GPU backend draws effect-free flat maps, turned and tilted ones too unless they need
     // pictures drawn on the CPU (tiles, rasters…). Vector scenes re-project in the vertex
     // shader; image scenes shift and scale as cached pictures while navigating.
@@ -2696,6 +2695,15 @@ fn show_gpu_frame(
     };
     app.map.live_rev = bufs.tiles_live.then_some(key.rev);
     app.map.gpu_frame = Some(std::sync::Arc::new(bufs));
+    apply_gpu_frame(app, scene, view, key, time);
+    true
+}
+
+/// Installs the labels, credits and key of a GPU frame once its buffers are ready, clearing any
+/// CPU [`MapView::lock_candidate`] from the frame it replaced (#5115).
+fn apply_gpu_frame(app: &mut RustGisApp, scene: rustgis_engine::render::gpu_scene::GpuScene, view: &View, key: Key, time: f64) {
+    let cam = view.camera;
+    app.map.lock_candidate = None;
     app.map.labels = scene.labels;
     app.map.labels.splice(0..0, scene.unplaced);
     app.map.label_lonlat.clear();
@@ -2715,7 +2723,6 @@ fn show_gpu_frame(
     app.map.tex_camera = cam;
     app.map.tex_size = (view.width, view.height);
     app.map.key = Some(key);
-    true
 }
 
 /// Shows a frame the CPU drew for `view` (of a `w × h` map view) as the map's texture, with its
@@ -6866,6 +6873,17 @@ fn owe_lock(app: &mut RustGisApp, ctx: &egui::Context) {
     }
 }
 
+/// Updates [`MapView::lock_moving`] and [`MapView::lock_deferred`], waking a split map that
+/// deferred its lock while the main map moved once motion stops (#5115).
+fn refresh_lock_motion(app: &mut RustGisApp, ctx: &egui::Context, moving: bool, waiting: bool) {
+    let was_moving = app.map.lock_moving;
+    app.map.lock_moving = moving || app.ws.playing.is_some();
+    app.map.lock_deferred = app.map.lock_moving || waiting;
+    if was_moving && !app.map.lock_moving && app.map.split_lock_owed {
+        ctx.request_repaint();
+    }
+}
+
 /// Whether map `index`, locked as its project opened, still holds the lock back: for at most
 /// [`LOCK_OPEN_WAIT_S`] from its first frame, while rows of a labelled layer drawn are on their way
 /// and none of their reads has failed (#5115). Lock pressed by hand doesn't wait.
@@ -6883,7 +6901,7 @@ fn lock_waits_for_rows(app: &mut RustGisApp, ctx: &egui::Context, index: usize, 
         rustgis_engine::render::sync_view(map, view);
         let mut pending = false;
         let mut failed = false;
-        for (_, source) in labelled_sources(map, &view.camera) {
+        for (_, source) in rustgis_engine::cmd::labels::labelled_sources(map, &view.camera) {
             pending |= source.is_pending();
             failed |= source.error.is_some() || source.has_failed_window();
         }
@@ -6928,19 +6946,6 @@ fn lock_pressed_view(app: &mut RustGisApp, key: Key) {
     say_locked_loading_labels_for(&mut app.session, active, &pressed.camera);
 }
 
-/// The streamed layers of `map` with labels drawn at `camera`'s scale that read the view's rows.
-fn labelled_sources<'a>(
-    map: &'a rustgis_engine::map::Map,
-    camera: &Camera,
-) -> impl Iterator<Item = (&'a rustgis_engine::map::Layer, &'a rustgis_engine::map::source::SourceLayer)> {
-    let scale = map.ground_res_at(camera) / rustgis_engine::geom::PIXEL_M;
-    map.layers
-        .iter()
-        .filter(move |l| map.draws_at(l, scale))
-        .filter(|l| l.labels.enabled && (l.labels.default.visible || l.labels.classes.iter().any(|c| c.visible)))
-        .filter_map(|l| l.source.as_ref().filter(|s| s.chunk_source().is_none()).map(|s| (l, s)))
-}
-
 /// Takes the label lock a worker's copy of the map (`drawn`, the frame keyed `key`, drawn at
 /// `camera`) took (#4607: the first frame drawn while labels are locked takes it), once that frame
 /// is shown: only a frame shown, so the places locked are those the user sees, as when the frame
@@ -6974,13 +6979,13 @@ fn take_lock(app: &mut RustGisApp, key: Key, drawn: &rustgis_engine::map::Map, c
 /// layer drawn at `camera`'s scale lacks rows: on their way, a failed read or left out of a sample
 /// (#4607, #5115).
 fn say_locked_loading_labels(session: &mut rustgis_engine::Session, drawn: &rustgis_engine::map::Map, camera: &Camera) {
-    say_locked_loading(session, &labels_still_loading(drawn, camera));
+    say_locked_loading(session, &rustgis_engine::cmd::labels::labels_still_loading(drawn, camera));
 }
 
 /// [`say_locked_loading_labels`] for a live map in `session.project.maps`.
 fn say_locked_loading_labels_for(session: &mut rustgis_engine::Session, map_index: usize, camera: &Camera) {
     let Some(map) = session.project.maps.get(map_index) else { return };
-    let loading = labels_still_loading(map, camera);
+    let loading = rustgis_engine::cmd::labels::labels_still_loading(map, camera);
     say_locked_loading(session, &loading);
 }
 
@@ -7047,19 +7052,6 @@ fn say_locked_tile_labels_for(app: &mut RustGisApp, map_index: usize, frame: Loc
         &[("count", &new.len().to_string()), ("layers", &names)],
     );
     app.session.say(Note::loss(LossCode::DroppedLockedTileLabel, text));
-}
-
-/// The labelled layers of `drawn`, drawn at `camera`'s scale, that lacked rows: the rows read for
-/// the view still on their way, their read failed, or a sample of the view. A lock taken from it has
-/// no label for the rows they bring later. (A layer drawn from its whole file is never a sample
-/// while its labels are drawn.) Judged on the copy as it was drawn, not the live map, which may
-/// have moved on.
-/// (A label class's own range isn't judged: at worst the notice names a layer that lost none.)
-fn labels_still_loading(drawn: &rustgis_engine::map::Map, camera: &Camera) -> Vec<String> {
-    labelled_sources(drawn, camera)
-        .filter(|(_, s)| s.is_pending() || s.error.is_some() || s.has_failed_window() || s.sampled().is_some())
-        .map(|(l, _)| l.name.clone())
-        .collect()
 }
 
 /// Whether the view's read of a layer drawn from its whole file failed, for its next draw to clear
@@ -11600,6 +11592,142 @@ mod tests {
         }
     }
 
+    /// #5115: when the main map is hidden behind Catalog, Model Designer or a layout, `show` still
+    /// refreshes `lock_moving` and `lock_deferred` from `app.ws.playing`, waking a linked flat
+    /// split map so it takes its owed lock.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hidden_main_map_refreshes_lock_motion_for_split_map() {
+        let mut app = RustGisApp::with_sample();
+        app.map.gpu_enabled = false;
+        app.map.inline_frames = true;
+        let main_idx = app.session.project.active_map;
+        app.run("map.new", json!({"name": "Split"})).expect("split map");
+        let split_idx = app.session.project.active_map;
+        let mut cities = app.session.project.maps[main_idx].layer_by_name("Cities").expect("Cities").clone();
+        cities.labels.enabled = true;
+        app.session.project.maps[split_idx].layers.push(cities);
+        app.session.project.maps[split_idx].label_display.locked = true;
+        app.session.project.active_map = main_idx;
+        app.session.project.link_views = true;
+
+        let ctx = egui::Context::default();
+        let draw_split = |app: &mut RustGisApp, time: f64| {
+            let input = egui::RawInput { time: Some(time), max_texture_side: Some(4096), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                split_view(app, ui, split_idx, Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)), &Tokens::light());
+            });
+            output.textures_delta.clear();
+        };
+
+        // Main map was moving: linked flat split map defers its lock and owes one.
+        app.map.lock_moving = true;
+        app.map.lock_deferred = true;
+        draw_split(&mut app, 1.0);
+        assert!(app.session.project.maps[split_idx].label_lock.is_none(), "split map deferred while main map moving");
+        assert!(app.map.split_lock_owed, "split map owes a lock");
+
+        // Open Catalog view and draw `show`: motion clears and a repaint is requested for the split map.
+        app.ws.catalog_view = true;
+        let input = egui::RawInput { time: Some(2.0), max_texture_side: Some(4096), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| show(&mut app, ui));
+        output.textures_delta.clear();
+        assert!(!app.map.lock_moving, "Catalog view cleared stale lock_moving");
+        assert!(!app.map.lock_deferred, "Catalog view cleared stale lock_deferred");
+        assert!(
+            output.viewport_output.values().any(|v| v.repaint_delay.is_zero()),
+            "repaint requested when stale motion stopped with split_lock_owed"
+        );
+
+        // Next split draw takes its owed lock.
+        draw_split(&mut app, 2.1);
+        assert!(app.session.project.maps[split_idx].label_lock.is_some(), "split map took its owed lock");
+        assert!(!app.map.split_lock_owed, "owed flag cleared");
+
+        // While animation playback is active, Catalog view still keeps lock_moving/lock_deferred true.
+        app.session.project.maps[split_idx].label_lock = None;
+        app.map.split = None;
+        app.map.lock_moving = false;
+        app.map.lock_deferred = false;
+        app.ws.playing = Some((0.0, 0));
+        let input = egui::RawInput { time: Some(3.0), max_texture_side: Some(4096), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| show(&mut app, ui));
+        output.textures_delta.clear();
+        assert!(app.map.lock_moving, "playing keeps lock_moving true");
+        assert!(app.map.lock_deferred, "playing keeps lock_deferred true");
+        draw_split(&mut app, 3.1);
+        assert!(app.session.project.maps[split_idx].label_lock.is_none(), "split map stays deferred while playing");
+
+        // Docked layout and Model Designer early returns clear stale motion too.
+        app.ws.playing = None;
+        app.ws.catalog_view = false;
+        app.run("layout.new", json!({})).expect("layout");
+        app.map.lock_moving = true;
+        app.map.lock_deferred = true;
+        let input = egui::RawInput { time: Some(4.0), max_texture_side: Some(4096), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| show(&mut app, ui));
+        output.textures_delta.clear();
+        assert!(!app.map.lock_moving && !app.map.lock_deferred, "docked layout cleared stale motion");
+
+        app.mb.open = true;
+        app.mb.active = true;
+        app.map.lock_moving = true;
+        app.map.lock_deferred = true;
+        let input = egui::RawInput { time: Some(5.0), max_texture_side: Some(4096), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| show(&mut app, ui));
+        output.textures_delta.clear();
+        assert!(!app.map.lock_moving && !app.map.lock_deferred, "Model Designer cleared stale motion");
+    }
+
+    /// #5115: showing a GPU frame clears any CPU `lock_candidate` from the frame it replaced,
+    /// while a declined GPU frame (`show_gpu_frame` returning false) leaves it intact.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gpu_frame_clears_cpu_lock_candidate() {
+        let _turn = crate::fetching::turn();
+        let (mut app, _state, stepper) = labelled_held_map();
+        assert!(app.map.lock_candidate.is_some(), "CPU settled frame left a lock candidate");
+        let cam = app.session.map().camera;
+        let view = View { width: 300.0, height: 200.0, pixels_per_point: 1.0, camera: cam, sky: true };
+        let key = app.map.key.expect("CPU frame key");
+
+        let gpu_scene = |app: &mut RustGisApp| {
+            let Some(rustgis_engine::render::RenderOutput::Gpu(scene)) =
+                rustgis_engine::render::render_backend(app.session.map_mut(), &view, rustgis_engine::render::Backend::Gpu)
+            else {
+                panic!("expected GPU scene for flat blank map");
+            };
+            scene
+        };
+
+        // Declined GPU frame (no render state): candidate survives.
+        app.map.gpu_enabled = true;
+        let scene = gpu_scene(&mut app);
+        assert!(!show_gpu_frame(&mut app, scene, None, &view, key, stepper.time + 0.1));
+        assert!(app.map.lock_candidate.is_some(), "declined GPU frame must keep CPU candidate");
+
+        // Shown GPU frame: candidate is cleared (falling back to `apply_gpu_frame` on headless
+        // runners without a wgpu adapter).
+        let setup = egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew::without_display_handle());
+        let instance = pollster::block_on(setup.new_instance());
+        let scene = gpu_scene(&mut app);
+        match pollster::block_on(egui_wgpu::RenderState::create(
+            &egui_wgpu::WgpuConfiguration { wgpu_setup: setup, ..Default::default() },
+            &instance,
+            None,
+            egui_wgpu::RendererOptions::PREDICTABLE,
+        )) {
+            Ok(rs) => {
+                app.set_render_state(Some(rs));
+                assert!(show_gpu_frame(&mut app, scene, None, &view, key, stepper.time + 0.2), "GPU frame shown");
+            }
+            Err(_) => {
+                apply_gpu_frame(&mut app, scene, &view, key, stepper.time + 0.2);
+            }
+        }
+        assert!(app.map.lock_candidate.is_none(), "GPU frame must clear CPU lock candidate");
+    }
+
     /// A [`held_map`] as a project saved with Lock on opens: its rows not read yet.
     #[cfg(not(target_arch = "wasm32"))]
     fn opened_locked() -> (RustGisApp, std::sync::Arc<HeldState>, Stepper, u64) {
@@ -11762,8 +11890,8 @@ mod tests {
         let source = layer.source.as_mut().expect("streamed");
         source.error = Some("the server went away".into());
         let map = app.session.map();
-        assert_eq!(labels_still_loading(map, &drawn), ["Sites"]);
-        assert_eq!(labels_still_loading(map, &zoomed_out), Vec::<String>::new(), "not drawn at that scale");
+        assert_eq!(rustgis_engine::cmd::labels::labels_still_loading(map, &drawn), ["Sites"]);
+        assert_eq!(rustgis_engine::cmd::labels::labels_still_loading(map, &zoomed_out), Vec::<String>::new(), "not drawn at that scale");
         // Nothing loading or failed: none.
         let set_error = |app: &mut RustGisApp, error: Option<&str>| {
             let layer = app.session.map_mut().layer_mut(id).expect("Sites");
@@ -11771,13 +11899,13 @@ mod tests {
         };
         set_error(&mut app, None);
         for camera in [drawn, zoomed_out] {
-            assert_eq!(labels_still_loading(app.session.map(), &camera), Vec::<String>::new());
+            assert_eq!(rustgis_engine::cmd::labels::labels_still_loading(app.session.map(), &camera), Vec::<String>::new());
         }
         // Without labels: none.
         set_error(&mut app, Some("the server went away"));
         app.run("labels.enable", json!({"layer": "Sites", "on": false})).expect("labels off");
         for camera in [drawn, zoomed_out] {
-            assert_eq!(labels_still_loading(app.session.map(), &camera), Vec::<String>::new());
+            assert_eq!(rustgis_engine::cmd::labels::labels_still_loading(app.session.map(), &camera), Vec::<String>::new());
         }
     }
 

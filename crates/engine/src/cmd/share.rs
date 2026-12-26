@@ -724,8 +724,19 @@ fn keeping_first_lock(mut wrote: Wrote, first: Option<FirstLock>, drawn: rustgis
             }
             if s.revision == first.revision
                 && let Some(live) = s.project.maps.iter_mut().find(|m| m.instance_id() == first.map && m.camera == first.camera)
+                && live.adopt_label_lock(&drawn)
             {
-                live.adopt_label_lock(&drawn);
+                let loading = super::labels::labels_still_loading(&drawn, &first.camera);
+                if !loading.is_empty() {
+                    s.say(Note::loss(
+                        LossCode::DroppedLockedLabel,
+                        format!(
+                            "Labels were locked while these layers were not fully drawn: still loading, unreadable or sampled ({}): {}. Features that appear later have no label; turn Lock off and on once they are drawn (move the view or fix the source of an unreadable one).",
+                            loading.len(),
+                            loading.join(", ")
+                        ),
+                    ));
+                }
             }
             Ok(())
         }));
