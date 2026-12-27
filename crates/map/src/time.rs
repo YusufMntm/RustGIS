@@ -271,9 +271,8 @@ pub fn rows_in(ds: &Dataset, field: &str, window: (f64, f64)) -> Vec<bool> {
 }
 
 /// Like [`rows_in`], stopping on Cancel ([`rustgis_data::progress::check`]) every
-/// [`rustgis_data::query::CHECK_ROWS`] rows.
+/// [`crate::DRAWN_CHECK_ROWS`] rows.
 pub fn rows_in_checked(ds: &Dataset, field: &str, (from, to): (f64, f64)) -> rustgis_data::Result<Vec<bool>> {
-    const CHECK_ROWS: usize = rustgis_data::query::CHECK_ROWS;
     let n = ds.features.len();
     rustgis_data::progress::check()?;
     let Some(fi) = ds.field_index(field) else { return Ok(vec![true; n]) };
@@ -281,7 +280,7 @@ pub fn rows_in_checked(ds: &Dataset, field: &str, (from, to): (f64, f64)) -> rus
     let detected = time::detect(
         (0..n).map_while(|r| {
             if r > 0
-                && r.is_multiple_of(CHECK_ROWS)
+                && r.is_multiple_of(crate::DRAWN_CHECK_ROWS)
                 && let Err(e) = rustgis_data::progress::check()
             {
                 cancelled = Some(e);
@@ -297,7 +296,7 @@ pub fn rows_in_checked(ds: &Dataset, field: &str, (from, to): (f64, f64)) -> rus
     let Some((kind, _)) = detected else { return Ok(vec![true; n]) };
     let mut rows = Vec::with_capacity(n);
     for r in 0..n {
-        if r > 0 && r.is_multiple_of(CHECK_ROWS) {
+        if r > 0 && r.is_multiple_of(crate::DRAWN_CHECK_ROWS) {
             rustgis_data::progress::check()?;
         }
         rows.push(time::instant(ds.value(r, fi), kind).is_some_and(|t| if from == to { t == from } else { t >= from && t < to }));

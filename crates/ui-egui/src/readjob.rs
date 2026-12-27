@@ -5326,4 +5326,52 @@ mod tests {
         let done = app.run("ui.taskRecord", json!({"name": "Full Task"})).unwrap();
         assert_eq!(done["recording"], false);
     }
+
+    /// Selections that prepare no worker work (unfiltered `select.all` / `select.switch`,
+    /// standalone-table `select.byAttributes`, and invalid SQL) still execute inline immediately
+    /// even while another background read is running.
+    #[test]
+    fn inline_selections_do_not_queue_behind_busy_readjob() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let cities = app.session.map().layer_by_name("Cities").unwrap().id;
+        app.session.active_layer = Some(cities);
+        let mut tbl = rustgis_engine::data::Dataset::new(
+            "stats",
+            rustgis_engine::data::GeometryType::None,
+            vec![rustgis_engine::data::Field::new("n", rustgis_engine::data::FieldType::Integer)],
+        );
+        tbl.push(None, vec![rustgis_engine::data::Value::Int(1)]);
+        app.session.project.add_table(tbl);
+
+        // Start an unrelated background read so the read queue is busy.
+        assert_eq!(
+            run(&mut app, "table.statistics", json!({"layer": "Countries", "field": "name"})).unwrap()["started"],
+            "Column Statistics"
+        );
+        assert!(app.reads.waiting.is_empty());
+
+        // Unfiltered Select All completes immediately without queueing.
+        assert_eq!(app.run("select.all", json!({})).unwrap(), Value::Null);
+        assert!(app.reads.waiting.is_empty());
+        assert!(!app.session.map().layer(cities).unwrap().selection.is_empty());
+
+        // Unfiltered Switch Selection completes immediately without queueing.
+        assert_eq!(app.run("select.switch", json!({})).unwrap(), Value::Null);
+        assert!(app.reads.waiting.is_empty());
+        assert!(app.session.map().layer(cities).unwrap().selection.is_empty());
+
+        // Standalone-table Select By Attributes completes immediately without queueing.
+        assert_eq!(
+            app.run("select.byAttributes", json!({"table": "stats", "where": "n = 1"})).unwrap(),
+            json!({"selected": 1, "matched": 1})
+        );
+        assert!(app.reads.waiting.is_empty());
+
+        // Invalid SQL fails synchronously without queueing.
+        assert!(app.run("select.byAttributes", json!({"layer": "Cities", "where": "missing > 1"})).is_err());
+        assert!(app.reads.waiting.is_empty());
+
+        landed(&mut app, 60);
+    }
 }

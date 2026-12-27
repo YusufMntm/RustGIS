@@ -1214,7 +1214,8 @@ fn whole_digit_rounding_with_long_literals() {
 
 #[test]
 fn select_with_diagnostics_checked_matches_and_stops_on_cancel() {
-    use crate::progress;
+    use crate::{Geometry, progress};
+    use rustgis_geom::Coord;
     use std::sync::Arc;
     let mut d = Dataset::new("rows", GeometryType::None, vec![Field::new("n", FieldType::Integer)]);
     for i in 0..600 {
@@ -1231,4 +1232,35 @@ fn select_with_diagnostics_checked_matches_and_stops_on_cancel() {
         assert_eq!(err, crate::DataError::Cancelled.to_string());
         assert_eq!(probe.checks.load(std::sync::atomic::Ordering::Relaxed), after_checks + 1);
     }
+
+    // `$area` validates ambiguous rings with cancellation checks, and still returns the
+    // ambiguous-area diagnostic when uncancelled.
+    let mut polys = Dataset::new("polys", GeometryType::Polygon, vec![Field::new("n", FieldType::Integer)]);
+    let square = |x: f64| {
+        Geometry::Polygon(vec![vec![vec![
+            Coord::new(x, 0.0),
+            Coord::new(x + 0.1, 0.0),
+            Coord::new(x + 0.1, 0.1),
+            Coord::new(x, 0.1),
+            Coord::new(x, 0.0),
+        ]]])
+    };
+    for i in 0..600 {
+        polys.push(Some(square((i % 50) as f64)), vec![Value::Int(i)]);
+    }
+    // Cancel during the `$area` ambiguity scan (check 0 is entry, check 1 is scan start, check 2 is row 256).
+    let probe = Arc::new(progress::tests::Counted { after_checks: Some(2), ..Default::default() });
+    {
+        let _guard = progress::install(Some(probe.clone()));
+        let err = select_with_diagnostics_checked("$area > 0", &polys).unwrap_err();
+        assert_eq!(err, crate::DataError::Cancelled.to_string());
+    }
+    assert_eq!(probe.checks.load(std::sync::atomic::Ordering::Relaxed), 3);
+
+    // An ambiguous equatorial ring still reports the same diagnostic when uncancelled.
+    let eq =
+        Geometry::Polygon(vec![vec![vec![Coord::new(-180.0, 0.0), Coord::new(-60.0, 0.0), Coord::new(60.0, 0.0), Coord::new(180.0, 0.0)]]]);
+    polys.push(Some(eq), vec![Value::Int(600)]);
+    assert_eq!(select_with_diagnostics_checked("$area > 0", &polys), select_with_diagnostics("$area > 0", &polys));
+    assert!(select_with_diagnostics_checked("$area > 0", &polys).unwrap_err().contains("ambiguous"));
 }
