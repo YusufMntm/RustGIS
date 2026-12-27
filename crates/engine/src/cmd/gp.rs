@@ -4486,10 +4486,18 @@ fn env_meets(ds: &Dataset, e: rustgis_geom::Extent) -> impl Fn(&rustgis_data::Ge
     }
 }
 
-/// The rows of `ds` whose bounding box in longitude/latitude meets `e`, plus how many features had
-/// no geometry and so were left out.
-fn extent_rows_of(name: &str, ds: &Dataset, e: rustgis_geom::Extent) -> Result<(Vec<usize>, usize), String> {
+/// The rows of `ds` whose bounding box in longitude/latitude meets `e`, plus how many features
+/// admitted by `definition_query` (when given) had no geometry and so were left out.
+fn extent_rows_of(
+    name: &str,
+    ds: &Dataset,
+    e: rustgis_geom::Extent,
+    definition_query: Option<&str>,
+) -> Result<(Vec<usize>, usize), String> {
     let meets = env_meets(ds, e);
+    // An unreadable query leaves every row unfiltered, matching `Layer::resolve_rows`.
+    let query = definition_query.and_then(|q| rustgis_data::rows::Query::compile(Some(q), ds).ok()).filter(|q| q.is_filtered());
+    let query_env = rustgis_data::query::Env::default();
     // (Each feature converted: a Cancel is looked for every 256 of them.)
     let mut rows = Vec::new();
     let mut no_geometry = 0usize;
@@ -4500,20 +4508,36 @@ fn extent_rows_of(name: &str, ds: &Dataset, e: rustgis_geom::Extent) -> Result<(
         match r.geometry() {
             Some(g) if meets(g) => rows.push(i),
             Some(_) => {}
-            None => no_geometry += 1,
+            None if query.as_ref().is_none_or(|q| q.matches(ds, i, &query_env)) => no_geometry += 1,
+            None => {}
         }
     }
     Ok((rows, no_geometry))
 }
 
-/// Loss notice for null-geometry features left out by the environment's extent.
-fn extent_null_geometry_loss(name: &str, count: usize) -> LossMessage {
-    let text = if count == 1 {
-        format!("{name}: 1 feature without a geometry is not inside the environment's extent, so it was left out")
-    } else {
-        format!("{name}: {count} features without a geometry are not inside the environment's extent, so they were left out")
+/// One loss notice for all null-geometry features left out by the environment's extent across
+/// restricted inputs.
+fn extent_null_geometry_loss(layers: &[(String, usize)]) -> Option<LossMessage> {
+    let total: usize = layers.iter().map(|(_, n)| *n).sum();
+    if total == 0 {
+        return None;
+    }
+    let text = match layers {
+        [(name, 1)] => {
+            format!("{name}: 1 feature without a geometry is not inside the environment's extent, so it was left out")
+        }
+        [(name, count)] => {
+            format!("{name}: {count} features without a geometry are not inside the environment's extent, so they were left out")
+        }
+        _ => {
+            let names: Vec<&str> = layers.iter().map(|(name, _)| name.as_str()).collect();
+            format!(
+                "{total} features without a geometry in {} are not inside the environment's extent, so they were left out",
+                names.join(", ")
+            )
+        }
     };
-    LossMessage { code: LossCode::DroppedFeature, text }
+    Some(LossMessage { code: LossCode::DroppedFeature, text })
 }
 
 /// What [`env_rows`] did for the run's environment extent.
@@ -4522,6 +4546,8 @@ struct EnvRows {
     rows: std::collections::HashMap<String, Vec<usize>>,
     /// Display names of layers restricted by the extent, in parameter order.
     restricted: Vec<String>,
+    /// Layers with null-geometry features left out by the extent, and how many each lost.
+    null_geometry: Vec<(String, usize)>,
     /// True when the extent applied to Merge's multi-layer `inputs` parameter.
     multi_input: bool,
     /// True when at least one main input's selection took precedence over the extent.
@@ -4546,9 +4572,12 @@ fn env_inputs(
     if env.extent.is_none() {
         return Ok(EnvRows::default());
     }
-    let out = env_rows(map, full, env, spec, params, losses)?;
+    let out = env_rows(map, full, env, spec, params)?;
     if !out.restricted.is_empty() && !out.any_contributed {
         return Err(format!("no features of {} are inside the environment's extent", out.restricted.join(", ")));
+    }
+    if let Some(loss) = extent_null_geometry_loss(&out.null_geometry) {
+        losses.push(loss);
     }
     if out.restricted.is_empty() && !out.selection_used {
         let named = named_layers(spec, params);
@@ -4573,7 +4602,6 @@ fn env_rows(
     env: &crate::project::GpEnvironment,
     spec: Option<&rustgis_analysis::ToolSpec>,
     params: &Value,
-    losses: &mut Vec<LossMessage>,
 ) -> Result<EnvRows, String> {
     let mut out = EnvRows::default();
     let Some(e) = env.extent else { return Ok(out) };
@@ -4596,9 +4624,10 @@ fn env_rows(
             } else {
                 let key = l.name.to_ascii_lowercase();
                 let ds = full.get(&key).unwrap_or(&l.dataset);
-                let (rows, no_geometry) = extent_rows_of(&l.name, ds, e)?;
+                let query = (!whole).then_some(l.definition_query.as_deref()).flatten();
+                let (rows, no_geometry) = extent_rows_of(&l.name, ds, e, query)?;
                 if no_geometry > 0 {
-                    losses.push(extent_null_geometry_loss(&l.name, no_geometry));
+                    out.null_geometry.push((l.name.clone(), no_geometry));
                 }
                 out.any_contributed = !rows.is_empty();
                 out.restricted.push(l.name.clone());
@@ -4607,7 +4636,10 @@ fn env_rows(
         }
         return Ok(out);
     }
-    if let Some(v) = params.get("inputs")
+    let has_vector_layers_inputs =
+        spec.is_none_or(|t| t.params.iter().any(|p| p.name == "inputs" && p.kind == rustgis_analysis::ParamKind::VectorLayers));
+    if has_vector_layers_inputs
+        && let Some(v) = params.get("inputs")
         && let Ok(names) = rustgis_analysis::layer_list(v)
     {
         out.multi_input = true;
@@ -4626,9 +4658,9 @@ fn env_rows(
                     out.any_contributed = true;
                 } else {
                     let ds = full.get(&key).unwrap_or(&l.dataset);
-                    let (rows, no_geometry) = extent_rows_of(&l.name, ds, e)?;
+                    let (rows, no_geometry) = extent_rows_of(&l.name, ds, e, l.definition_query.as_deref())?;
                     if no_geometry > 0 {
-                        losses.push(extent_null_geometry_loss(&l.name, no_geometry));
+                        out.null_geometry.push((l.name.clone(), no_geometry));
                     }
                     out.any_contributed |= !rows.is_empty();
                     out.restricted.push(l.name.clone());
@@ -4637,9 +4669,9 @@ fn env_rows(
             } else if let Some(ds) = full.get(name)
                 && seen.insert(name.to_string())
             {
-                let (rows, no_geometry) = extent_rows_of(name, ds, e)?;
+                let (rows, no_geometry) = extent_rows_of(name, ds, e, None)?;
                 if no_geometry > 0 {
-                    losses.push(extent_null_geometry_loss(name, no_geometry));
+                    out.null_geometry.push((name.to_string(), no_geometry));
                 }
                 out.any_contributed |= !rows.is_empty();
                 out.restricted.push(name.to_string());
@@ -12708,22 +12740,71 @@ mod env_extent_tests {
         assert_eq!(text_col(&s.map().layer_by_name("NoExtent").unwrap().dataset, "name"), vec!["a_in", "a_null", "c_in"]);
         assert!(!notices_from(&s, mark).iter().any(|m| m.contains("without a geometry")), "{:?}", notices_from(&s, mark));
 
-        // Under an extent, null-geometry rows are left out and reported once per restricted layer.
+        // Under an extent, null-geometry rows across multiple restricted layers emit one combined
+        // DroppedFeature loss notice with the total count and layer names.
         s.project.gp_env.extent = Some(rustgis_geom::Extent::new(-1.0, -1.0, 5.0, 5.0));
         let mark = s.notice_mark();
         s.run("gp.run", &json!({"tool": "merge", "params": {"inputs": ["A", "B"], "output": "WithNulls"}})).unwrap();
         assert_eq!(text_col(&s.map().layer_by_name("WithNulls").unwrap().dataset, "name"), vec!["a_in", "b_in"]);
-        let notices = s.notices_since(mark);
+        let dropped: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedFeature)).collect();
+        assert_eq!(dropped.len(), 1, "expected one combined DroppedFeature notice: {dropped:?}");
         assert!(
-            notices.iter().any(|n| n.loss() == Some(LossCode::DroppedFeature)
-                && n.text.contains("A: 1 feature without a geometry is not inside the environment's extent, so it was left out")),
-            "{notices:?}"
+            dropped[0]
+                .text
+                .contains("3 features without a geometry in A, B are not inside the environment's extent, so they were left out"),
+            "{dropped:?}"
         );
+
+        // Single restricted layer with 1 null-geometry row keeps its singular layer-prefixed text.
+        let mark = s.notice_mark();
+        s.run("gp.run", &json!({"tool": "merge", "params": {"inputs": ["A", "Clean"], "output": "OneNull"}})).unwrap();
+        let dropped: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedFeature)).collect();
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
         assert!(
-            notices.iter().any(|n| n.loss() == Some(LossCode::DroppedFeature)
-                && n.text.contains("B: 2 features without a geometry are not inside the environment's extent, so they were left out")),
-            "{notices:?}"
+            dropped[0].text.contains("A: 1 feature without a geometry is not inside the environment's extent, so it was left out"),
+            "{dropped:?}"
         );
+
+        // Single restricted layer with 2 null-geometry rows keeps its plural layer-prefixed text.
+        let mark = s.notice_mark();
+        s.run("gp.run", &json!({"tool": "merge", "params": {"inputs": ["B", "Clean"], "output": "TwoNulls"}})).unwrap();
+        let dropped: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedFeature)).collect();
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert!(
+            dropped[0].text.contains("B: 2 features without a geometry are not inside the environment's extent, so they were left out"),
+            "{dropped:?}"
+        );
+
+        // Query-hidden null-geometry rows are not counted as dropped by the extent, for single-input
+        // tools and Merge alike; null-geometry rows the query admits are still reported.
+        s.map_mut().layer_mut(id_a).unwrap().definition_query = Some("name = 'a_in'".into());
+        for params in [
+            json!({"tool": "buffer", "params": {"input": "A", "distance": 1, "output": "BufQueryHidesNull"}}),
+            json!({"tool": "merge", "params": {"inputs": ["A", "Clean"], "output": "MergeQueryHidesNull"}}),
+        ] {
+            let mark = s.notice_mark();
+            s.run("gp.run", &params).unwrap();
+            assert!(
+                !s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedFeature)),
+                "{params}: {:?}",
+                s.notices_since(mark)
+            );
+        }
+        s.map_mut().layer_mut(id_a).unwrap().definition_query = Some("name <> 'other'".into());
+        for params in [
+            json!({"tool": "buffer", "params": {"input": "A", "distance": 1, "output": "BufQueryKeepsNull"}}),
+            json!({"tool": "merge", "params": {"inputs": ["A", "Clean"], "output": "MergeQueryKeepsNull"}}),
+        ] {
+            let mark = s.notice_mark();
+            s.run("gp.run", &params).unwrap();
+            let dropped: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedFeature)).collect();
+            assert_eq!(dropped.len(), 1, "{params}: {dropped:?}");
+            assert!(
+                dropped[0].text.contains("A: 1 feature without a geometry is not inside the environment's extent, so it was left out"),
+                "{params}: {dropped:?}"
+            );
+        }
+        s.map_mut().layer_mut(id_a).unwrap().definition_query = None;
 
         // Clean input under an extent: no null-geometry notice.
         let mark = s.notice_mark();
@@ -12794,6 +12875,52 @@ mod env_extent_tests {
         assert_eq!(dropped.features.len(), 2);
         assert_eq!(dropped.features.zm(0), None);
         assert!(s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedZm)));
+    }
+
+    #[test]
+    fn env_extent_ignores_non_vector_layers_inputs_param() {
+        static TEXT_INPUTS: [rustgis_analysis::ParamSpec; 2] = [
+            rustgis_analysis::ParamSpec {
+                name: "inputs",
+                label: "Inputs",
+                kind: rustgis_analysis::ParamKind::Text,
+                required: false,
+                default: "",
+                help: "",
+            },
+            rustgis_analysis::ParamSpec {
+                name: "layer",
+                label: "Layer",
+                kind: rustgis_analysis::ParamKind::VectorLayer,
+                required: true,
+                default: "",
+                help: "",
+            },
+        ];
+        fn dummy(_: &dyn rustgis_analysis::Inputs, _: &Value) -> Result<rustgis_analysis::ToolResult, String> {
+            Err("unused".into())
+        }
+        let spec = rustgis_analysis::ToolSpec {
+            id: "plugin.demo",
+            name: "Demo",
+            toolbox: "Plugins",
+            summary: "",
+            params: &TEXT_INPUTS,
+            run: dummy,
+        };
+        let mut s = Session::new(crate::Project::default());
+        s.map_mut().add_dataset(named_points("A", &[("a_out", 20.0, 20.0)]));
+        s.map_mut().add_dataset(named_points("B", &[("b_in", 1.0, 1.0)]));
+        s.project.gp_env.extent = Some(rustgis_geom::Extent::new(-1.0, -1.0, 5.0, 5.0));
+
+        let full = std::collections::HashMap::new();
+        let params = json!({"inputs": "A;B", "layer": "A"});
+        let mut messages = Vec::new();
+        let mut losses = Vec::new();
+        let out = env_inputs(s.map(), &full, &s.project.gp_env, Some(&spec), &params, &mut messages, &mut losses).unwrap();
+        assert!(!out.multi_input);
+        assert!(out.rows.is_empty());
+        assert!(messages.iter().any(|m| m.contains("wasn't used") && m.contains("Demo") && m.contains("A")), "{messages:?}");
     }
 }
 
