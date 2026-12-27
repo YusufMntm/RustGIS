@@ -42,6 +42,7 @@ pub mod io;
 pub mod kml;
 pub mod landxml;
 pub mod lidar;
+pub mod lidar_filter;
 pub mod login_address;
 pub mod loss;
 pub mod mapinfo;
@@ -92,7 +93,7 @@ pub mod zip_range;
 pub use date::{Date, DateTime};
 pub use geometry::{AMBIGUOUS_WHY, Geometry, GeometryType, Measure, VertexId, ambiguous_area_message, pole_loop_count, pole_loop_message};
 pub use geometry_z::{CoordZ, GeometryZ, Inserted};
-pub use row_access::{RowRef, RowsIter, SavedValues, Values};
+pub use row_access::{LeftOutZm, PerVertex, RowRef, RowsIter, SavedValues, Values};
 pub use rustgis_geom::{Coord, Extent};
 pub use shape::{Shape, Zm, ZmDrops, ZmError};
 pub use value::{Field, FieldType, Value, ValueRef};
@@ -170,10 +171,7 @@ impl DataError {
 
     /// Add caller context and keep the typed code at the front of an adopted string API.
     pub fn with_context(&self, context: impl std::fmt::Display) -> String {
-        match self.code() {
-            Some(code) => code.message(format!("{context}: {self}")),
-            None => error::uncoded_with_context(&self.to_string(), context),
-        }
+        error::Fail::from(self).in_context(context).to_string()
     }
 
     /// A coordinate conversion's error ([`Dataset::in_lonlat`], [`Dataset::hold_in`], …, which
@@ -337,6 +335,8 @@ impl DataError {
 mod engineering_tests;
 #[cfg(test)]
 mod unplaced_out_tests;
+#[cfg(test)]
+mod zm_out_tests;
 
 #[cfg(test)]
 mod ring_side_tests {
@@ -372,6 +372,98 @@ mod ring_side_tests {
         square.polygon_on_left = true;
         let extent = square.extent();
         assert!(export_notes([(&square, extent)], "out.gpkg", raster::Crs::LonLat).is_empty());
+    }
+
+    /// A layer held in a projected system is looked at in longitude/latitude, as its rings read
+    /// back: the ring around the pole held in a polar projection is still one. A layer in a local
+    /// engineering system has no poles to go around.
+    #[test]
+    fn an_export_finds_the_ring_side_loss_of_a_projected_layer() {
+        let caps = |east: bool| {
+            let mut ring: Vec<Coord> = [0.0, -90.0, 180.0, 90.0, 0.0].iter().map(|x| Coord::new(*x, 80.0)).collect();
+            if east {
+                ring.reverse();
+            }
+            let mut ds = Dataset::new("caps", GeometryType::Polygon, vec![]);
+            ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+            ds.polygon_on_left = true;
+            ds.hold_in(raster::Crs::Epsg(3413)).unwrap();
+            ds
+        };
+        let polar = caps(false);
+        assert_eq!(
+            export_notes([(&polar, polar.lonlat_extent())], "out.gpkg", raster::Crs::LonLat),
+            [loss::Note::loss(
+                loss::LossCode::DroppedRingSide,
+                "out.gpkg: the source of caps says its polygons lie on the left of their rings, which the file doesn't keep: 1 ring(s) going around a pole will read back as their smaller side"
+            )]
+        );
+        // The same ring going east encloses the cap, the smaller side whichever way it is read.
+        let east = caps(true);
+        assert!(export_notes([(&east, east.lonlat_extent())], "out.gpkg", raster::Crs::LonLat).is_empty());
+        // A local engineering drawing has no poles.
+        let mut drawing = Dataset::new("drawing", GeometryType::Polygon, vec![]);
+        let ring: Vec<Coord> = [0.0, -90.0, 180.0, 90.0, 0.0].iter().map(|x| Coord::new(*x, 80.0)).collect();
+        drawing.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        drawing.polygon_on_left = true;
+        drawing.held_in = raster::Crs::Engineering;
+        assert!(ring_side_note(std::iter::once(&drawing), "out.gpkg").is_empty());
+    }
+
+    /// A layer held in a system that can't be converted at all can't have its rings checked: the
+    /// export says they may read back as their smaller side, naming the layer and its system.
+    #[test]
+    fn an_export_says_it_cant_check_a_layer_whose_system_cant_be_converted() {
+        let mut odd = Dataset::new("odd", GeometryType::Polygon, vec![]);
+        let ring: Vec<Coord> = [0.0, -90.0, 180.0, 90.0, 0.0].iter().map(|x| Coord::new(*x, 80.0)).collect();
+        odd.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        odd.polygon_on_left = true;
+        odd.held_in = raster::Crs::Epsg(65535);
+        assert_eq!(
+            ring_side_note(std::iter::once(&odd), "out.gpkg"),
+            [loss::Note::plain(
+                "out.gpkg: the rings of odd (EPSG:65535) may read back as their smaller side: its coordinate system can't be converted"
+            )]
+        );
+    }
+
+    /// Cancel stops the scan for rings around a pole, and the export still says what it had counted, or
+    /// that there may be some, which is no loss: some ask for the note after their file is written.
+    #[test]
+    fn a_cancelled_scan_for_the_side_says_what_it_knows() {
+        struct Cancelled;
+        impl progress::Probe for Cancelled {
+            fn cancelled(&self) -> bool {
+                true
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+        // Enough small rings that the scan looks at Cancel.
+        let layer = |ring: [(f64, f64); 5]| {
+            let ring = ring.map(|(x, y)| Coord::new(x, y)).to_vec();
+            let mut ds = Dataset::new("areas", GeometryType::Polygon, vec![]);
+            for _ in 0..2000 {
+                ds.push(Some(Geometry::Polygon(vec![vec![ring.clone()]])), vec![]);
+            }
+            ds.polygon_on_left = true;
+            ds
+        };
+        let westward = layer([(0.0, 80.0), (-90.0, 80.0), (180.0, 80.0), (90.0, 80.0), (0.0, 80.0)]);
+        // Its smaller side is on its left: nothing changes.
+        let eastward = layer([(0.0, 80.0), (90.0, 80.0), (180.0, 80.0), (-90.0, 80.0), (0.0, 80.0)]);
+        let square = layer([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]);
+        let note = |ds: &Dataset| ring_side_note(std::iter::once(ds), "out.gpkg").into_iter().next().map(|n| (n.loss, n.text));
+        let (loss, text) = note(&westward).unwrap();
+        assert!(loss == Some(loss::LossCode::DroppedRingSide) && text.contains(": 2000 ring(s)"), "{text}");
+        assert!(note(&eastward).is_none() && note(&square).is_none());
+        let _probe = progress::install(Some(std::sync::Arc::new(Cancelled)));
+        let (loss, text) = note(&westward).unwrap();
+        assert!(loss == Some(loss::LossCode::DroppedRingSide) && text.contains(": at least "), "{text}");
+        for clean in [&eastward, &square] {
+            let (loss, text) = note(clean).unwrap();
+            assert!(loss.is_none() && text.contains("cancelled) may read back"), "{text}");
+        }
     }
 }
 
@@ -837,10 +929,10 @@ impl Features {
     }
 
     /// Appends a row with the id one past the last row's, keeping the largest id if it is known.
-    fn push_after_last(&mut self, geometry: Option<Geometry>, attrs: Vec<Value>) {
+    fn push_after_last(&mut self, shape: Option<Shape>, attrs: Vec<Value>) {
         let id = self.row(self.len().wrapping_sub(1)).map_or(1, |r| r.id().saturating_add(1));
         let (t, mut copy) = self.table_for_append();
-        t.push(Feature::new(id, geometry, attrs), &mut copy);
+        t.push(Feature::with_shape(id, shape, attrs), &mut copy);
         self.max_id = self.max_id.map(|m| m.max(id));
     }
 
@@ -1363,6 +1455,26 @@ impl Dataset {
     pub fn saves_zm(&self) -> bool {
         !self.windowed && self.features.any_zm()
     }
+
+    /// Records the vertical system of heights just read ([`Dataset::crs_block`]), once the features
+    /// and their system are set: `given` by the file's definition, else the vertical part of a
+    /// compound code (`EPSG:7415`), else unknown. A geographic 3D code (`EPSG:4979`) says of itself
+    /// that its heights are above the ellipsoid, so nothing is recorded; nor for features none of
+    /// which has a height, so a project of them opens in older releases as it did. A dataset with no
+    /// features (what a piece of a source looks like, for an export in pieces) keeps the one `given`.
+    pub fn record_vertical(&mut self, given: Option<crs_block::CrsBlock>) {
+        if !self.features.rows().any(has_height) {
+            self.crs_block = given.filter(|_| self.features.is_empty());
+            return;
+        }
+        self.crs_block = given.or_else(|| {
+            let code = u32::from(self.crs.unwrap_or(self.held_in).epsg());
+            match crs_block::CrsBlock::of_epsg(code) {
+                None if terrio_crs::SpatialRef::from_epsg(code).is_ok_and(|sr| sr.has_height()) => None,
+                block => Some(block.unwrap_or_else(crs_block::CrsBlock::unknown)),
+            }
+        });
+    }
 }
 
 impl Serialize for Dataset {
@@ -1450,6 +1562,10 @@ pub struct ReadReport {
     /// What a read that gives each geometry type its own layer moved out of the dataset: a dataset
     /// for each other type ([`source::split::materialize`]). Empty for any other read.
     pub split: Vec<Dataset>,
+    /// What this layer says when it is taken without the file's others, for a reader that says the
+    /// losses of the whole file with its first layer (GPX, KML, GeoRSS): its own losses, and those
+    /// no layer the file gives holds. `None` when `messages` and `skipped` are that already.
+    pub alone: Option<Box<ReadReport>>,
 }
 
 /// An extrusion a reader suggests for a layer of polygons: heights from one field, on a base from
@@ -1468,7 +1584,7 @@ pub fn zm_note(features: Option<u64>) -> String {
         Some(n) => format!("{n} features had Z or M values (heights or measures), which were"),
         None => "its Z or M values (heights or measures) were".to_string(),
     };
-    format!("{what} dropped: RustGIS keeps x and y only, so exports won't have them")
+    format!("{what} dropped: they are read in x and y only, so exports won't have them")
 }
 
 /// What an export of `layers` says when any lost Z or M values on import, or `None`: one notice,
@@ -1478,9 +1594,187 @@ pub fn zm_export_note<'a>(layers: impl IntoIterator<Item = &'a Dataset>, target:
     let names: Vec<&str> = layers.into_iter().filter(|ds| ds.zm_dropped).map(|ds| ds.name.as_str()).collect();
     let text = match names.as_slice() {
         [] => return None,
-        [one] => format!("{target}: its geometry has no Z or M values, which were dropped when {one} was read"),
-        _ => format!("{target}: its geometry has no Z or M values for {}, which were dropped when they were read", layer_list(&names)),
+        [one] => format!("{target}: its geometry lacks the Z or M values that were dropped when {one} was read"),
+        _ => format!("{target}: its geometry lacks the Z or M values of {} that were dropped when they were read", layer_list(&names)),
     };
+    Some(loss::Note::loss(loss::LossCode::DroppedZm, text))
+}
+
+/// Which of the heights (Z) and measures (M) of its vertices a written feature holds beside its
+/// places in x and y. A writer that doesn't say holds neither, so what it leaves out is told
+/// ([`zm_left_out_note`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ZmHeld {
+    #[default]
+    Neither,
+    /// GeoJSON's: a position's third number is a height, and nothing in it is a measure
+    /// (RFC 7946 §3.1.1). A vertex without a height has two numbers.
+    Heights,
+    /// Heights alone, NaN at a vertex without one: GeoParquet 1.1's.
+    HeightsOrNan,
+    /// Both, so nothing is left out; or what is left out is counted elsewhere.
+    Both,
+}
+
+impl ZmHeld {
+    /// What a file of the extension or text format `format` holds as RustGIS writes it.
+    pub fn of(format: &str) -> ZmHeld {
+        match format.to_ascii_lowercase().as_str() {
+            // A GeoParquet as written by default, 1.1 ([`source::parquet::ParquetLayout::zm_held`]).
+            "parquet" | "geoparquet" => ZmHeld::HeightsOrNan,
+            "geojson" | "json" => ZmHeld::Heights,
+            "gpkg" | "fgb" => ZmHeld::Both,
+            _ => ZmHeld::Neither,
+        }
+    }
+
+    /// How many of `rows` have a height or measure that writing them leaves out, a missing one
+    /// (NaN) not counted.
+    pub fn left_out<'a>(self, rows: impl IntoIterator<Item = RowRef<'a>>) -> usize {
+        rows.into_iter().filter(|row| row.zm().is_some_and(|zm| self.leaves_out(zm))).count()
+    }
+
+    /// Whether writing `zm` leaves out some of it: a value, not the lack of one (NaN).
+    pub(crate) fn leaves_out(self, zm: &Zm) -> bool {
+        let any = |values: Option<&[f64]>| values.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
+        match self {
+            ZmHeld::Neither => any(zm.z()) || any(zm.m()),
+            ZmHeld::Heights | ZmHeld::HeightsOrNan => any(zm.m()),
+            ZmHeld::Both => false,
+        }
+    }
+
+    /// How many of `rows` are written with a height at some of their vertices and none at others,
+    /// which GeoJSON gives as positions of three numbers and of two.
+    pub(crate) fn heights_in_part<'a>(self, rows: impl IntoIterator<Item = RowRef<'a>>) -> usize {
+        if self != ZmHeld::Heights {
+            return 0;
+        }
+        let in_part = |z: &[f64]| z.iter().any(|v| v.is_nan()) && z.iter().any(|v| !v.is_nan());
+        rows.into_iter().filter(|row| row.zm().and_then(Zm::z).is_some_and(in_part)).count()
+    }
+}
+
+/// Whether the row has a height at any vertex, 0 included: one of NaN is the lack of one.
+pub(crate) fn has_height(row: RowRef<'_>) -> bool {
+    row.zm().and_then(Zm::z).is_some_and(|z| z.iter().any(|z| !z.is_nan()))
+}
+
+/// What a system EPSG has says of the heights in it.
+enum HeightsIn {
+    /// They are in the vertical system of a compound system (`EPSG:7415`).
+    System(crs_block::CrsBlock),
+    /// They are above the ellipsoid of a geographic 3D system (`EPSG:4979`), given by its code.
+    Ellipsoid(u32),
+}
+
+impl HeightsIn {
+    /// `None` for a system in x and y alone, or without an EPSG code.
+    fn of_epsg(code: u32) -> Option<Self> {
+        crs_block::CrsBlock::of_epsg(code).map(HeightsIn::System).or_else(|| {
+            terrio_crs::SpatialRef::from_epsg(code).is_ok_and(|system| system.has_height()).then_some(HeightsIn::Ellipsoid(code))
+        })
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (HeightsIn::System(a), HeightsIn::System(b)) => a.same_system(b),
+            (HeightsIn::Ellipsoid(a), HeightsIn::Ellipsoid(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    /// `'NAVD88 height'`, or `heights above the ellipsoid of EPSG:4979`.
+    fn label(&self) -> String {
+        match self {
+            HeightsIn::System(block) => match block.name() {
+                Some(name) => format!("'{}'", raster::wkt::clip(name)),
+                None => "one this version can't read".into(),
+            },
+            HeightsIn::Ellipsoid(code) => format!("heights above the ellipsoid of EPSG:{code}"),
+        }
+    }
+}
+
+/// What writing `n` features of `layer` with heights to `target`, in `crs`, says of their vertical
+/// system. No height is converted and no format is written with a vertical system of its own, so
+/// what the layer knows of it ([`Dataset::crs_block`], or its system's code) is lost unless `crs`
+/// gives the same; and where `crs` gives another, or the layer doesn't know its own, the heights
+/// written aren't in the one the file names. `None` without heights written, and where neither says
+/// anything of them.
+pub fn vertical_left_out_of(layer: &Dataset, n: usize, target: &str, crs: raster::Crs, held: ZmHeld) -> Option<loss::Note> {
+    if n == 0 || held == ZmHeld::Neither {
+        return None;
+    }
+    let own = match &layer.crs_block {
+        Some(block) if *block == crs_block::CrsBlock::unknown() => None,
+        Some(block) => Some(HeightsIn::System(block.clone())),
+        None => HeightsIn::of_epsg(u32::from(layer.crs.unwrap_or(layer.held_in).epsg())),
+    };
+    let named = HeightsIn::of_epsg(u32::from(crs.epsg()));
+    let text = match (own, named) {
+        (None, None) => return None,
+        (Some(own), Some(named)) if own.same(&named) => return None,
+        // GeoJSON's heights are above the ellipsoid of WGS 84 (RFC 7946 §4), which is what this code is.
+        (Some(HeightsIn::Ellipsoid(4979)), None) if held == ZmHeld::Heights => return None,
+        (Some(own), None) => format!(
+            "{target}: the vertical system of the heights of {} ({}) isn't written: the file doesn't say what they are in",
+            layer.name,
+            own.label()
+        ),
+        (own, Some(named)) => format!(
+            "{target}: the heights of {} are written as they are, not converted: their vertical system is {}, and the one of EPSG:{}, which it is written in, is {}",
+            layer.name,
+            own.map_or_else(|| "not known".into(), |own| own.label()),
+            crs.epsg(),
+            named.label()
+        ),
+    };
+    Some(loss::Note::loss(loss::LossCode::DroppedVerticalCrs, text))
+}
+
+/// What writing `n` features of `whose` to GeoJSON `target` with a height at some of their vertices
+/// only says ([`ZmHeld::heights_in_part`]): the file is right, so it is no loss, but a program that
+/// gives a geometry one number of dimensions (GDAL) reads a height of 0 where there is none.
+pub(crate) fn heights_in_part_of(whose: &str, n: usize, target: &str) -> Option<loss::Note> {
+    (n > 0).then(|| {
+        loss::Note::plain(format!(
+            "{target}: {n} feature(s) of {whose} have heights at some of their vertices only: the others are written without one, which some programs, such as GDAL, read as 0"
+        ))
+    })
+}
+
+/// What writing `layers` to `target`, which holds `held` of their features' heights and measures,
+/// leaves out of it: one notice counting the features that lose some and naming their layers, or
+/// `None` when none does.
+pub fn zm_left_out_note<'a>(layers: impl IntoIterator<Item = &'a Dataset>, target: &str, held: ZmHeld) -> Option<loss::Note> {
+    let (mut names, mut n) = (Vec::new(), 0usize);
+    for ds in layers {
+        let lost = held.left_out(ds.features.rows());
+        if lost > 0 {
+            names.push(ds.name.as_str());
+            n = n.saturating_add(lost);
+        }
+    }
+    let whose = match names.as_slice() {
+        [] => return None,
+        [one] => (*one).to_string(),
+        many => layer_list(many),
+    };
+    zm_left_out_of(&whose, n, target, held)
+}
+
+/// [`zm_left_out_note`] for `n` features of `whose`, counted ([`ZmHeld::left_out`]) as they
+/// were written.
+pub fn zm_left_out_of(whose: &str, n: usize, target: &str, held: ZmHeld) -> Option<loss::Note> {
+    if n == 0 {
+        return None;
+    }
+    let (what, holds) = match held {
+        ZmHeld::Heights | ZmHeld::HeightsOrNan => ("M values (measures)", "x, y and heights only"),
+        ZmHeld::Neither | ZmHeld::Both => ("Z or M values (heights or measures)", "x and y only"),
+    };
+    let text = format!("{target}: {n} feature(s) of {whose} have {what}, which are left out: it holds {holds}");
     Some(loss::Note::loss(loss::LossCode::DroppedZm, text))
 }
 
@@ -1505,8 +1799,10 @@ pub fn unplaced_note(target: &str, layer: &str, n: usize) -> Option<loss::Note> 
 
 /// What an export of `layers` written in `crs` says its geometry lacks, one notice per kind. Each
 /// layer comes with its whole extent in longitude/latitude (for a layer read in place, its
-/// source's). `target` names what was written. The notices:
-/// - Z or M values dropped on import ([`zm_export_note`]).
+/// source's). `target` names what was written, which holds its features in x and y alone
+/// ([`export_notes_holding`] for one that holds more). The notices:
+/// - Z or M values dropped on import ([`zm_export_note`]), and those left out now
+///   ([`zm_left_out_note`]); and heights written for some of a feature's vertices only.
 /// - Positions only approximate, because their system had no shift to WGS 84
 ///   ([`raster::Crs::lacks_datum_shift`]). Nothing is said when they are written back in it.
 /// - Another body's longitude/latitude written as the Earth's, or its system written without the
@@ -1520,9 +1816,25 @@ pub fn export_notes<'a>(
     target: &str,
     crs: raster::Crs,
 ) -> loss::Notes {
+    export_notes_holding(layers, target, crs, ZmHeld::Neither)
+}
+
+/// [`export_notes`] for what holds `held` of its features' heights and measures.
+pub fn export_notes_holding<'a>(
+    layers: impl IntoIterator<Item = (&'a Dataset, rustgis_geom::Extent)>,
+    target: &str,
+    crs: raster::Crs,
+    held: ZmHeld,
+) -> loss::Notes {
     use loss::{LossCode, Note};
     let layers: Vec<_> = layers.into_iter().collect();
     let mut notes: loss::Notes = zm_export_note(layers.iter().map(|(ds, _)| *ds), target).into_iter().collect();
+    notes.extend(zm_left_out_note(layers.iter().map(|(ds, _)| *ds), target, held));
+    notes.extend(layers.iter().filter_map(|(ds, _)| heights_in_part_of(&ds.name, held.heights_in_part(ds.features.rows()), target)));
+    notes.extend(layers.iter().filter_map(|(ds, _)| {
+        let with = usize::from(held != ZmHeld::Neither && ds.features.rows().any(has_height));
+        vertical_left_out_of(ds, with, target, crs, held)
+    }));
     let approximate: Vec<&Dataset> =
         layers.iter().map(|(ds, _)| *ds).filter(|ds| ds.crs.is_some_and(|c| c != crs && c.lacks_datum_shift())).collect();
     match approximate.as_slice() {
@@ -1616,31 +1928,115 @@ pub fn export_notes<'a>(
 
 /// What an export says of layers whose source says their polygons lie on the left of their rings
 /// ([`Dataset::polygon_on_left`]), which no file RustGIS writes keeps: their rings that loop around
-/// a pole, read back as their smaller side. `None` where no such ring is written.
-fn ring_side_note<'a>(layers: impl Iterator<Item = &'a Dataset>, target: &str) -> Option<loss::Note> {
-    let (mut rings, mut names) = (0usize, Vec::new());
-    for ds in layers.filter(|ds| ds.polygon_on_left && ds.geometry_type == GeometryType::Polygon) {
-        let looping = (0..ds.features.len())
-            .filter_map(|i| ds.features.geometry(i))
-            .map(|g| match g {
-                Geometry::Polygon(polys) => polys.iter().flatten().filter(|r| rustgis_geom::ring_pole_turns(r) != 0).count(),
-                _ => 0,
-            })
-            .sum::<usize>();
-        if looping > 0 {
-            rings += looping;
-            names.push(ds.name.as_str());
+/// a pole, read back as their smaller side. Empty where that changes no ring written and nothing
+/// was left unchecked. A scan stopped by Cancel or a ring buffer it can't allocate says what it
+/// had counted, or, without a loss code, that there may be some: some exports ask for this once
+/// their file is written, and finish all the same. A layer whose system can't be converted at all
+/// can't be checked either, and is said to maybe change too.
+fn ring_side_note<'a>(layers: impl Iterator<Item = &'a Dataset>, target: &str) -> loss::Notes {
+    // Vertices between looks at Cancel; a ring counts as 4096 more, so small rings add up too.
+    const PACE: usize = 1 << 22;
+    // A local engineering system has no poles to go around.
+    let mut flagged: Vec<(&Dataset, Option<raster::Transformer>)> = Vec::new();
+    // Held in a system that can't be converted: their rings can't be checked.
+    let mut unconverted: Vec<(&Dataset, raster::Crs)> = Vec::new();
+    for ds in layers {
+        if !ds.polygon_on_left || ds.geometry_type != GeometryType::Polygon {
+            continue;
+        }
+        let held = ds.coord_crs();
+        if held == raster::Crs::Engineering {
+            continue;
+        }
+        match held {
+            raster::Crs::LonLat => flagged.push((ds, None)),
+            held => match held.transformer() {
+                Ok(tf) => flagged.push((ds, Some(tf))),
+                Err(_) => unconverted.push((ds, held)),
+            },
         }
     }
-    (rings > 0).then(|| {
-        loss::Note::loss(
-            loss::LossCode::DroppedRingSide,
-            format!(
-                "{target}: the source of {} says its polygons lie on the left of their rings, which the file doesn't keep: {rings} ring(s) going around a pole will read back as their smaller side",
-                names.join(", ")
-            ),
+    let (mut rings, mut names, mut work, mut cancelled, mut out_of_memory) = (0usize, Vec::new(), 0usize, false, false);
+    // Where the scan stopped before the last layer: the layers from it on weren't fully checked.
+    let mut stopped_in: Option<usize> = None;
+    // Reused from ring to ring: one longitude/latitude copy of a ring, at most.
+    let mut buf: Vec<Coord> = Vec::new();
+    for (index, (ds, from)) in flagged.iter().enumerate() {
+        // A layer held in another system is looked at in longitude/latitude, as its rings read back.
+        let changes = |buf: &mut Vec<Coord>, ring: &[Coord], hole: bool, out_of_memory: &mut bool| match from {
+            None => rustgis_geom::loop_changes_side(ring, hole),
+            Some(tf) => {
+                // Not noted: a count keeps none of the places.
+                buf.clear();
+                if buf.try_reserve(ring.len()).is_err() {
+                    *out_of_memory = true;
+                    return false;
+                }
+                ring.iter().all(|&c| match tf.to_lonlat_unnoted(c) {
+                    Some(c) => {
+                        buf.push(c);
+                        true
+                    }
+                    None => false,
+                }) && rustgis_geom::loop_changes_side(buf, hole)
+            }
+        };
+        let mut changing = 0usize;
+        'scan: for i in 0..ds.features.len() {
+            let Some(Geometry::Polygon(polys)) = ds.features.geometry(i) else { continue };
+            for (n, ring) in polys.iter().flat_map(|rings| rings.iter().enumerate()) {
+                work = work.saturating_add(ring.len()).saturating_add(PACE / 1024);
+                if work >= PACE {
+                    work = 0;
+                    if progress::check().is_err() {
+                        cancelled = true;
+                        stopped_in = Some(index);
+                        break 'scan;
+                    }
+                }
+                if changes(&mut buf, ring, n > 0, &mut out_of_memory) {
+                    changing += 1;
+                }
+                if out_of_memory {
+                    stopped_in = Some(index);
+                    break 'scan;
+                }
+            }
+        }
+        if changing > 0 {
+            rings += changing;
+            names.push(ds.name.as_str());
+        }
+        if cancelled || out_of_memory {
+            break;
+        }
+    }
+    let said = |names: &[&str], what: &str| {
+        format!(
+            "{target}: the source of {} says its polygons lie on the left of their rings, which the file doesn't keep: {what} read back as their smaller side",
+            names.join(", ")
         )
-    })
+    };
+    let mut notes = loss::Notes::new();
+    if rings > 0 {
+        let least = if cancelled || out_of_memory { "at least " } else { "" };
+        notes.push(loss::Note::loss(
+            loss::LossCode::DroppedRingSide,
+            said(&names, &format!("{least}{rings} ring(s) going around a pole will")),
+        ));
+    } else if cancelled || out_of_memory {
+        // The layers the scan didn't finish: the one it stopped in and those after it.
+        let rest: Vec<&str> = flagged[stopped_in.unwrap_or(0)..].iter().map(|(ds, _)| ds.name.as_str()).collect();
+        let why = if cancelled { "cancelled" } else { "out of memory" };
+        notes.push(loss::Note::plain(said(&rest, &format!("any rings going around a pole (not all checked: {why}) may"))));
+    }
+    if !unconverted.is_empty() {
+        let listed: Vec<String> = unconverted.iter().map(|(ds, held)| format!("{} ({})", ds.name, held.label())).collect();
+        let its =
+            if listed.len() == 1 { "its coordinate system can't be converted" } else { "their coordinate systems can't be converted" };
+        notes.push(loss::Note::plain(format!("{target}: the rings of {} may read back as their smaller side: {its}", listed.join(", "))));
+    }
+    notes
 }
 
 /// What an export in Web Mercator says of the layers it writes past 85.05° north or south, where
@@ -1654,7 +2050,7 @@ fn ring_side_note<'a>(layers: impl Iterator<Item = &'a Dataset>, target: &str) -
 /// that notice says only that the extent reaches beyond. A streamed layer written a chunk at a
 /// time comes with no features, and its export counts them as it writes them
 /// ([`export::Exported::beyond_web_mercator`], said by [`web_mercator_moved_note`]). The count is
-/// one pass over the coordinates, without a Cancel point, as the other notices' passes are.
+/// one pass over the coordinates, without a Cancel point.
 fn web_mercator_note(layers: &[(&Dataset, rustgis_geom::Extent)], target: &str) -> Option<loss::Note> {
     use rustgis_geom::MAX_LAT;
     let shapefile = std::path::Path::new(target)
@@ -2198,7 +2594,7 @@ impl Dataset {
     /// (no features, or none with geometry) crosses nothing.
     pub fn engineering_line(&self, crs: raster::Crs) -> std::result::Result<(), String> {
         match self.coord_crs().engineering_mismatch(crs) {
-            Some(e) if self.features.rows().any(|f| f.geometry().is_some()) => Err(format!("{}: {e}", self.name)),
+            Some(e) if self.features.rows().any(|f| f.has_geometry()) => Err(format!("{}: {e}", self.name)),
             _ => Ok(()),
         }
     }
@@ -2362,7 +2758,7 @@ impl Dataset {
         // that can't be given in longitude/latitude, by id: only those are converted again. The
         // ids of the results without geometry, sorted (8 bytes each, at most the results' count;
         // nothing when every result has geometry), and of the unplaced among them.
-        let mut bare: Vec<u64> = results.features.rows().filter(|r| r.geometry().is_none()).map(|r| r.id()).collect();
+        let mut bare: Vec<u64> = results.features.rows().filter(|r| !r.has_geometry()).map(|r| r.id()).collect();
         bare.sort_unstable();
         let mut unplaced = std::collections::HashMap::new();
         if !bare.is_empty() {
@@ -2470,9 +2866,28 @@ impl Dataset {
     /// Pushes a feature with the id one past the last feature's, padding/truncating attributes:
     /// for readers filling a new dataset. The ids are unique only while the rows are in id order;
     /// [`Dataset::push`] gives unique ids in any order, until an id reaches `u64::MAX`.
-    pub fn push_next(&mut self, geometry: Option<Geometry>, mut attrs: Vec<Value>) {
+    pub fn push_next(&mut self, geometry: Option<Geometry>, attrs: Vec<Value>) {
+        self.push_next_shape(geometry.map(Shape::flat), attrs);
+    }
+
+    /// [`Dataset::push_next`] of a geometry with the heights and measures of its vertices, when
+    /// `shape` has them.
+    pub fn push_next_shape(&mut self, shape: Option<Shape>, mut attrs: Vec<Value>) {
         attrs.resize(self.fields.len(), Value::Null);
-        self.features.push_after_last(geometry, attrs);
+        self.features.push_after_last(shape, attrs);
+    }
+
+    /// [`Dataset::push_next_shape`], its memory asked for first.
+    pub fn try_push_next_shape(
+        &mut self,
+        shape: Option<Shape>,
+        mut attrs: Vec<Value>,
+    ) -> std::result::Result<(), std::collections::TryReserveError> {
+        attrs.try_reserve_exact(self.fields.len().saturating_sub(attrs.len()))?;
+        attrs.resize(self.fields.len(), Value::Null);
+        let last = self.features.row(self.features.len().wrapping_sub(1));
+        let id = last.map_or(1, |r| r.id().saturating_add(1));
+        self.features.try_push_shape(id, shape, attrs)
     }
 
     /// Adds a field (if missing) and returns its index.
@@ -2530,7 +2945,7 @@ impl Dataset {
         let mut drawn: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for f in self.kept_features(rows) {
             let text = f.get(field).map(|x| x.to_string()).unwrap_or_default();
-            *drawn.entry(text).or_insert(0) += usize::from(f.geometry().is_some());
+            *drawn.entry(text).or_insert(0) += usize::from(f.has_geometry());
         }
         // Each value read as a number once, not on every comparison.
         let mut v: Vec<(value::ClassText, usize)> = drawn.into_iter().map(|(t, n)| (value::ClassText::new(t), n)).collect();

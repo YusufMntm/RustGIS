@@ -146,6 +146,7 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         let src = postgis::PostgisSource::open_for_editing(std::sync::Arc::clone(&conn), t, edit.origin.family, edit.origin.crs.as_deref())
             .map_err(err)?;
         let rows = changes.insert_rows.clone();
+        let without_zm = super::saved_zm_note(super::unsaved_zm(&changes), (false, false), &super::saved_target(&name, &table));
         let edits = rustgis_data::source::edits::Edits { updates: changes.updates, deletes: changes.deletes, inserts: changes.inserts };
         // In the system the layer holds its geometry in: the table's own, longitude/latitude for
         // a layer a project saved before RustGIS kept a table's own coordinates, or another (the
@@ -196,6 +197,9 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
                 rustgis_data::loss::LossCode::DroppedValue,
                 format!("{name}: {table} has no column for {}, so it wasn't saved", saved.skipped_fields.join(", ")),
             ));
+        }
+        if let Some(note) = without_zm {
+            s.say(note);
         }
         for note in postgis::saved_dates_notes(&fields, &saved, &super::saved_target(&name, &table)) {
             s.say(note);
@@ -768,7 +772,7 @@ fn require_geometry(layer_name: &str, ds: &rustgis_data::Dataset) -> Result<(), 
             if i.is_multiple_of(4096) {
                 rustgis_data::progress::check().map_err(|e| e.to_string())?;
             }
-            if r.geometry().is_some() {
+            if r.has_geometry() {
                 return Ok(());
             }
         }
@@ -1038,6 +1042,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<Work, String> {
             }
             notes.extend(postgis::saved_dates_notes(&ds.fields, &done.saved, &super::saved_target(&layer.name, &shown)));
             notes.extend(rustgis_data::zm_export_note([ds.as_ref()], &shown));
+            notes.extend(rustgis_data::zm_left_out_of(&layer.name, done.zm_left_out, &shown, rustgis_data::ZmHeld::Neither));
             notes.extend(super::share::read_notes(&shown, &layer.name, &unreadable));
             let query_note = super::share::query_export_note(&shown, &layer.name, &query);
             let refused_notes: Notes = query_note.as_ref().map(|n| n.note()).into_iter().collect();
@@ -1073,6 +1078,15 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<Work, String> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use serde_json::json;
+
+    /// Its "table" is the one to make: with no layer, the refusal is that there is none to
+    /// export, not that the project has no such standalone table (#5183).
+    #[test]
+    fn exporting_with_no_layer_says_there_is_none_to_export() {
+        let mut s = crate::Session::new(crate::Project::default());
+        let e = s.run("pg.exportLayer", &serde_json::json!({"table": "roads"})).unwrap_err();
+        assert!(e.contains(crate::cmd::NO_ACTIVE_LAYER) && !e.contains("standalone table"), "{e}");
+    }
 
     #[test]
     fn connections_are_built_from_their_parts_without_the_password() {

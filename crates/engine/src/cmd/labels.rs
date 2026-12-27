@@ -165,7 +165,7 @@ pub(super) fn too_many_to_place(map: &rustgis_map::Map, l: Option<&Layer>, limit
         if i % 1024 == 0 {
             rustgis_data::progress::step((total - i).min(1024)).map_err(|e| e.to_string())?;
         }
-        bytes = bytes.saturating_add(PLACE_FEATURE_BYTES + f.geometry().map_or(0, |g| g.coord_count()) * PLACE_VERTEX_BYTES);
+        bytes = bytes.saturating_add(PLACE_FEATURE_BYTES + f.coord_count() * PLACE_VERTEX_BYTES);
     }
     Ok(bytes > limit)
 }
@@ -776,6 +776,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"search"?: text in the family name} → {"fonts": [the installed font families, by name], "indexing"?: true (still being indexed: none listed yet)}"#),
         C::new("labels.convert", "Convert To Annotation", "Labeling › Map Labeling", convert).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(crate::OnACopy::UnlessItTouchesFiles)
+            .scoped_read(crate::ScopedRead::Native)
             .read_ahead("Convert To Annotation", true, prepare_convert)
             .inputs(super::whole::read_inputs)
         .when(need_feature_layer)

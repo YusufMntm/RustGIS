@@ -117,18 +117,28 @@ pub struct Workflow {
     georef_load_next: u64,
     /// The recorded owner last found absent from the project, so its answer is forgotten once per removal.
     georef_gone: Option<(u64, u64)>,
+    /// The project (`Session::opened`) the table's points were typed in: another one empties the table (#5625).
+    georef_project: Option<u64>,
     /// The image point of a Georeference pick that waits for its map click: where it was clicked, column, row.
     georef_image: Option<(PickedOn, PickedPixels, f64, f64)>,
     /// The row whose two points the Georeference pick is giving again (#5493): its two clicks (the image, then the map)
     /// rewrite that row instead of adding one, and then the pick ends. `None` is the pick that adds rows.
     georef_edit: Option<usize>,
+    /// The row the user selected by clicking one of its marks (#5794).
+    georef_selected: Option<usize>,
+    /// The scan the Move Scan toggle is on for (#5876): its map's and its layer's instance. Only while the section shows that
+    /// scan and nothing waits for a click; see [`georef_move_active`].
+    georef_move: Option<(u64, u64)>,
+    /// The row the pointer is over in the table, and the row of the mark it is over on the map, as of the last frame (#5794).
+    georef_hover_row: Option<usize>,
+    georef_hover_mark: Option<usize>,
     /// What the latest Check Fit or Compare All was asked of (layer, transformation, points): its
     /// residuals and CRS note show beside the points while the table still holds them.
     georef_fit: Option<(String, String, GeorefRows)>,
     /// The fit the active scan keeps, made again to place its file's pixels on the map (#5493): the layer's instance, the
-    /// saved fit it was made from, and the placement (none when that fit can't be made). Made once per saved fit, not per
-    /// frame, as a fit of many points is not cheap.
-    georef_kept: Option<(u64, Value, Option<std::sync::Arc<rustgis_engine::cmd::imagery::KeptFit>>)>,
+    /// saved fit it was made from, and the placement or why it can't be made. Made once per saved fit, not per frame, as a
+    /// fit of many points is not cheap.
+    georef_kept: Option<(u64, Value, Result<std::sync::Arc<rustgis_engine::cmd::imagery::KeptFit>, String>)>,
     pub pick: Option<Pick>,
     pub result: Option<Value>,
     pub error: Option<String>,
@@ -149,6 +159,10 @@ pub struct Workflow {
     /// shown there.
     #[cfg(not(target_arch = "wasm32"))]
     simulate_request: (u64, bool),
+    /// The latest run of the Data Engineering or Exploratory Analysis section, and while it is
+    /// still going its command: only its answer may be shown there.
+    #[cfg(not(target_arch = "wasm32"))]
+    rows_request: (u64, Option<&'static str>),
     /// The Georeference section's latest attempt (Check Fit, Compare All or Apply, a refused one too):
     /// only its answer may be shown there.
     #[cfg(not(target_arch = "wasm32"))]
@@ -260,6 +274,17 @@ pub(crate) fn forget_similar(workflow: &mut Workflow) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         workflow.similar_request = None;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = workflow;
+}
+
+/// Leaves a profile or an exploration under way to itself: how it ends isn't shown in a project
+/// opened since, nor in another section.
+pub(crate) fn forget_rows(workflow: &mut Workflow) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        workflow.rows_request = (workflow.rows_request.0.wrapping_add(1), None);
     }
     #[cfg(target_arch = "wasm32")]
     let _ = workflow;
@@ -395,7 +420,22 @@ pub struct Job {
     section: &'static str,
     /// Stops it, and counts its progress.
     control: std::sync::Arc<rustgis_engine::analysis::control::Control>,
+    /// The recording it was started in: its step goes to no other.
+    recording: Option<u64>,
     kind: JobKind,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Job {
+    /// Its name, when it will add a step to the active recording as it lands.
+    pub(crate) fn recorded_name(&self, app: &RustGisApp) -> Option<&'static str> {
+        let recorded = self.recording.is_some() && self.recording == app.current_recording_gen() && !self.control.is_cancelled();
+        let records = match &self.kind {
+            JobKind::Tool { .. } => true,
+            JobKind::Raster { command, params, .. } => app.records_command(command, params),
+        };
+        (recorded && records).then_some(self.name)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -519,6 +559,9 @@ pub struct Trending {
     /// Its place among the project's work under way: a trend that lands after another project
     /// opened is dropped.
     pub id: u64,
+    /// The map it was run on ([`rustgis_engine::map::Map::instance_id`]): a trend that lands with
+    /// another map in view is dropped, as `cube.trend` adds to the map in view.
+    pub map: u64,
     pub params: Value,
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -593,7 +636,7 @@ fn georef_fitted(app: &RustGisApp) -> bool {
 /// The table's rows as marks on the map while the Georeference section shows (#5324).
 pub(crate) fn georef_marks(app: &RustGisApp) -> Vec<crate::georefmarks::Mark> {
     // Not while Pick and Apply refuse the table's system for this map: its places would land where no point is.
-    if app.ui.right != Some(crate::RightPane::Workflows) || app.workflow.section != "georeference" || georef_entry_error(app).is_some() {
+    if !georef_shows_marks(app) {
         return Vec::new();
     }
     // Without the scan's pixels only the image points are left out: the map points and residual lines still show.
@@ -603,7 +646,7 @@ pub(crate) fn georef_marks(app: &RustGisApp) -> Vec<crate::georefmarks::Mark> {
     let kept = layer
         .and_then(|r| r.georef.as_ref())
         .and_then(|saved| app.workflow.georef_kept.as_ref().filter(|(_, held, _)| held == saved))
-        .and_then(|(_, _, fit)| fit.clone());
+        .and_then(|(_, _, fit)| fit.as_ref().ok().cloned());
     let raster = layer.filter(|r| r.georef.is_none()).and_then(|r| r.preview_ok("showing the raster workflow form"));
     let image_at = |col: f64, row: f64| {
         if let Some(fit) = &kept {
@@ -622,6 +665,90 @@ pub(crate) fn georef_marks(app: &RustGisApp) -> Vec<crate::georefmarks::Mark> {
     crate::georefmarks::marks(&app.workflow.georef, georef_entry_crs(app), image_at, residuals.map(Vec::as_slice))
 }
 
+/// The points the active fitted scan was fitted with, as table rows, the system they are in and the transformation's
+/// label: what Load Fit's Points puts back in the table (#5625). It reads the saved fit as the engine does and refuses
+/// what it wouldn't (a point that isn't four numbers and a switch, more than the limit), saying why: a table with fewer
+/// points than the fit would make another fit without a word.
+fn georef_saved_rows(app: &RustGisApp) -> Result<(GeorefRows, Crs, &'static str), String> {
+    let none = || tl!("This scan's fit holds no points to load").to_string();
+    let saved = georef_active_raster(app).and_then(|l| l.raster.as_ref()?.georef.as_ref()).ok_or_else(none)?;
+    let crs = match saved.get("pointsCrs") {
+        None | Some(Value::Null) => Crs::LonLat,
+        Some(Value::String(text)) => Crs::parse_coded(text)?,
+        Some(v) => {
+            let code = v
+                .as_u64()
+                .and_then(|c| u32::try_from(c).ok())
+                .ok_or_else(|| tl!("The fit's points system isn't an EPSG code").to_string())?;
+            Crs::from_epsg(code)
+                .ok_or_else(|| crate::i18n::fmt("The fit's points system EPSG:{code} isn't known", &[("code", &code.to_string())]))?
+        }
+    };
+    let points = saved.get("points").and_then(Value::as_array).filter(|p| !p.is_empty()).ok_or_else(none)?;
+    let max = rustgis_engine::analysis::georef::MAX_POINTS;
+    if points.len() > max {
+        return Err(crate::i18n::fmt("The fit holds more than {max} points", &[("max", &max.to_string())]));
+    }
+    let bad = || tl!("The fit's saved points aren't readable: type the points in again and apply").to_string();
+    let rows = points
+        .iter()
+        .map(|p| {
+            let p = p.as_array().filter(|p| p.len() == 4 || p.len() == 5).ok_or_else(bad)?;
+            let cell = |i: usize| p.get(i).and_then(Value::as_f64).filter(|v| v.is_finite()).map(|v| v.to_string()).ok_or_else(bad);
+            // The engine reads a switch as true/false or 1/0 (`gcps`): a point saved as 0 stays off.
+            let on = match p.get(4) {
+                None => true,
+                Some(Value::Bool(b)) => *b,
+                Some(v) => match v.as_f64() {
+                    Some(x) if x == 0.0 || x == 1.0 => x == 1.0,
+                    _ => return Err(bad()),
+                },
+            };
+            Ok((on, [cell(0)?, cell(1)?, cell(2)?, cell(3)?]))
+        })
+        .collect::<Result<GeorefRows, String>>()?;
+    // The engine also takes QGIS's and GDAL's names (helmert, polynomial1, tps): the id is the same transform.
+    let id = saved.get("transform").and_then(Value::as_str).and_then(rustgis_engine::analysis::georef::Kind::parse).map(|k| k.id());
+    let label = id
+        .and_then(|id| GEOREF_CHOICES.iter().find(|(_, i)| *i == id))
+        .map(|(label, _)| *label)
+        .ok_or_else(|| tl!("The fit's transformation isn't one the table offers").to_string())?;
+    Ok((rows, crs, label))
+}
+
+/// Whether the active fitted scan's saved fit holds points to load: a cheap look, for the frame that draws the button.
+fn georef_has_saved_points(app: &RustGisApp) -> bool {
+    georef_active_raster(app)
+        .and_then(|l| l.raster.as_ref()?.georef.as_ref())
+        .is_some_and(|saved| saved.get("points").and_then(Value::as_array).is_some_and(|p| !p.is_empty()))
+}
+
+/// Puts the active fitted scan's saved points in the table, in their own system and with their transformation, so an old
+/// fit that is refused can be made again with Apply (#5625). Only over a table with nothing typed in it. The pane's Apply
+/// sends no output system, cell size or resampling, so the engine's defaults make the new fit, as for any Apply.
+fn georef_load_saved(app: &mut RustGisApp) {
+    if has_typed_points(&app.workflow) {
+        return;
+    }
+    // A load that is refused changes nothing but the message: the answer shown and a fit running stay.
+    let (rows, crs, label) = match georef_saved_rows(app) {
+        Ok(found) => found,
+        Err(why) => {
+            app.workflow.error = Some(why);
+            return;
+        }
+    };
+    forget_georef_answer(&mut app.workflow);
+    // The scan the points came from owns them, so a layer another section picks before the next claim can't take them.
+    let owner = georef_active_raster(app).map(|l| (app.session.map().instance_id(), l.instance_id()));
+    let w = &mut app.workflow;
+    w.georef = rows;
+    w.georef_selected = None;
+    georef_set_owner(w, owner);
+    w.georef_table_crs = Some(crs);
+    w.transform = label.into();
+}
+
 /// Makes the active scan's kept fit again when it is another one than the last frame's (#5493).
 fn refresh_kept_fit(app: &mut RustGisApp) {
     let layer = georef_active_raster(app);
@@ -633,7 +760,7 @@ fn refresh_kept_fit(app: &mut RustGisApp) {
     // Compared by value (at most a thousand points a frame): the saved fit is copied only when it is another one.
     if app.workflow.georef_kept.as_ref().is_none_or(|(i, held, _)| *i != id || held != saved) {
         let saved = saved.clone();
-        let fit = rustgis_engine::cmd::imagery::KeptFit::of(&saved).ok().map(std::sync::Arc::new);
+        let fit = rustgis_engine::cmd::imagery::KeptFit::of(&saved).map(std::sync::Arc::new);
         app.workflow.georef_kept = Some((id, saved, fit));
     }
 }
@@ -651,8 +778,12 @@ fn image_position(app: &mut RustGisApp, c: rustgis_engine::geom::Coord) -> Resul
         }
         let id = layer.map(|l| l.id).ok_or_else(|| tl!("Choose a raster layer").to_string())?;
         // The pane's cached fit is used while it matches the layer's saved fit; otherwise the engine makes it for this click.
-        if let Some(kept) =
-            app.workflow.georef_kept.as_ref().filter(|(_, held, _)| raster.georef.as_ref() == Some(held)).and_then(|k| k.2.clone())
+        if let Some(kept) = app
+            .workflow
+            .georef_kept
+            .as_ref()
+            .filter(|(_, held, _)| raster.georef.as_ref() == Some(held))
+            .and_then(|k| k.2.as_ref().ok().cloned())
         {
             return kept.file_of(c.x, c.y);
         }
@@ -772,6 +903,7 @@ fn georef_target(app: &RustGisApp) -> Result<(u32, String), String> {
 /// `ui.georeference {"layer"}`: the Georeference section on that raster layer. Points typed for another layer
 /// are not dropped unasked: the question is shown ([`confirm_georeference`]) and the section stays as it was.
 pub(crate) fn open_georeference(app: &mut RustGisApp, p: &Value) -> Result<(), String> {
+    forget_other_projects_points(app);
     let id = app.session.layer_id(p)?;
     let map = app.session.map();
     let layer = match map.layer(id) {
@@ -1098,6 +1230,65 @@ fn forget_georef_answer(w: &mut Workflow) {
     }
 }
 
+/// A click on a mark of the table's rows (`hit`, from [`georef_mark_at`]) selects its row (#5794) and returns `true`. While a
+/// pick still waits for its clicks the click is the pick's instead and places a point (the map takes the pick's click first,
+/// and this check repeats that rule, so a caller that doesn't check first still gets it). A click on the empty map (no `hit`)
+/// keeps the selection.
+pub(crate) fn georef_click_mark(app: &mut RustGisApp, hit: Option<(usize, bool)>) -> bool {
+    if app.workflow.pick.as_ref().is_some_and(|p| p.points.len() < p.needed) {
+        return false;
+    }
+    let Some((row, _)) = hit else { return false };
+    app.workflow.georef_selected = Some(row);
+    true
+}
+
+/// Where the layer of a table that keeps its rows changes (#5794): a selection belongs to the layer the table was typed for, so
+/// another layer, or none, ends it. The same one keeps it, and so does a table that had none (its rows are the same when one is
+/// chosen). Emptying the table (`forget_other_projects_points`, `georef_claim`) clears the selection itself.
+fn georef_set_owner(w: &mut Workflow, owner: Option<(u64, u64)>) {
+    if w.georef_owner.is_some() && w.georef_owner != owner {
+        w.georef_selected = None;
+    }
+    w.georef_owner = owner;
+}
+
+/// A row taken out moves the selection of a later one up with it and ends the selection of its own.
+fn georef_selected_after_removal(w: &mut Workflow, removed: Option<usize>) {
+    match (removed, w.georef_selected) {
+        (Some(r), Some(s)) if r == s => w.georef_selected = None,
+        (Some(r), Some(s)) if r < s => w.georef_selected = Some(s - 1),
+        _ => {}
+    }
+}
+
+/// The mark under the pointer (`hit`, from [`georef_mark_at`]; none when the pointer is off the marks or the map): its row is
+/// the one the table shows hovered. True when that changed.
+pub(crate) fn georef_set_hover(app: &mut RustGisApp, hit: Option<(usize, bool)>) -> bool {
+    let row = hit.map(|(row, _)| row);
+    std::mem::replace(&mut app.workflow.georef_hover_mark, row) != row
+}
+
+/// Whether the section shows the table's marks on the map (#5324).
+fn georef_shows_marks(app: &RustGisApp) -> bool {
+    app.ui.right == Some(crate::RightPane::Workflows) && app.workflow.section == "georeference" && georef_entry_error(app).is_none()
+}
+
+/// The rows whose marks and table row are emphasised (#5794): the row under the pointer in the table, the row of the mark
+/// under it on the map and the selected one, in order and once each. None while the marks aren't shown, and no row that
+/// isn't in the table.
+pub(crate) fn georef_emphasis(app: &RustGisApp) -> Vec<usize> {
+    if !georef_shows_marks(app) {
+        return Vec::new();
+    }
+    let w = &app.workflow;
+    let mut rows: Vec<usize> =
+        [w.georef_hover_row, w.georef_hover_mark, w.georef_selected].into_iter().flatten().filter(|r| *r < w.georef.len()).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    rows
+}
+
 /// Ends the edit of a row, with the pick that was giving it its points: only an edit ends it, a pick that adds rows stays.
 fn georef_end_edit(w: &mut Workflow) {
     if w.georef_edit.take().is_some() {
@@ -1114,9 +1305,12 @@ fn georef_edit_after_removal(w: &mut Workflow, removed: Option<usize>) {
     }
 }
 
-/// Ends the edit of a row (and its pick) from outside the pane: Esc and the tools are taken by the shortcuts before it draws.
-pub(crate) fn georef_cancel_edit(w: &mut Workflow) {
+/// Ends the edit of a row (and its pick) and the selection of one (#5794) from outside the pane: Esc and the tools are taken by
+/// the shortcuts before it draws.
+pub(crate) fn georef_end_edit_and_selection(w: &mut Workflow) {
     georef_end_edit(w);
+    w.georef_selected = None;
+    w.georef_move = None;
 }
 
 /// The scan a mark's drag was started on: its map, its layer and whether it is fitted, as the marks are placed by that. The
@@ -1130,6 +1324,73 @@ pub(crate) fn georef_drag_target(app: &RustGisApp) -> Option<(u64, u64, bool, us
     Some((app.session.map().instance_id(), layer.instance_id(), raster.georef.is_some(), pixels))
 }
 
+/// The scan the Georeference section can move by hand (#5876): the section's raster when it is a scan laid over the map and not
+/// fitted (it has a placement and no coordinates of its own). Its id, its map's and layer's instances, and the box it lies over.
+pub(crate) fn georef_scan_movable(app: &RustGisApp) -> Option<(u32, (u64, u64), [f64; 4])> {
+    let layer = georef_active_raster(app)?;
+    let raster = layer.raster.as_ref()?;
+    let held = raster.data.as_ref()?.preview_ok("checking whether the scan can be moved");
+    if raster.georef.is_some() || held.georeferenced {
+        return None;
+    }
+    Some((layer.id, (app.session.map().instance_id(), layer.instance_id()), raster.placement?))
+}
+
+/// Whether the view lets a scan be moved by hand: the Web Mercator map, facing north and looking straight down, with the Explore tool
+/// (a drag off the scan pans with it; Select draws a box and the other tools have their own). On a globe, a turned or a tilted
+/// map the box on the screen is not the box in degrees.
+pub(crate) fn georef_move_view_ok(app: &RustGisApp) -> bool {
+    georef_move_flat(app) && app.session.tool == rustgis_engine::Tool::Explore
+}
+
+/// The map is Web Mercator, faces north and looks straight down. Any other projection bends meridians or parallels, and the
+/// box read from two corners would not be the one the preview shows.
+fn georef_move_flat(app: &RustGisApp) -> bool {
+    let m = app.session.map();
+    m.projection == rustgis_engine::map::Projection::WebMercator && m.camera.pitch == 0.0 && m.camera.bearing == 0.0
+}
+
+/// The scan being moved by hand, with the box it lies over, while the toggle is on and all it needs holds: the section
+/// shows, the scan is the one the toggle was pressed for and can still be moved, and no pick waits for its clicks (so a
+/// drag never competes with placing a point).
+pub(crate) fn georef_move_active(app: &RustGisApp) -> Option<(u32, [f64; 4])> {
+    let key = app.workflow.georef_move?;
+    let shown = app.ui.shows(crate::RightPane::Workflows) && app.workflow.section == "georeference";
+    let (id, now, bbox) = georef_scan_movable(app)?;
+    (shown && now == key && app.workflow.pick.is_none() && georef_move_view_ok(app)).then_some((id, bbox))
+}
+
+/// Ends the toggle when what it needs no longer holds: another layer or section, the pane closed, a pick started, the scan
+/// fitted or gone.
+pub(crate) fn georef_move_settle(app: &mut RustGisApp) {
+    if app.workflow.georef_move.is_some() && georef_move_active(app).is_none() {
+        app.workflow.georef_move = None;
+    }
+}
+
+/// The Move Scan toggle: on for the section's scan, ending the pick or the row's Edit that waits for clicks.
+pub(crate) fn georef_toggle_move(app: &mut RustGisApp) {
+    if app.workflow.georef_move.take().is_some() {
+        return;
+    }
+    let Some((_, key, _)) = georef_scan_movable(app) else { return };
+    // The Explore tool pans with a drag off the scan: with Select a drag off it is a box, with another tool the tool's own.
+    if app.session.tool != rustgis_engine::Tool::Explore
+        && let Err(why) = app.run("tool.set", json!({"tool": "explore"}))
+    {
+        app.workflow.error = Some(why);
+        return;
+    }
+    app.workflow.pick = None;
+    app.workflow.georef_edit = None;
+    app.workflow.georef_move = Some(key);
+}
+
+/// Lays the scan `layer` over `bbox` (a drag let go): one command, so one Undo step. Why it can't says so.
+pub(crate) fn georef_move_scan_to(app: &mut RustGisApp, layer: u32, bbox: [f64; 4]) {
+    app.workflow.error = app.run("raster.moveScan", json!({"layer": layer, "extent": bbox})).err();
+}
+
 /// Starts (or, on the row being edited, ends) the edit of row `row`: the next two map clicks, the image point and then the
 /// map point, give it its points again, and no row is added meanwhile.
 fn georef_toggle_edit(w: &mut Workflow, row: usize) {
@@ -1137,6 +1398,7 @@ fn georef_toggle_edit(w: &mut Workflow, row: usize) {
     georef_end_edit(w);
     w.georef_image = None;
     if !ending {
+        w.georef_move = None;
         w.georef_edit = Some(row);
         w.pick = Some(Pick { purpose: GCP_PURPOSE, needed: 2, points: Vec::new() });
     }
@@ -1163,17 +1425,46 @@ fn georef_layer_picked(app: &mut RustGisApp, picked: &str) {
         Some(key) => {
             forget_georef_answer(&mut app.workflow);
             app.workflow.layer = picked.to_string();
-            app.workflow.georef_owner = Some(key);
+            georef_set_owner(&mut app.workflow, Some(key));
             georef_claim(app);
         }
         None => {
             if !has_typed_points(&app.workflow) {
                 forget_georef_answer(&mut app.workflow);
                 app.workflow.layer = picked.to_string();
-                app.workflow.georef_owner = None;
+                georef_set_owner(&mut app.workflow, None);
             }
         }
     }
+}
+
+/// Empties the table when another project replaced the one its points were typed in (#5625). The points belong to the
+/// project they were typed in: a new or another project has none of its maps, and the points go with it. A map or layer
+/// removed inside the project keeps them, with the notice in [`georef_claim`] (and Undo brings it back). Run before the
+/// section asks anything about the table, drawn or not.
+fn forget_other_projects_points(app: &mut RustGisApp) {
+    let opened = app.session.opened;
+    if app.workflow.georef_project.is_some_and(|p| p != opened) {
+        // Typed points are input that goes with the closed project: say how many, as a removed layer says its notice.
+        let typed = app.workflow.georef.iter().filter(|(_, cells)| cells.iter().any(|c| !c.trim().is_empty())).count();
+        if typed > 0 {
+            let said = crate::i18n::fmt(
+                "Dropped {n} typed control point(s) of the closed project from the Georeference table",
+                &[("n", &typed.to_string())],
+            );
+            app.session.notify(said, false);
+        }
+        let w = &mut app.workflow;
+        // The shared result and error stay: a job of the new project may have landed before this first draw.
+        let (result, error) = (w.result.take(), w.error.take());
+        forget_georef_answer(w);
+        (w.result, w.error) = (result, error);
+        (w.georef, w.georef_owner, w.georef_gone, w.georef_table_crs, w.georef_crs_replace) = (Vec::new(), None, None, None, None);
+        w.georef_selected = None;
+        // The layer the section showed is the closed project's too: a same-named raster of the new one isn't chosen by it.
+        w.layer.clear();
+    }
+    app.workflow.georef_project = Some(opened);
 }
 
 /// Keeps the table's points with their layer: with rows, the layer they were typed for is the one the section
@@ -1182,6 +1473,7 @@ fn georef_layer_picked(app: &mut RustGisApp, picked: &str) {
 /// silently reassigned to another raster: the owner stays recorded as gone and `workflow.layer` is cleared until
 /// the user discards or clears them. No rows, no owner.
 fn georef_claim(app: &mut RustGisApp) {
+    forget_other_projects_points(app);
     let owner_in_project =
         app.workflow.georef_owner.is_some_and(|key| app.session.project.maps.iter().any(|map| raster_of(map, key).is_some()));
     let w = &mut app.workflow;
@@ -1190,7 +1482,8 @@ fn georef_claim(app: &mut RustGisApp) {
         if w.georef_owner.is_some_and(|key| raster_of(map, key).is_none()) {
             forget_georef_answer(w);
         }
-        w.georef_owner = None;
+        georef_set_owner(w, None);
+        w.georef_selected = None;
         return;
     }
     match w.georef_owner {
@@ -1217,11 +1510,11 @@ fn georef_claim(app: &mut RustGisApp) {
             }
             None => {
                 forget_georef_answer(w);
-                w.georef_owner = map.layer_by_name(&w.layer).filter(|l| l.is_raster()).map(|l| (map.instance_id(), l.instance_id()));
+                georef_set_owner(w, map.layer_by_name(&w.layer).filter(|l| l.is_raster()).map(|l| (map.instance_id(), l.instance_id())));
             }
         },
         None => {
-            w.georef_owner = map.layer_by_name(&w.layer).filter(|l| l.is_raster()).map(|l| (map.instance_id(), l.instance_id()));
+            georef_set_owner(w, map.layer_by_name(&w.layer).filter(|l| l.is_raster()).map(|l| (map.instance_id(), l.instance_id())));
         }
     }
 }
@@ -1246,9 +1539,10 @@ fn show_georeference(app: &mut RustGisApp, key: (u64, u64)) -> Result<(), String
     let owner_changed = w.georef_owner != Some(key);
     if owner_changed {
         w.georef.clear();
+        w.georef_selected = None;
         w.georef_crs_replace = None;
     }
-    w.georef_owner = Some(key);
+    georef_set_owner(w, Some(key));
     if owner_changed || w.section != "georeference" || w.layer != name {
         forget_georef_answer(w);
     }
@@ -1294,7 +1588,7 @@ pub fn confirm_georeference(app: &mut RustGisApp, ctx: &egui::Context) {
 }
 
 /// Takes the map clicks of a control point pick: the first on the image, the second where it
-/// belongs, then a row is added and the pick waits for the next.
+/// belongs, then a row is added (or, while a row's Edit is on, that row gets its points) and the pick waits for the next.
 fn georef_pick(app: &mut RustGisApp) {
     // An edit lasts while its pick does and its row is there (the table may have been reloaded or the pick turned off).
     if app.workflow.georef_edit.is_some_and(|row| row >= app.workflow.georef.len())
@@ -1386,8 +1680,9 @@ fn georef_table(
     residuals: Option<&[Value]>,
     heads: &[String; 4],
     projected: bool,
-) -> (Option<usize>, Option<usize>) {
-    let (mut remove, mut edit) = (None, None);
+    emphasis: &[usize],
+) -> (Option<usize>, Option<usize>, Option<usize>) {
+    let (mut remove, mut edit, mut hovered) = (None, None, None);
     if rows.is_empty() {
         ui.label(egui::RichText::new(tl!("No control points yet.")).small().weak());
     } else {
@@ -1437,6 +1732,8 @@ fn georef_table(
                 body.rows(height, rows.len(), |mut row| {
                     let i = row.index();
                     let Some((on, cells)) = rows.get_mut(i) else { return };
+                    // The row of a hovered or selected mark shows as selected: its marks have their ring (#5794).
+                    row.set_selected(emphasis.contains(&i));
                     row.col(|ui| {
                         // The point's number is beside its box, as the errors name it ("Point 3: ...").
                         let n = (i + 1).to_string();
@@ -1489,6 +1786,9 @@ fn georef_table(
                             remove = Some(i);
                         }
                     });
+                    if row.response().contains_pointer() {
+                        hovered = Some(i);
+                    }
                 });
             });
     }
@@ -1496,7 +1796,7 @@ fn georef_table(
     if let Some(i) = remove {
         rows.remove(i);
     }
-    (edit, remove)
+    (edit, remove, hovered)
 }
 
 /// The `transform` a choice sends for `points` control points: none for shift and scale, and for
@@ -1575,7 +1875,8 @@ fn convert_layer(app: &mut RustGisApp) -> Result<(), String> {
 
 /// Runs a workflow's command: on the desktop the slow ones on a thread of their own
 /// ([`background`]), Line Of Sight over a raster read in place once its file is read on one
-/// (#4597), Simulation once its points are made on one (#5622), the rest here.
+/// (#4597), Simulation once its points are made on one (#5622), a profile or an exploration once the
+/// layer's rows are read on one (#5768), the rest here.
 fn run(app: &mut RustGisApp, id: &str, p: Value) {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((command, name)) = background(id) {
@@ -1601,6 +1902,15 @@ fn run(app: &mut RustGisApp, id: &str, p: Value) {
         (app.workflow.result, app.workflow.error) = (None, None);
         // As above: the section hears how it went as it lands.
         let _ = crate::readjob::run_workflow_simulation(app, p, request);
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(command) = ["data.profile", "data.explore"].into_iter().find(|command| *command == id) {
+        let request = app.workflow.rows_request.0.wrapping_add(1);
+        app.workflow.rows_request = (request, Some(command));
+        (app.workflow.result, app.workflow.error) = (None, None);
+        // As above.
+        let _ = crate::readjob::run_workflow_rows(app, command, p, request);
         return;
     }
     run_now(app, id, p);
@@ -1708,6 +2018,28 @@ pub(crate) fn simulation_ran(app: &mut RustGisApp, request: u64, landed: crate::
     };
     (app.workflow.result, app.workflow.error) = match ran {
         Ok(made) => (Some(made), None),
+        Err(why) => (None, Some(why)),
+    };
+}
+
+/// Shows how the `command` run numbered `request` (a profile or an exploration of a layer) went as it
+/// lands, while its section is open and has run no other since. It changes no layer, so the map isn't
+/// drawn again.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn rows_ran(app: &mut RustGisApp, command: &str, request: u64, landed: crate::Landed) {
+    if app.workflow.rows_request.0 != request {
+        return;
+    }
+    app.workflow.rows_request.1 = None;
+    if app.workflow.section != (if command == "data.profile" { "profile" } else { "explore" }) {
+        return;
+    }
+    let ran = match landed {
+        crate::Landed::Ran(ran) => ran,
+        crate::Landed::NotRun(why) => Err(why),
+    };
+    (app.workflow.result, app.workflow.error) = match ran {
+        Ok(found) => (Some(found), None),
         Err(why) => (None, Some(why)),
     };
 }
@@ -1849,7 +2181,7 @@ fn start(app: &mut RustGisApp, command: &'static str, name: &'static str, p: Val
     };
     match kind {
         Ok(kind) => {
-            app.workflow.job = Some(Job { name, section: app.workflow.section, control, kind });
+            app.workflow.job = Some(Job { name, section: app.workflow.section, control, recording: app.current_recording_gen(), kind });
             (app.workflow.result, app.workflow.error) = (None, None);
         }
         Err(e) => show(app, Err(e)),
@@ -1927,14 +2259,14 @@ pub fn land_job(app: &mut RustGisApp) -> bool {
         }
         JobKind::Tool { id, slot } => {
             let Some(done) = take(&slot) else { return false };
-            let r = gp::tool_complete(&mut app.session, id, done).and_then(|_| app.finish_gp(id));
+            let r = gp::tool_complete(&mut app.session, id, done).and_then(|_| app.finish_gp(id, job.recording));
             show_job(app, job.section, r, mark);
         }
         JobKind::Raster { id, command, params, admitted, slot } => match take(&slot) {
             // Added by its command, as if it had run here.
             Some(Ok(made)) => match workflows::raster_land(&mut app.session, id, made) {
                 Ok(true) => {
-                    let result = app.finish_raster(command, id, &admitted, &params);
+                    let result = app.finish_raster(command, id, &admitted, &params, job.recording);
                     show_job(app, job.section, result, mark);
                 }
                 Ok(false) => dropped(app, job.section, job.name),
@@ -2242,6 +2574,9 @@ fn pick_button(app: &mut RustGisApp, ui: &mut Ui, purpose: &'static str, needed:
     let active = app.workflow.pick.as_ref().is_some_and(|p| p.purpose == purpose) && !editing;
     if ui.selectable_label(active, tl!(label)).clicked() {
         app.workflow.georef_edit = None;
+        if purpose == GCP_PURPOSE {
+            app.workflow.georef_move = None;
+        }
         app.workflow.pick = if active { None } else { Some(Pick { purpose, needed, points: Vec::new() }) };
     }
 }
@@ -2270,6 +2605,8 @@ fn settle_section(app: &mut RustGisApp) {
 /// Function Editor so Apply and Add Step honor the same choices.
 pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     settle_section(app);
+    // Before any section's picker: the closed project's layer name goes once, and a layer picked since stays.
+    forget_other_projects_points(app);
     // Follow the admitted raster before the shared picker replaces a vanished name.
     crate::spectralui::follow_rename(app);
     egui::ComboBox::from_id_salt("wf_section")
@@ -2326,6 +2663,10 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         if (w.section == "similar" || w.section == "network") && w.layer != layer {
             forget_similar(w);
             forget_route(w);
+            (w.result, w.error) = (None, None);
+        }
+        if matches!(w.section, "profile" | "explore") && w.layer != layer {
+            forget_rows(w);
             (w.result, w.error) = (None, None);
         }
         if w.section == "georeference" && w.georef_owner.is_none() && w.layer != layer {
@@ -2737,10 +3078,22 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         }
         "profile" | "explore" => {
             heading(ui, if app.workflow.section == "profile" { "Profile every field" } else { "Histograms and correlations" });
+            let before = app.workflow.layer.clone();
             combo(ui, "wf_p", "Layer", &mut app.workflow.layer, &features);
+            if app.workflow.layer != before {
+                forget_rows(&mut app.workflow);
+                (app.workflow.result, app.workflow.error) = (None, None);
+            }
             let cmd = if app.workflow.section == "profile" { "data.profile" } else { "data.explore" };
             if ui.button(tl!("Run")).clicked() {
                 run(app, cmd, json!({"layer": app.workflow.layer}));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if app.workflow.rows_request.1 == Some(cmd) {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(tl!("Running…"));
+                });
             }
         }
         "similar" => {
@@ -2904,13 +3257,27 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             let heads = georef_heads(georef_entry_crs(app));
             let residuals = app.workflow.result.as_ref().filter(|_| fitted).and_then(|r| r["residuals"].as_array());
             let projected = !crate::georefcrs::is_degrees(georef_entry_crs(app));
-            let (edit, removed) =
-                georef_table(ui, &mut app.workflow.georef, app.workflow.georef_edit, residuals.map(Vec::as_slice), &heads, projected);
+            let emphasis = georef_emphasis(app);
+            let (edit, removed, hovered) = georef_table(
+                ui,
+                &mut app.workflow.georef,
+                app.workflow.georef_edit,
+                residuals.map(Vec::as_slice),
+                &heads,
+                projected,
+                &emphasis,
+            );
+            if app.workflow.georef_hover_row != hovered {
+                // The map reads it later in this frame; one more frame shows the row there and clears the old one.
+                ui.ctx().request_repaint();
+            }
+            app.workflow.georef_hover_row = hovered;
             if residuals.is_some() || compared {
                 let note = crate::i18n::fmt("Residuals in map units are in {crs}", &[("crs", &georef_entry_crs(app).label())]);
                 ui.label(egui::RichText::new(note).small().weak());
             }
             georef_edit_after_removal(&mut app.workflow, removed);
+            georef_selected_after_removal(&mut app.workflow, removed);
             if let Some(row) = edit {
                 georef_toggle_edit(&mut app.workflow, row);
             }
@@ -2925,6 +3292,20 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 } else {
                     pick_button(app, ui, GCP_PURPOSE, 2, "Pick on Map");
                 }
+                // A scan laid over the map, not yet fitted, can be put nearer its place by hand first (#5876).
+                if georef_scan_movable(app).is_some() {
+                    let flat = georef_move_flat(app);
+                    let on = app.workflow.georef_move.is_some();
+                    let button = ui
+                        .add_enabled(flat, egui::Button::selectable(on, tl!("Move Scan")))
+                        .on_hover_text(tl!("Drag the scan over the map to move it, or a corner of it to scale it"))
+                        .on_disabled_hover_text(tl!(
+                            "Move Scan needs the Web Mercator map facing north and looking straight down: leave the globe or another projection, Reset North and level the tilt"
+                        ));
+                    if button.clicked() {
+                        georef_toggle_move(app);
+                    }
+                }
                 if ui.button(tl!("Add Row")).on_hover_text(tl!("Type the point's numbers yourself")).clicked() {
                     app.workflow.georef.push((true, Default::default()));
                 }
@@ -2932,6 +3313,16 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             ui.horizontal_wrapped(|ui| {
                 if ui.button(tl!("Load Points…")).clicked() {
                     georefpoints::load(app);
+                }
+                // A fitted scan's own points come back with one click, over an empty table only.
+                if !has_typed_points(&app.workflow)
+                    && georef_has_saved_points(app)
+                    && ui
+                        .button(tl!("Load Fit's Points"))
+                        .on_hover_text(tl!("Fill the table with the points this scan was fitted with. Apply then uses the points' system, an automatic cell size and bilinear resampling (nearest for a palette image)"))
+                        .clicked()
+                {
+                    georef_load_saved(app);
                 }
                 let mut format = None;
                 ui.menu_button(tl!("Save Points…"), |ui| {
@@ -2967,6 +3358,15 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     ui.label(egui::RichText::new(editing).small().strong());
                 }
                 ui.label(egui::RichText::new(next).small().weak());
+            }
+            // A fitted scan whose fit can't be made again draws no image points: say why, as a click on it does.
+            let unmade = georef_active_raster(app)
+                .and_then(|l| l.raster.as_ref()?.georef.as_ref())
+                .and_then(|saved| app.workflow.georef_kept.as_ref().filter(|(_, held, _)| held == saved))
+                .and_then(|(_, _, fit)| fit.as_ref().err().cloned());
+            if let Some(why) = unmade {
+                let note = crate::i18n::fmt("The image points are not drawn: {why}", &[("why", &why)]);
+                ui.label(egui::RichText::new(note).small().weak());
             }
             let choices: Vec<String> = GEOREF_CHOICES.iter().map(|(label, _)| label.to_string()).collect();
             if !choices.contains(&app.workflow.transform) {
@@ -3877,6 +4277,7 @@ fn trend(app: &mut RustGisApp, ui: &mut Ui, rasters: &[String]) {
             let r = Trending {
                 total: job.total(),
                 id,
+                map: app.session.map().instance_id(),
                 params: p,
                 cancel: Default::default(),
                 done: Default::default(),
@@ -3928,6 +4329,7 @@ pub fn land_trend(app: &mut RustGisApp) -> bool {
     let cancelled = r.cancel.load(Ordering::Relaxed);
     // Still the project it was run in (`false` once another opened).
     let current = app.session.download_done(r.id);
+    let same_map = app.session.map().instance_id() == r.map;
     app.workflow.trend.running = None;
     let mark = app.session.notice_mark();
     match res {
@@ -3936,6 +4338,13 @@ pub fn land_trend(app: &mut RustGisApp) -> bool {
         // Another project opened meanwhile: nothing added, and said.
         Ok(_) if !current => {
             show_job(app, "trend", Err(tl!("The trend finished after another project was opened, so it wasn't added").to_string()), mark);
+        }
+        // Another map in view: its layers would go there. Said in Messages too, so a closed pane
+        // doesn't hide it.
+        Ok(_) if !same_map => {
+            let said = tl!("The trend finished with another map in view, so it wasn't added").to_string();
+            crate::panes::notify_failure_once(app, mark, &said);
+            show_job(app, "trend", Err(said), mark);
         }
         Ok((rasters, dates)) => {
             p["ran"] = json!(rustgis_engine::cmd::cube::land(&mut app.session, rasters, dates));
@@ -5324,7 +5733,7 @@ mod tests {
             p[2] = json!(p[2].as_f64().unwrap() + 1.0);
         }
         let other = rustgis_engine::cmd::imagery::KeptFit::of(&moved).unwrap();
-        app.workflow.georef_kept = Some((instance, saved, Some(std::sync::Arc::new(other))));
+        app.workflow.georef_kept = Some((instance, saved, Ok(std::sync::Arc::new(other))));
         let err = image_position(&mut app, here).unwrap_err();
         assert!(err.contains("outside the image"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
@@ -5389,6 +5798,477 @@ mod tests {
         let marks = georef_marks(&app);
         assert_eq!(marks[0].map, Some(image), "row 1's map point is where row 2's image point is");
         assert_eq!(georef_mark_at(&app, to_screen(image).unwrap(), to_screen), Some((1, false)));
+    }
+
+    /// Two typed rows on the 2 × 2 scan, and a screen where a degree is 100 pixels: the places of row 1's marks and row 2's.
+    fn two_rows_on_screen(app: &mut RustGisApp) -> (fn(rustgis_engine::geom::Coord) -> Option<egui::Pos2>, [egui::Pos2; 4]) {
+        fn to_screen(c: rustgis_engine::geom::Coord) -> Option<egui::Pos2> {
+            Some(egui::pos2(c.x as f32 * 100.0, c.y as f32 * 100.0))
+        }
+        let (a, _) = two_rasters(app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        type_points(app);
+        app.workflow.georef[0].1 = ["0.5".into(), "0.5".into(), "3".into(), "4".into()];
+        app.workflow.georef.push((true, ["1.5".into(), "1.5".into(), "7".into(), "8".into()]));
+        let marks = georef_marks(app);
+        let at = |m: Option<rustgis_engine::geom::Coord>| to_screen(m.expect("drawn")).unwrap();
+        let places = [at(marks[0].image), at(marks[0].map), at(marks[1].image), at(marks[1].map)];
+        (to_screen, places)
+    }
+
+    /// A click at `at`: the mark under it, as the map finds it, and what the click does with it.
+    fn click_mark(app: &mut RustGisApp, at: egui::Pos2, to_screen: impl Fn(rustgis_engine::geom::Coord) -> Option<egui::Pos2>) -> bool {
+        let hit = georef_mark_at(app, at, to_screen);
+        georef_click_mark(app, hit)
+    }
+
+    /// The pointer at `at` (`None`: off the map).
+    fn hover_mark(app: &mut RustGisApp, at: Option<egui::Pos2>, to_screen: impl Fn(rustgis_engine::geom::Coord) -> Option<egui::Pos2>) {
+        let hit = at.and_then(|at| georef_mark_at(app, at, to_screen));
+        georef_set_hover(app, hit);
+    }
+
+    /// #5794: a click on a mark selects its row; a click on the empty map leaves the selection; another mark takes it.
+    #[test]
+    fn a_click_on_a_mark_selects_its_row_and_only_another_mark_changes_it() {
+        let mut app = RustGisApp::with_sample();
+        let (to_screen, [image1, map1, image2, _]) = two_rows_on_screen(&mut app);
+        assert_eq!(app.workflow.georef_selected, None);
+        assert!(!click_mark(&mut app, egui::pos2(-500.0, -500.0), to_screen), "the empty map is not a mark");
+        assert_eq!(app.workflow.georef_selected, None);
+        assert!(click_mark(&mut app, image2 + egui::vec2(3.0, 0.0), to_screen));
+        assert_eq!(app.workflow.georef_selected, Some(1));
+        assert!(!click_mark(&mut app, egui::pos2(-500.0, -500.0), to_screen));
+        assert_eq!(app.workflow.georef_selected, Some(1), "a click on nothing keeps the selection");
+        // The map mark of a row selects the row as its image mark does.
+        assert!(click_mark(&mut app, map1, to_screen));
+        assert_eq!(app.workflow.georef_selected, Some(0));
+        assert!(click_mark(&mut app, image1, to_screen));
+        assert_eq!(app.workflow.georef_selected, Some(0));
+    }
+
+    /// #5794: while a pick (Pick on Map, or a row's Edit) waits for its clicks the click is the pick's: nothing is selected.
+    #[test]
+    fn a_click_that_a_pick_waits_for_selects_nothing() {
+        let mut app = RustGisApp::with_sample();
+        let (to_screen, [image1, ..]) = two_rows_on_screen(&mut app);
+        georef_toggle_edit(&mut app.workflow, 1);
+        assert!(!click_mark(&mut app, image1, to_screen), "the edit's click places the point");
+        assert_eq!(app.workflow.georef_selected, None);
+        georef_end_edit(&mut app.workflow);
+        app.workflow.pick = Some(Pick { purpose: GCP_PURPOSE, needed: 2, points: Vec::new() });
+        assert!(!click_mark(&mut app, image1, to_screen), "Pick on Map's click adds a row");
+        assert_eq!(app.workflow.georef_selected, None);
+        app.workflow.pick = None;
+        assert!(click_mark(&mut app, image1, to_screen));
+    }
+
+    /// #5794: the selection follows its row when an earlier one is removed, goes with its own row, and Esc ends it.
+    #[test]
+    fn the_selection_follows_its_row_and_ends_with_it_or_with_esc() {
+        let mut app = RustGisApp::with_sample();
+        let (_to_screen, _) = two_rows_on_screen(&mut app);
+        app.workflow.georef.push((true, ["1".into(), "1".into(), "5".into(), "6".into()]));
+        app.workflow.georef.push((true, ["1".into(), "1".into(), "6".into(), "7".into()]));
+        let w = &mut app.workflow;
+        w.georef_selected = Some(2);
+        w.georef.remove(0);
+        georef_selected_after_removal(w, Some(0));
+        assert_eq!(w.georef_selected, Some(1), "an earlier row's removal moves it up");
+        w.georef.remove(2);
+        georef_selected_after_removal(w, Some(2));
+        assert_eq!(w.georef_selected, Some(1), "a later row's removal changes nothing");
+        w.georef.remove(1);
+        georef_selected_after_removal(w, Some(1));
+        assert_eq!(w.georef_selected, None, "its own row's removal ends it");
+        w.georef_selected = Some(0);
+        georef_end_edit_and_selection(w);
+        assert_eq!(w.georef_selected, None, "Esc ends it");
+    }
+
+    /// #5794: Esc is the shortcut of the Explore tool, and any tool chosen ends the selection as it ends a row's Edit.
+    #[test]
+    fn choosing_a_tool_ends_the_selection() {
+        let mut app = RustGisApp::with_sample();
+        let _ = two_rows_on_screen(&mut app);
+        app.workflow.georef_selected = Some(1);
+        app.run("tool.set", json!({"tool": "select"})).unwrap();
+        assert_eq!(app.workflow.georef_selected, None);
+    }
+
+    /// #5794: a selection ends with the table it belongs to: an emptied table, another project.
+    #[test]
+    fn the_selection_ends_with_its_table() {
+        let mut app = RustGisApp::with_sample();
+        let _ = two_rows_on_screen(&mut app);
+        georef_claim(&mut app);
+        app.workflow.georef_selected = Some(1);
+        georef_claim(&mut app);
+        assert_eq!(app.workflow.georef_selected, Some(1), "a claim over the same table keeps it");
+        app.workflow.georef.clear();
+        georef_claim(&mut app);
+        assert_eq!(app.workflow.georef_selected, None, "an emptied table");
+        type_points(&mut app);
+        app.workflow.georef_selected = Some(0);
+        app.run("project.new", json!({"name": "Fresh"})).unwrap();
+        georef_claim(&mut app);
+        assert_eq!(app.workflow.georef_selected, None, "another project");
+    }
+
+    /// #5794: a selection belongs to the layer the table was typed for: choosing another raster over a blank row ends it.
+    #[test]
+    fn choosing_another_layer_ends_the_selection_over_a_blank_row() {
+        let mut app = RustGisApp::with_sample();
+        let (a, _) = two_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        app.workflow.georef.push((true, Default::default()));
+        georef_claim(&mut app);
+        app.workflow.georef_selected = Some(0);
+        georef_layer_picked(&mut app, "scan B");
+        assert_eq!(app.workflow.georef_selected, None);
+    }
+
+    /// #5794: the layer a blank row was typed for removed, the pane takes another raster: the selection does not follow.
+    #[test]
+    fn the_selection_ends_when_the_pane_takes_another_layer_for_a_blank_row() {
+        let mut app = RustGisApp::with_sample();
+        let (a, _) = two_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        app.workflow.georef.push((true, Default::default()));
+        georef_claim(&mut app);
+        app.workflow.georef_selected = Some(0);
+        app.session.map_mut().remove_layers(&[a]);
+        app.workflow.layer = "scan B".into();
+        georef_claim(&mut app);
+        assert_eq!(app.workflow.georef_selected, None);
+    }
+
+    /// #5794: a table with no raster still has its map marks: a claim that finds no owner keeps their selection.
+    #[test]
+    fn the_selection_stays_while_the_table_has_no_owner() {
+        let mut app = RustGisApp::with_sample();
+        app.workflow.georef.push((true, ["".into(), "".into(), "3".into(), "4".into()]));
+        app.workflow.layer.clear();
+        georef_claim(&mut app);
+        assert_eq!(app.workflow.georef_owner, None);
+        app.workflow.georef_selected = Some(0);
+        georef_claim(&mut app);
+        assert_eq!(app.workflow.georef_selected, Some(0));
+    }
+
+    /// #5794: the rows of a table with no layer are the same rows when a raster arrives: the selection stays.
+    #[test]
+    fn the_selection_stays_when_a_table_without_a_layer_gets_one() {
+        let mut app = RustGisApp::with_sample();
+        app.workflow.georef.push((true, ["".into(), "".into(), "3".into(), "4".into()]));
+        app.workflow.layer.clear();
+        georef_claim(&mut app);
+        app.workflow.georef_selected = Some(0);
+        let (a, _) = two_rasters(&mut app);
+        app.workflow.layer = app.session.map().layer(a).unwrap().name.clone();
+        georef_claim(&mut app);
+        assert!(app.workflow.georef_owner.is_some());
+        assert_eq!(app.workflow.georef_selected, Some(0));
+    }
+
+    /// #5794: opening the section on a raster empties a table that had no layer, and its selection with it, at once.
+    #[test]
+    fn opening_the_section_on_a_raster_empties_the_selection_with_the_rows() {
+        let mut app = RustGisApp::with_sample();
+        app.workflow.georef.push((true, ["".into(), "".into(), "3".into(), "4".into()]));
+        app.workflow.layer.clear();
+        georef_claim(&mut app);
+        app.workflow.georef_selected = Some(0);
+        let (a, _) = two_rasters(&mut app);
+        let key = key_of(&app, a);
+        show_georeference(&mut app, key).unwrap();
+        assert!(app.workflow.georef.is_empty());
+        assert_eq!(app.workflow.georef_selected, None);
+    }
+
+    /// A scan laid over [10, 20, 14, 22] with no coordinates of its own, as opening one lays it.
+    fn a_scan(app: &mut RustGisApp) -> u32 {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.025, pixel_height: -0.05 };
+        let mut r = Raster::new("page", 40, 20, vec![vec![0.0; 800]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        r.georeferenced = false;
+        r.place([10.0, 20.0, 14.0, 22.0]).unwrap();
+        let mut layer = rustgis_engine::map::RasterLayer::from_path(r, "page.tif");
+        layer.placement = Some([10.0, 20.0, 14.0, 22.0]);
+        app.session.map_mut().add_raster("page", layer)
+    }
+
+    /// #5876: Move Scan is for a scan laid over the map, and it is on for the section's scan only while the section shows it.
+    #[test]
+    fn move_scan_is_for_a_scan_and_ends_with_what_it_needs() {
+        let mut app = RustGisApp::with_sample();
+        let (a, _) = two_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        assert!(georef_scan_movable(&app).is_none(), "a raster with its own coordinates is not moved");
+        let scan = a_scan(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": scan})).unwrap();
+        let (id, _, bbox) = georef_scan_movable(&app).expect("a scan laid over the map");
+        assert_eq!((id, bbox), (scan, [10.0, 20.0, 14.0, 22.0]));
+        assert!(georef_move_active(&app).is_none(), "off until the toggle is pressed");
+        georef_toggle_move(&mut app);
+        assert_eq!(georef_move_active(&app), Some((scan, [10.0, 20.0, 14.0, 22.0])));
+        georef_toggle_move(&mut app);
+        assert!(georef_move_active(&app).is_none(), "the toggle again");
+
+        // Another section, the pane closed, a pick waiting, the layer changed: each ends it.
+        let ends: [fn(&mut RustGisApp); 4] = [
+            |app| app.workflow.section = "rasterFunctions",
+            |app| app.ui.right = None,
+            |app| app.workflow.pick = Some(Pick { purpose: GCP_PURPOSE, needed: 2, points: Vec::new() }),
+            |app| georef_layer_picked(app, "scan A"),
+        ];
+        for end in ends {
+            app.run_ui("ui.georeference", &json!({"layer": scan})).unwrap();
+            georef_toggle_move(&mut app);
+            assert!(georef_move_active(&app).is_some());
+            end(&mut app);
+            georef_move_settle(&mut app);
+            assert!(georef_move_active(&app).is_none() && app.workflow.georef_move.is_none());
+            app.workflow.pick = None;
+        }
+        // Choosing a tool ends it.
+        app.run_ui("ui.georeference", &json!({"layer": scan})).unwrap();
+        georef_toggle_move(&mut app);
+        app.run("tool.set", json!({"tool": "measure"})).unwrap();
+        assert!(app.workflow.georef_move.is_none());
+    }
+
+    /// #5876: Move Scan takes the Explore tool (a drag off the scan is a box with Select and the tool's own with Measure), and
+    /// works on the flat map facing north and looking straight down only: on a globe, a turned or a tilted map the box on the
+    /// screen is not the box in degrees.
+    #[test]
+    fn move_scan_chooses_a_dragging_tool_and_needs_the_flat_map() {
+        let mut app = RustGisApp::with_sample();
+        let scan = a_scan(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": scan})).unwrap();
+        for tool in ["measure", "select"] {
+            georef_move_settle(&mut app);
+            app.workflow.georef_move = None;
+            app.run("tool.set", json!({"tool": tool})).unwrap();
+            georef_toggle_move(&mut app);
+            assert_eq!(app.session.tool, rustgis_engine::Tool::Explore, "{tool}: the toggle chooses the tool that pans");
+            assert!(georef_move_active(&app).is_some(), "{tool}");
+        }
+        app.session.map_mut().camera.pitch = 30.0;
+        assert!(georef_move_active(&app).is_none(), "tilted");
+        georef_move_settle(&mut app);
+        assert!(app.workflow.georef_move.is_none());
+        app.session.map_mut().camera.pitch = 0.0;
+        app.session.map_mut().camera.bearing = 15.0;
+        assert!(georef_move_active(&app).is_none(), "turned");
+        app.session.map_mut().camera.bearing = 0.0;
+        georef_toggle_move(&mut app);
+        assert!(georef_move_active(&app).is_some());
+        app.session.map_mut().projection = rustgis_engine::map::Projection::Globe;
+        assert!(georef_move_active(&app).is_none(), "a globe");
+        // Another flat projection bends meridians or parallels: two corners would not give back the box the preview shows.
+        for code in ["robinson", "EPSG:32613"] {
+            app.session.map_mut().projection = rustgis_engine::map::Projection::Custom(code.into());
+            assert!(georef_move_active(&app).is_none(), "{code}");
+        }
+        app.session.map_mut().projection = rustgis_engine::map::Projection::Engineering;
+        assert!(georef_move_active(&app).is_none(), "a local plane");
+        app.session.map_mut().projection = rustgis_engine::map::Projection::WebMercator;
+        assert!(georef_move_active(&app).is_some(), "Web Mercator again");
+    }
+
+    /// #5876: a pick or a row's Edit that waits for clicks is ended by turning Move Scan on, and a pick or an Edit turns it off:
+    /// a drag never competes with placing a point.
+    #[test]
+    fn move_scan_and_a_pick_never_wait_together() {
+        let mut app = RustGisApp::with_sample();
+        let scan = a_scan(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": scan})).unwrap();
+        type_points(&mut app);
+        georef_toggle_edit(&mut app.workflow, 0);
+        assert!(app.workflow.pick.is_some() && app.workflow.georef_edit.is_some());
+        georef_toggle_move(&mut app);
+        assert!(app.workflow.pick.is_none() && app.workflow.georef_edit.is_none(), "Move Scan ends the Edit");
+        assert!(georef_move_active(&app).is_some());
+        georef_toggle_edit(&mut app.workflow, 0);
+        assert!(app.workflow.georef_move.is_none(), "an Edit ends Move Scan");
+    }
+
+    /// #5794: the rows emphasised are the hovered row, the row of the hovered mark and the selected one; none outside the
+    /// section, where no mark is drawn, and never a row that is not there.
+    #[test]
+    fn emphasis_is_the_hovered_row_and_mark_and_the_selected_row_while_the_marks_show() {
+        let mut app = RustGisApp::with_sample();
+        let (to_screen, [image1, _, _, map2]) = two_rows_on_screen(&mut app);
+        assert!(georef_emphasis(&app).is_empty());
+        app.workflow.georef_hover_row = Some(1);
+        assert_eq!(georef_emphasis(&app), [1], "a hovered row");
+        app.workflow.georef_hover_row = None;
+        hover_mark(&mut app, Some(image1), to_screen);
+        assert_eq!(georef_emphasis(&app), [0], "a hovered mark");
+        hover_mark(&mut app, Some(map2), to_screen);
+        assert_eq!(georef_emphasis(&app), [1]);
+        hover_mark(&mut app, Some(egui::pos2(-500.0, -500.0)), to_screen);
+        assert!(georef_emphasis(&app).is_empty(), "the pointer left the mark");
+        app.workflow.georef_selected = Some(0);
+        app.workflow.georef_hover_row = Some(1);
+        assert_eq!(georef_emphasis(&app), [0, 1]);
+        app.workflow.georef_selected = Some(9);
+        app.workflow.georef_hover_row = Some(9);
+        assert!(georef_emphasis(&app).is_empty(), "no row, no emphasis");
+        app.workflow.georef_selected = Some(0);
+        app.ui.right = None;
+        assert!(georef_emphasis(&app).is_empty(), "the marks don't show");
+        // And a pointer that is on no map clears the mark hover (the map isn't under it).
+        app.ui.right = Some(crate::RightPane::Workflows);
+        hover_mark(&mut app, None, to_screen);
+        assert_eq!(app.workflow.georef_hover_mark, None);
+    }
+
+    /// #5625: a new project (or an opened one) has not the map the points were typed for: the table goes with it, where a
+    /// layer removed from a map that stays keeps the points, with the notice that their layer is gone.
+    #[test]
+    fn a_new_project_empties_the_georeference_table() {
+        let mut app = RustGisApp::with_sample();
+        let (a, _) = two_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        type_points(&mut app);
+        app.run("layer.remove", json!({"layer": a})).unwrap();
+        georef_claim(&mut app);
+        assert!(has_typed_points(&app.workflow), "a removed layer keeps its points");
+        app.run("project.new", json!({"name": "Fresh"})).unwrap();
+        // A job landed in the new project before the pane's first draw: its result is not this reset's to clear.
+        app.workflow.result = Some(json!({"landed": true}));
+        georef_claim(&mut app);
+        assert_eq!(app.workflow.result, Some(json!({"landed": true})));
+        assert!(app.workflow.georef.is_empty(), "{:?}", app.workflow.georef);
+        assert!(app.workflow.georef_owner.is_none() && app.workflow.georef_gone.is_none());
+        assert!(app.workflow.georef_table_crs.is_none());
+        assert!(app.workflow.layer.is_empty(), "{:?}: the closed project's layer name isn't kept", app.workflow.layer);
+        assert!(
+            app.session.notices.iter().any(|n| n.text.contains("Dropped 1 typed control point(s) of the closed project")),
+            "{:?}",
+            app.session.notices
+        );
+        // A layer picked since, in the new project, stays: the name goes once per project change.
+        app.workflow.layer = "picked".into();
+        forget_other_projects_points(&mut app);
+        assert_eq!(app.workflow.layer, "picked");
+    }
+
+    /// #5625: the notice of dropped typed points is for typed points only: a table with nothing typed (none, or blank rows)
+    /// goes with the project without a word.
+    #[test]
+    fn a_project_change_over_a_table_with_nothing_typed_says_nothing() {
+        let mut app = RustGisApp::with_sample();
+        let (a, _) = two_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        georef_claim(&mut app);
+        app.workflow.georef.push((true, Default::default()));
+        let said = |app: &RustGisApp| app.session.notices.iter().any(|n| n.text.contains("typed control point"));
+        app.run("project.new", json!({"name": "Fresh"})).unwrap();
+        georef_claim(&mut app);
+        assert!(app.workflow.georef.is_empty());
+        assert!(!said(&app), "{:?}", app.session.notices);
+    }
+
+    /// #5625: the section opened on a scan of a new project, with the pane not drawn since, doesn't ask about the old
+    /// project's rows.
+    #[test]
+    fn opening_the_section_in_a_new_project_asks_nothing_about_the_old_points() {
+        let mut app = RustGisApp::with_sample();
+        let (a, _) = two_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        type_points(&mut app);
+        app.run("project.new", json!({"name": "Fresh"})).unwrap();
+        let (b, _) = two_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": b})).unwrap();
+        assert!(app.workflow.georef_replace.is_none(), "no question about the closed project's rows");
+        assert!(app.workflow.georef.is_empty(), "{:?}", app.workflow.georef);
+    }
+
+    /// #5625: deleting the map the points were typed for is not a new project: the points stay, with the notice that their
+    /// layer is gone, and Undo brings the map back with them.
+    #[test]
+    fn deleting_the_map_of_the_points_keeps_them() {
+        let mut app = RustGisApp::with_sample();
+        let (a, _) = two_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        type_points(&mut app);
+        let home = app.session.map().name.clone();
+        app.run("map.new", json!({"name": "Other"})).unwrap();
+        georef_claim(&mut app);
+        app.run("map.remove", json!({"name": home})).unwrap();
+        georef_claim(&mut app);
+        assert!(has_typed_points(&app.workflow), "{:?}", app.workflow.georef);
+        assert!(georef_target(&app).is_err(), "their layer is gone");
+    }
+
+    /// #5625: a fitted scan's own points come back into an empty table, in their system and with their transformation, and
+    /// not over points already typed.
+    #[test]
+    fn a_fitted_scans_points_can_be_loaded_back_into_an_empty_table() {
+        let (mut app, id, dir) = fitted_plate("load-saved");
+        app.run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        // A point saved as 0 (a command, a script) is off, as the engine reads it.
+        app.session.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().georef.as_mut().unwrap()["points"][1]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(0));
+        let (rows, crs, label) = georef_saved_rows(&app).expect("the fit holds its points");
+        assert!(rows[0].0 && !rows[1].0, "{rows:?}");
+        assert_eq!((rows.len(), crs), (4, Crs::LonLat));
+        georef_load_saved(&mut app);
+        assert_eq!(app.workflow.georef, rows);
+        assert_eq!(app.workflow.georef_owner, georef_active_raster(&app).map(|l| (app.session.map().instance_id(), l.instance_id())));
+        assert!(app.workflow.georef_owner.is_some());
+        assert_eq!(app.workflow.transform, label);
+        assert_eq!(app.workflow.georef_table_crs, Some(Crs::LonLat));
+        refresh_kept_fit(&mut app);
+        assert!(georef_marks(&app).iter().all(|m| m.image.is_some() && m.map.is_some()), "every loaded point is drawn on both");
+        // The engine's own names for a transformation and a number for the system are read as it reads them.
+        {
+            let layer = app.session.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+            let saved = layer.georef.as_mut().unwrap();
+            saved["transform"] = json!("Helmert");
+            saved["pointsCrs"] = json!(4326);
+        }
+        assert_eq!(georef_saved_rows(&app).map(|(_, crs, label)| (crs, label)), Ok((Crs::LonLat, "Similarity")));
+        // A saved fit the table can't hold says why, and loads nothing (not a table with fewer points than the fit).
+        app.session.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().georef.as_mut().unwrap()["points"][2] = json!(["x", 1, 2, 3]);
+        assert!(georef_saved_rows(&app).is_err());
+        let kept = app.workflow.georef.clone();
+        app.workflow.georef.clear();
+        georef_load_saved(&mut app);
+        assert!(
+            app.workflow.georef.is_empty() && app.workflow.error.as_deref().is_some_and(|e| e.contains("aren't readable")),
+            "{:?}",
+            app.workflow.error
+        );
+        app.workflow.georef = kept;
+        // Typed points are not replaced.
+        app.workflow.georef[0].1[2] = "11".into();
+        let typed = app.workflow.georef.clone();
+        georef_load_saved(&mut app);
+        assert_eq!(app.workflow.georef, typed);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// #5493: a fit that can't be made again keeps its reason, so the pane can say why no image point is drawn.
+    #[test]
+    fn a_fit_that_cant_be_made_again_says_why_its_marks_are_not_drawn() {
+        let (mut app, id, dir) = fitted_plate("kept-unmade");
+        app.run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        refresh_kept_fit(&mut app);
+        assert!(app.workflow.georef_kept.as_ref().is_some_and(|k| k.2.is_ok()));
+        app.session.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().georef.as_mut().unwrap()["sourceSize"] = json!(null);
+        app.session.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().georef.as_mut().unwrap()["sourceFileSize"] = json!(null);
+        refresh_kept_fit(&mut app);
+        let why = app.workflow.georef_kept.as_ref().and_then(|k| k.2.as_ref().err().cloned()).expect("the reason is kept");
+        assert!(why.contains("size of its picture"), "{why}");
+        app.workflow.georef.push((true, ["10".into(), "5".into(), "10.1".into(), "49.95".into()]));
+        assert!(georef_marks(&app).iter().all(|m| m.image.is_none()), "no image point without the fit");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// #5493: on a fitted scan an image point is drawn where the kept fit shows its pixel (not from the last Apply's
@@ -6785,6 +7665,135 @@ mod tests {
         app.run("project.new", json!({})).unwrap();
         landed(&mut app);
         assert_eq!((app.workflow.simulate_request.1, &app.workflow.result, &app.workflow.error), (false, &None, &None));
+    }
+
+    /// Data Engineering and Exploratory Analysis read the layer's rows on a thread of their own
+    /// (#5768): the section says Running… and shows the latest run's answer as it lands, none of
+    /// another section's or another project's.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_profile_and_an_exploration_from_the_pane_run_off_the_window() {
+        let landed = |app: &mut RustGisApp| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while crate::readjob::land(app) {
+                assert!(std::time::Instant::now() < end, "the rows were never read");
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the read to land
+            }
+        };
+        let asked = json!({"layer": "Cities"});
+        for (section, command, name) in
+            [("profile", "data.profile", "Data Engineering"), ("explore", "data.explore", "Exploratory Analysis")]
+        {
+            let mut app = RustGisApp::with_sample();
+            let here = app.session.run(command, &asked).unwrap();
+            app.reads_off_frame = true;
+            app.workflow.section = section;
+            run(&mut app, command, asked.clone());
+            assert_eq!(crate::readjob::under_way(&app), Some(name));
+            assert!(app.workflow.rows_request.1 == Some(command) && app.workflow.result.is_none(), "it says Running…");
+            landed(&mut app);
+            assert_eq!((app.workflow.rows_request.1, &app.workflow.result), (None, &Some(here)));
+
+            // Run by its id, such as by a shortcut, it reads there too, but the pane didn't ask and
+            // shows nothing of it.
+            app.workflow.result = None;
+            assert_eq!(app.run(command, asked.clone()).unwrap()["started"], name);
+            landed(&mut app);
+            assert!(app.workflow.result.is_none() && app.workflow.error.is_none());
+
+            // Another section, or another project, opened meanwhile shows nothing of it.
+            run(&mut app, command, asked.clone());
+            app.workflow.section = "similar";
+            landed(&mut app);
+            assert_eq!((app.workflow.rows_request.1, &app.workflow.result, &app.workflow.error), (None, &None, &None));
+            app.workflow.section = section;
+            run(&mut app, command, asked.clone());
+            app.run("project.new", json!({})).unwrap();
+            landed(&mut app);
+            assert_eq!((app.workflow.rows_request.1, &app.workflow.result, &app.workflow.error), (None, &None, &None));
+
+            // Neither does a project a script opened, past the app: an answer already shown goes too.
+            let mut app = RustGisApp::with_sample();
+            app.reads_off_frame = true;
+            app.workflow.section = section;
+            app.follow_project_reads();
+            // Answered, still read, and still read with another section shown meanwhile.
+            for (answered, away) in [(true, false), (false, false), (false, true)] {
+                run(&mut app, command, asked.clone());
+                if answered {
+                    landed(&mut app);
+                    assert!(app.workflow.result.is_some());
+                }
+                if away {
+                    app.workflow.section = "interop";
+                }
+                app.session.run("project.new", &json!({})).unwrap();
+                app.follow_project_reads();
+                landed(&mut app);
+                assert_eq!((app.workflow.rows_request.1, &app.workflow.result, &app.workflow.error), (None, &None, &None));
+                app = RustGisApp::with_sample();
+                app.reads_off_frame = true;
+                app.workflow.section = section;
+                app.follow_project_reads();
+            }
+
+            // A thread that doesn't start refuses the read, to retry: it isn't made on the window.
+            app.reads.fail_spawn = true;
+            run(&mut app, command, asked.clone());
+            assert!(app.workflow.error.as_deref().is_some_and(|e| e.contains("worker could not start")), "{:?}", app.workflow.error);
+            assert_eq!((app.workflow.rows_request.1, &app.workflow.result), (None, &None));
+        }
+    }
+
+    /// Another layer picked while a profile or an exploration is under way, or after it: the answer
+    /// about the first one isn't shown under the new one's name (#5768).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn another_layer_picked_leaves_a_profile_and_an_exploration() {
+        use egui_kittest::kittest::Queryable as _;
+        for (section, command) in [("profile", "data.profile"), ("explore", "data.explore")] {
+            for answered in [true, false] {
+                let mut app = RustGisApp::with_sample();
+                app.reads_off_frame = true;
+                app.workflow.section = section;
+                app.workflow.layer = "Cities".into();
+                run(&mut app, command, json!({"layer": "Cities"}));
+                let landed = |app: &mut RustGisApp| {
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                    while crate::readjob::land(app) {
+                        assert!(std::time::Instant::now() < end, "the rows were never read");
+                        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the read to land
+                    }
+                };
+                if answered {
+                    landed(&mut app);
+                    assert!(app.workflow.result.is_some());
+                }
+                let mut fonts = false;
+                let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(500.0, 900.0)).build_ui_state(
+                    move |ui, app: &mut RustGisApp| {
+                        if !fonts {
+                            crate::theme::install_fonts(ui.ctx(), &[], None);
+                            fonts = true;
+                            return;
+                        }
+                        workflows(app, ui, &Tokens::light());
+                    },
+                    app,
+                );
+                // While the read is under way the spinner keeps the frames coming.
+                h.run_steps(4);
+                assert_eq!(h.state().workflow.result.is_some(), answered, "the same layer keeps its answer");
+                let picker = |n: &egui_kittest::Node<'_>| n.value().as_deref() == Some("Cities");
+                h.query_all_by_role(egui::accesskit::Role::ComboBox).find(picker).expect("the layer picker").click();
+                h.run_steps(4);
+                h.get_by_label("Countries").click();
+                h.run_steps(4);
+                landed(h.state_mut());
+                let w = &h.state().workflow;
+                assert_eq!((w.layer.as_str(), w.rows_request.1, &w.result, &w.error), ("Countries", None, &None, &None));
+            }
+        }
     }
 
     /// A Script pane run works its tools out on a thread of its own: the results say Running…
@@ -8330,6 +9339,69 @@ mod tests {
         }
     }
 
+    /// A trend that finishes with another map in view adds nothing to either map and says so; one
+    /// that finishes on its own map adds its four layers (#5699).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_trend_that_lands_on_another_map_is_not_added() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        for switch in [true, false] {
+            let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+            app.run("map.new", json!({"name": "Other"})).unwrap();
+            app.session.project.active_map = 0;
+            let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+            let names: Vec<String> = (2001..2005).map(|y| format!("ndvi {y}-01-01")).collect();
+            for (i, name) in names.iter().enumerate() {
+                let r = Raster::new(name, 2, 2, vec![vec![i as f32; 4]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+                app.session.map_mut().add_raster(name, rustgis_engine::map::RasterLayer::from_path(r, "x.tif"));
+            }
+            let layers = |app: &RustGisApp| app.session.project.maps.iter().map(|m| m.layers.len()).collect::<Vec<_>>();
+            let had = layers(&app);
+            app.run("ui.pane.workflows", json!({"section":"trend"})).unwrap();
+            app.workflow.trend.test = "original".into();
+            app.workflow.trend.alpha = "0.05".into();
+            app.workflow.trend.stack = true;
+            app.workflow.trend.ticked = names.to_vec();
+            let mut fonts = false;
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_ui_state(
+                move |ui, app: &mut RustGisApp| {
+                    if !fonts {
+                        crate::theme::install_fonts(ui.ctx(), &[], None);
+                        fonts = true;
+                        return;
+                    }
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.run();
+            h.get_by_label("Run").click();
+            h.step();
+            assert!(h.state().workflow.trend.running.is_some(), "{:?}", h.state().workflow.error);
+            // It lands in a later frame at the earliest, so the switch comes first.
+            if switch {
+                h.state_mut().session.project.active_map = 1;
+            }
+            let mark = h.state().session.notice_mark();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while h.state().workflow.trend.running.is_some() {
+                assert!(std::time::Instant::now() < end, "the run never landed");
+                h.step();
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the trend to land
+            }
+            let app = h.state();
+            let said: Vec<_> = app.session.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
+            if switch {
+                assert_eq!(layers(app), had, "{said:?}");
+                assert_eq!(said, ["The trend finished with another map in view, so it wasn't added"]);
+            } else {
+                assert_eq!(layers(app), [had[0] + 4, had[1]], "{said:?} {:?}", app.workflow.error);
+                assert!(!said.iter().any(|t| t.contains("wasn't added")), "{said:?}");
+            }
+        }
+    }
+
     /// Ready Trend completions land through the real app frame without replacing another
     /// section's output; Trend still receives its own result/error and Cancel stays quiet.
     #[cfg(not(target_arch = "wasm32"))]
@@ -8352,6 +9424,7 @@ mod tests {
                 app.workflow.trend.running = Some(Trending {
                     total: 1,
                     id,
+                    map: app.session.map().instance_id(),
                     params: Value::Null,
                     cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(outcome == "cancelled")),
                     done: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
@@ -8435,6 +9508,36 @@ mod tests {
         assert!(app.workflow.result.as_ref().is_some_and(|r| r["classTable"].is_string()), "{:?}", app.workflow.result);
         assert_eq!(app.session.map().layers.len(), layers + 1);
         assert_eq!(app.session.project.tables.len(), tables + 1);
+    }
+
+    /// A workflow started before Record Task leaves no step in the recording it lands in. One started
+    /// in it does, and Stop Recording waits for it (#5806).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_background_workflow_goes_only_to_the_recording_it_was_started_in() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let land = |app: &mut RustGisApp| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while land_job(app) {
+                assert!(std::time::Instant::now() < end, "the run never landed");
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the workflow to land, as above
+            }
+            assert!(app.workflow.error.is_none(), "{:?}", app.workflow.error);
+        };
+        let rasterize = |cell: u32| json!({"layer": "Countries", "field": "name", "cellSize": cell});
+        app.run("raster.rasterize", rasterize(5)).unwrap();
+        app.run("ui.taskRecord", json!({})).unwrap();
+        land(&mut app);
+        assert!(app.ws.recording.as_ref().unwrap().is_empty(), "it was started before");
+
+        app.run("raster.rasterize", rasterize(6)).unwrap();
+        let waits = app.run("ui.taskRecord", json!({"name": "Early"})).unwrap_err();
+        assert!(waits.starts_with("Polygons to Raster is still running"), "{waits}");
+        land(&mut app);
+        let steps = app.ws.recording.as_ref().unwrap();
+        assert_eq!(steps.iter().map(|s| s.params["cellSize"].as_u64()).collect::<Vec<_>>(), [Some(6)]);
+        assert_eq!(app.run("ui.taskRecord", json!({"name": "Rasters"})).unwrap()["recording"], false);
     }
 
     /// A Cancel that comes once the work is done, before the job lands, still holds: nothing is

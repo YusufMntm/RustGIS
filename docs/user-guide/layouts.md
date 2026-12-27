@@ -244,7 +244,13 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     read is refused. `"grid"` takes a frame grid's options (`{"step": 5}`,
     `{"type": "measured"}`, `{"edges": ["bottom"]}`; a graticule takes no `crs`, `short` or `mgrs`,
     and a measured grid no `format` or `hemisphere`); the strips inside the frame follow its
-    labels, edges and `labelSize`, and without a graticule the default reference text names none
+    labels, edges and `labelSize`. A measured grid given no `step` keeps the round one the frame
+    draws (one past the widest a grid stores, 10,000,000 units, is picked again when drawn). The
+    reference text names the step drawn ("UTM grid: 1 km", or "Grid: 1 km" in another system),
+    which for a `step` too fine for the frame is the wider one drawn instead, and a system other
+    than the map's with it ("UTM grid (EPSG:32723): 1 km"); the answer's `grid` gives its `type`,
+    `crs` and `step` (and `stepY`, when given). Without a grid drawn (none asked, or a local
+    engineering drawing's measured grid) the reference names none
     (a `{grid}` you type reads `—`). `"scaleBar"` takes a scale bar's options
     (`{"units": "miles", "style": "line"}`), its box growing with a larger `textSize`. A `textSize` or `labelSize` you give is in points
     as written: unlike the defaults, it isn't scaled with the sheet.
@@ -263,9 +269,12 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     `"legendBox": "always"` keeps it white. A legend in a side column or on a card keeps its box
     (`legendBox` is `true`).
   - **Decimal comma**: `"decimal": ","` prints the graticule, scale bar and colorbar numbers and
-    `{scale}` with a decimal comma and points between thousands (`0,05`, `1:6.300.000`).
+    `{scale}` with a decimal comma and points between thousands (`0,05`, `1:6.300.000`). A legend's
+    Proportional Symbols values, Graduated Colors ranges and sizes by field take the decimal comma
+    only, as the legend writes no thousands separators (`9,5M`, `9999`).
     `layout.page={"decimal": ","}` sets it on any layout; `"."` restores decimal points.
-    This changes generated numbers, not numbers typed into text.
+    This changes generated numbers, not numbers typed into text. A classified raster's legend
+    labels keep their points.
   - **Language**: `"language": "pt"` or `"es"` writes the sheet's own words in Portuguese or
     Spanish: the two headings ("FONTES", "REFERÊNCIA CARTOGRÁFICA"), the reference lines
     ("Projeção: UTM fuso 24S"), the default credit ("Feito com o RustGIS · {date}") and `{date}`
@@ -288,7 +297,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     font (the title and headings bold, as drawn) and wrapped to their box, so none runs past it,
     and each box grows to hold them. `{projection}`, `{datum}` and
     `{grid}` are filled from the map when the layout is made. `{date}` and the other dynamic text
-    tokens stay live. The reference defaults to the projection, datum and graticule (the
+    tokens stay live. The reference defaults to the projection, datum and grid (the
     projection and datum alone with `"grid": "none"`), and the authorship to
     "Made with RustGIS · {date}" (`"author": ""` leaves it out). `headings` renames the two columns.
   - **The locator** (at the frame's top left unless the data is there): `"locator": "globe"` (a
@@ -583,8 +592,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   Svalbard's wider zones included). Another system is refused while MGRS labels are on, and a UTM
   zone typed as WKT or a PROJ string isn't read as one; a switch to a graticule turns them off. A
   square is named where all of its label fits in it, clear of the edge labels: a frame too small
-  for one names none, and nor does a frame north of 84° N or south of 80° S, where MGRS leaves
-  UTM for the polar grids (UPS), though its lines are drawn. Across the Equator, the squares on the other side are named as MGRS names
+  for one names none. A frame centred north of 84° N or south of 80° S, where MGRS leaves UTM
+  for the polar grids (UPS), is drawn in the UPS grid of that pole, unless a UTM zone is typed or
+  the map is in one, and its squares are named by the half's letter and their own letters, such as
+  `Z AH`. Across the Equator, the squares on the other side are named as MGRS names
   them there. On a frame across a zone's edge, only the zone the grid is in has its squares named,
   as the lines past its edge are that zone's eastings and northings carried on, not the next
   zone's. From a command: `layout.update={"element":1,"grid":{"type":"measured","mgrs":true}}`. A
@@ -863,7 +874,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   - **Class labels** (`"classLabels"`, or the boxes in the Layers section): the legend's own text for a
     class, leaving the layer, the Layers pane and every other legend as they are:
     `layout.update {"element": 3, "classLabels": {"Roads": {"Primary": "Main roads"}}}`.
-    A class is named by the label the layer shows for it, a range or `<all other values>` included;
+    A class is named by the label the layer shows for it, a range or `<all other values>` included
+    (a range or number with its points, as the layer shows it, on a layout with a decimal comma too);
     its text is up to 200 characters. A text for the missing-value row shows when `"showNoData"` is
     on. Each entry replaces that class's text; `null` or `""` shows the layer's label again, a
     layer's `null` all of its own, and `{}` every layer's. A layer or class that isn't there is
@@ -1276,6 +1288,18 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     line is spread, and `layout.addElement` and `layout.update` say so. Scripts set
     `"align": "justify"`.
 
+  - **Read marks** (#5198) draws parts of a text in a look of their own: `**bold**`, `*italic*`
+    and `{color=#A8431F}a colour{/color}` (`#RRGGBB`, or `#RRGGBBAA` with its opacity). The marks
+    aren't drawn. They nest and may span lines, but stars don't reach across the ends of a colour.
+    A star next to a space on its inner side is no mark (`2 * 3`), a mark without its other end is
+    drawn as typed, and a backslash draws the star or backslash after it as it is (`\*`, `\\`).
+    Dynamic text is filled in after the marks are read, so a star in a value it shows is
+    drawn. Wrapping, justifying, case, outline and hatch work on the marked parts; a halo keeps the
+    text's one colour. Every part has the text's size: `{size=…}` isn't read, nor any other word, and
+    `layout.addElement` and `layout.update` say which marks in braces are drawn as typed. PDF and
+    SVG keep each part as text. It is off by default. Scripts set `"markup": true`. A project with
+    such a text needs this release or a later one to open.
+
   Scripts give the family's name: `"font": "Garamond"`, with `"fallback": "serif"` if wanted;
   `labels.fonts` lists the installed families. The project keeps the name, never a file. A PDF
   sets its text in the letters' own outlines, so it shows the family wherever it is opened, and
@@ -1377,7 +1401,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   **Right-click** an element to select it and open a menu of Duplicate, Delete, the four Arrange
   steps and, on a map frame, **Zoom Frame** (the map view's extent, as a double-click does).
 - **Arrange**: elements later in the layout are drawn over earlier ones, and a click picks the one
-  on top. Under Duplicate and Delete, **Bring to Front** and **Send to Back** put the selected
+  on top. An unrotated, unfilled rectangle drawn round other elements, such as a page frame or
+  neatline, lets clicks through to what lies inside it while staying selectable along its border.
+  Under Duplicate and Delete, **Bring to Front** and **Send to Back** put the selected
   element over or under every other, and **Bring Forward** and **Send Backward** move it one
   place, to put a legend over a map frame, say. A locked element keeps its place. From a command:
   `layout.arrange={"element":4,"to":"front"}` (`front`, `forward`, `backward` or `back`).
@@ -1787,12 +1813,29 @@ Add a text element such as
 first page; the displayed `{page}` starts at 1.
 
 The frame fits each feature's extent anew, so its scale varies by page. `margin` is a fraction
-of the feature's longitude/latitude extent added on **each side**: `0.1` (the default) adds
-10% of its width on the left and right, and 10% of its height above and below, however small
-the feature; a lone point, which has no size to take a margin of, shows 0.01° around it. Bind a
+of the feature's extent on the map added on **each side**: `0.1` (the default) adds 10% of its
+width on the left and right, and 10% of its height above and below, however small the feature,
+and `0` fits the feature to the frame, touching two opposite sides of it; in a frame turned to a
+bearing, it fits the feature's box as the frame turns it, so no corner is cut (a feature that isn't
+a rectangle lined up with the map may get more room than it needs). On a map in the index layer's
+own coordinate system, an index of sheets shaped and sized for the frame at a fixed scale therefore
+prints at that scale with `"margin": 0`, to the projection's scale factor: a frame's scale is
+measured on the ground, so it can differ from the sheets' by a few parts in ten thousand in a UTM
+zone. A lone point, which has no size to take a margin of, shows 0.01° around it. Bind a
 scale bar to the series frame; `{scale}` text uses the layout's first
-map frame, so keep the series on that frame when using it. A feature without geometry or with
-an empty extent leaves the frame at the preceding view.
+map frame, so keep the series on that frame when using it. A feature without geometry, or none the
+frame's map can place (all of it past a polar or orthographic map's horizon), leaves the frame at
+the preceding view, said with
+[`changed.series-frame`](loss-codes.md#changed.series-frame); an export of every page says once
+how many pages did, and which. On a map in another coordinate system than the index layer's, a feature of
+more than 20,000 places, or with places the map can't convert, is fitted to the box round it,
+with more room round it than its margin, said with [`approximated.series-fit`](loss-codes.md#approximated.series-fit).
+
+RustGIS 0.12 and earlier added a further 10% round the feature on top of `margin`. A series saved
+by one of them keeps its number, so its pages draw about 10% tighter from the next page step,
+refresh or export of every page, and those versions draw a series saved now about 10% looser. To
+keep the earlier room, run `layout.series` again with a larger margin: `0.16` for the earlier
+`0.1`, or `0.05` for `0`.
 
 For a locator, add a second map frame and pan/zoom it to the whole study area. Select that
 locator frame, then **Publish › Map Frames › Extent Indicator** and choose the main frame.

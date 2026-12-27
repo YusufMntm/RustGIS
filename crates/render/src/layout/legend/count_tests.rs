@@ -80,6 +80,7 @@ fn in_place(layer: &mut Layer, reads: Reads) -> Arc<AtomicUsize> {
         indexed: true,
         notes: Default::default(),
         zm_dropped: false,
+        crs_block: None,
     };
     let passes = Arc::new(AtomicUsize::new(0));
     let Reads { streams, visits, fails, .. } = reads;
@@ -165,7 +166,7 @@ fn texts(map: &mut Map, asked: &LegendAsked) -> Option<Vec<String>> {
                 LegendRow::Head(n, ..) => n.to_string(),
                 LegendRow::Plain(_, n, _) => n.to_string(),
                 LegendRow::Class(_, e, _) => e.label.clone(),
-                LegendRow::Picture(_) => "picture".into(),
+                LegendRow::Picture(..) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
                 LegendRow::Heat(..) => "heat".into(),
                 LegendRow::Break | LegendRow::OneRow => "break".into(),

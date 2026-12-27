@@ -62,21 +62,32 @@ pub fn commands() -> Vec<C> {
         .when(need_any_selection),
         C::new("select.all", "Select All", "Data › Selection", |s, p| {
             let id = s.layer_id(p)?;
-            let n = s.map().layer(id).map(|l| l.dataset.features.len()).unwrap_or(0);
-            set(s, id, (0..n).collect(), Mode::New);
-            say_streamed_covered(s, id, Covered::Selected);
+            let l = s.map().layer(id).ok_or("no layer")?;
+            // As every selection tool, only the features drawn (#5836).
+            let rows: Vec<usize> = drawn_row_numbers(l, s.scale()).collect();
+            let drawn = rows.len() as u64;
+            set(s, id, rows, Mode::New);
+            say_streamed_covered(s, id, Covered::Selected, drawn);
             Ok(Value::Null)
-        }).roles(&[]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"layer"?: name|id (default: the active layer)}"#)
+        }).roles(&[]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"layer"?: name|id (default: the active layer; selects only the features drawn, leaving out those hidden by a definition query, time window or display filter)}"#)
         .when(need_layer),
         C::new("select.switch", "Switch Selection", "Data › Selection", |s, p| {
             let id = s.layer_id(p)?;
             let l = s.map().layer(id).ok_or("no layer")?;
             let selected = l.selection_mask();
-            let rows: Vec<usize> = (0..l.dataset.features.len()).filter(|r| selected.get(*r) != Some(&true)).collect();
+            // Only drawn features are switched: a selected feature hidden since drops out of the selection.
+            let mut drawn = 0u64;
+            let mut rows = Vec::new();
+            for r in drawn_row_numbers(l, s.scale()) {
+                drawn += 1;
+                if selected.get(r) != Some(&true) {
+                    rows.push(r);
+                }
+            }
             set(s, id, rows, Mode::New);
-            say_streamed_covered(s, id, Covered::Switched);
+            say_streamed_covered(s, id, Covered::Switched, drawn);
             Ok(Value::Null)
-        }).roles(&[]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"layer"?: name|id (default: the active layer)}"#)
+        }).roles(&[]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"layer"?: name|id (default: the active layer; switches only the features drawn, leaving out those hidden by a definition query, time window or display filter)}"#)
         .when(need_layer),
         C::new("select.zoomTo", "Zoom To Selection", "Home › Selection", |s, _| {
             let ids: Vec<u32> = s.map().layers.iter().filter(|l| !l.selection.is_empty()).map(|l| l.id).collect();
@@ -100,16 +111,22 @@ pub fn commands() -> Vec<C> {
             // What the import lost, Define Projection can't recover in the copy either.
             ds.crs_incomplete = l.dataset.crs_incomplete;
             ds.crs_block = l.dataset.crs_block.clone();
-            for r in &l.selection {
-                if let Some(f) = l.dataset.features.row(*r) {
-                    ds.push(f.geometry().cloned(), f.values().map(|v| v.to_value()).collect());
+            ds.polygon_on_left = l.dataset.polygon_on_left;
+            // Shares the input's storage where it keeps every row of a part, rather than a second
+            // copy of them; every copied buffer grows fallibly.
+            ds.features = l.dataset.features.subset(&l.selection, |_| Ok::<(), std::convert::Infallible>(())).map_err(|e| match e {
+                rustgis_data::CopyStop::Memory(e) => {
+                    rustgis_data::error::ErrorCode::OutOfMemory.message(format!("not enough memory to make a layer from the selected features: {e}"))
                 }
-            }
+                rustgis_data::CopyStop::Step(never) => match never {},
+            })?;
+            ds.features.fit_values(ds.fields.len());
             let nid = super::layer::add_dataset(s, ds);
             Ok(json!({"layer": nid}))
         }).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?: name|id (default: the active layer, which need not be the layer last selected in)}"#)
         .when(need_selection),
         C::new("identify", "Identify", "Home › Inspect", identify).inputs(identify_inputs).roles(&[]).effects(crate::policy::Effects::NONE).view()
+            .scoped_read(crate::ScopedRead::Identify)
             .read_ahead("Read Full-resolution Pixels", true, prepare_identify)
             .params(
             r#"{"lon", "lat", "tolerancePx"?, "defer"?: bool (default false: wait for level-zero values of all bands of in-place rasters; pixelState is value, no-data or failed, and rounded counts bands rounded to f32; if the overview is still loading, pixelState is pending and overviewPending is true, with no pixel read; true returns candidates without numbers or file reads, for an admitted asynchronous identify read), "mode"?: "topmost"|"visible"|"selectable"|"selectedInContents"|"none" (the map's pop-up mode when omitted; the mode picks the layers, and every feature under the point in them, up to 100, is in "results"; topmost and visible take each raster's pixel there too (with "raster": true), ranked with the features by the drawing order, so a raster drawn over a polygon answers for it (a pixel found alone answers without "results"), while selectable and selectedInContents give the topmost raster's pixel only when no feature is found; topmost and visible take vector tile layers' features too, with "tileLayer" and "sourceLayer", from the tiles drawn there: one not loaded yet is asked for, and its features come on a later identify; and they list in "featureInfo" the WMS layers drawn there to ask, each {tileLayer, url} (its GetFeatureInfo request) or {tileLayer, capabilities} (its service's, when the layer doesn't know its request): identify.featureInfo reads what they answer; selectedInContents does both for the tile layer picked in the Layers pane (map.selectTiles) alone, whichever it is, a basemap or MapLibre style too)}"#,
@@ -119,6 +136,12 @@ pub fn commands() -> Vec<C> {
     ];
     commands.extend(info::commands());
     commands
+}
+
+/// The rows of a layer drawn at a scale denominator: those its definition query, time window and
+/// display filters let through.
+fn drawn_row_numbers(l: &rustgis_map::Layer, scale: f64) -> impl Iterator<Item = usize> + use<> {
+    l.drawn_rows(scale).into_iter().enumerate().filter_map(|(r, drawn)| drawn.then_some(r))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -303,7 +326,7 @@ fn by_attributes(s: &mut Session, p: &Value) -> CmdResult {
     // Hidden matches the selection holds (Add or Remove leave one selected before it was hidden)
     // aren't counted as "aren't selected".
     let unselected = hidden.iter().filter(|r| layer.selection.binary_search(r).is_err()).count();
-    let searched = layer.is_streamed().then(|| (layer.dataset.features.len() as u64, layer.feature_count()));
+    let searched = partly_read(layer).map(|(_, read, total)| (read, total));
     // Templates, so a translated interface says them in its language (the CLI keeps English).
     s.notify_text(NoticeText::format("{n} features selected", [("n", selected.to_string().into())]), false);
     if unselected > 0 {
@@ -319,21 +342,21 @@ fn by_attributes(s: &mut Session, p: &Value) -> CmdResult {
     // tried on: "0 selected" would read as "none match" (#4498). The unread part is said, with
     // the way to search it.
     match searched {
-        Some((read, Some(total))) if total > read => s.notify_text(
+        Some((read, Some(total))) => s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedUnreadFeature,
             NoticeText::format(
                 "Only the {read} of the layer's {total} features read for the view were searched: Load All Features (layer.loadAll) to search them all",
                 [("read", read.to_string().into()), ("total", total.to_string().into())],
             ),
-            false,
         ),
-        Some((read, None)) => s.notify_text(
+        Some((read, None)) => s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedUnreadFeature,
             NoticeText::format(
                 "{read} features read for the view were searched; the layer's total isn't known, so there may be more: Load All Features (layer.loadAll) to search them all",
                 [("read", read.to_string().into())],
             ),
-            false,
         ),
-        _ => {}
+        None => {}
     }
     Ok(json!({"selected": selected, "matched": applied}))
 }
@@ -356,7 +379,7 @@ fn by_rect(s: &mut Session, p: &Value) -> CmdResult {
                 // The rectangle in the layer's own coordinates, as its features' boxes are.
                 let own = l.dataset.extent_from_lonlat(&ll);
                 rows.retain(|r| {
-                    clustered.binary_search(r).is_ok() || l.dataset.features.geometry(*r).is_some_and(|g| g.extent().intersects(&own))
+                    clustered.binary_search(r).is_ok() || l.dataset.features.row(*r).is_some_and(|f| f.extent().intersects(&own))
                 });
             }
         }
@@ -602,6 +625,12 @@ pub(crate) fn warn_bounded(s: &mut Session, bounded: &[(String, usize)]) {
 fn say_streamed_searched(s: &mut Session) {
     let scale = s.scale();
     let partly: Vec<(String, u64, Option<u64>)> = s.map_mut().selectable_layers(scale).filter_map(|l| partly_read(l)).collect();
+    say_searched(s, partly);
+}
+
+/// [`say_streamed_searched`]'s one notice, for the layers a search looked at that were only partly
+/// read ([`partly_read`]); nothing for none.
+pub(super) fn say_searched(s: &mut Session, partly: Vec<(String, u64, Option<u64>)>) {
     let mut iter = partly.into_iter();
     let Some(first) = iter.next() else { return };
     let text = if iter.len() == 0 {
@@ -633,7 +662,7 @@ fn say_streamed_searched(s: &mut Session) {
             [("count", count.to_string().into()), ("layers", crate::listed_text(entries))],
         )
     };
-    s.notify_text(text, false);
+    s.notify_loss(rustgis_data::loss::LossCode::DroppedUnreadFeature, text);
 }
 
 /// A layer read in place that holds only part of its features: its name, how many it holds and,
@@ -661,29 +690,46 @@ enum Covered {
 
 /// Says that Select All or Switch Selection acted only on the features of layer `id` read for the
 /// view (#4919), as the other selecting commands say what they searched (#4498, #4630); nothing
-/// for a layer read whole or in full.
-fn say_streamed_covered(s: &mut Session, id: u32, what: Covered) {
+/// for a layer read whole or in full. `drawn` is how many of the resident rows were drawn.
+fn say_streamed_covered(s: &mut Session, id: u32, what: Covered, drawn: u64) {
     let Some((layer, read, total)) = s.map().layer(id).and_then(partly_read) else { return };
-    let (layer, read) = (layer.into(), read.to_string().into());
-    let text = match (what, total) {
-        (Covered::Selected, Some(total)) => NoticeText::format(
+    let filtered = drawn < read;
+    let (layer, read, drawn) = (layer.into(), read.to_string().into(), drawn.to_string().into());
+    let text = match (what, filtered, total) {
+        (Covered::Selected, false, Some(total)) => NoticeText::format(
             "{layer}: only {read} of its {total} features read for the view were selected: Load All Features (layer.loadAll) to select them all",
             [("layer", layer), ("read", read), ("total", total.to_string().into())],
         ),
-        (Covered::Selected, None) => NoticeText::format(
+        (Covered::Selected, false, None) => NoticeText::format(
             "{layer}: {read} features read for the view were selected; its total isn't known, so there may be more: Load All Features (layer.loadAll) to select them all",
             [("layer", layer), ("read", read)],
         ),
-        (Covered::Switched, Some(total)) => NoticeText::format(
+        (Covered::Selected, true, Some(total)) => NoticeText::format(
+            "{layer}: {drawn} of the {read} features read for the view (of {total} total) were selected: Load All Features (layer.loadAll) to select all drawn features",
+            [("layer", layer), ("drawn", drawn), ("read", read), ("total", total.to_string().into())],
+        ),
+        (Covered::Selected, true, None) => NoticeText::format(
+            "{layer}: {drawn} of the {read} features read for the view were selected; its total isn't known, so there may be more: Load All Features (layer.loadAll) to select all drawn features",
+            [("layer", layer), ("drawn", drawn), ("read", read)],
+        ),
+        (Covered::Switched, false, Some(total)) => NoticeText::format(
             "{layer}: only {read} of its {total} features read for the view were switched: Load All Features (layer.loadAll) to switch them all",
             [("layer", layer), ("read", read), ("total", total.to_string().into())],
         ),
-        (Covered::Switched, None) => NoticeText::format(
+        (Covered::Switched, false, None) => NoticeText::format(
             "{layer}: {read} features read for the view were switched; its total isn't known, so there may be more: Load All Features (layer.loadAll) to switch them all",
             [("layer", layer), ("read", read)],
         ),
+        (Covered::Switched, true, Some(total)) => NoticeText::format(
+            "{layer}: {drawn} of the {read} features read for the view (of {total} total) were switched: Load All Features (layer.loadAll) to switch all drawn features",
+            [("layer", layer), ("drawn", drawn), ("read", read), ("total", total.to_string().into())],
+        ),
+        (Covered::Switched, true, None) => NoticeText::format(
+            "{layer}: {drawn} of the {read} features read for the view were switched; its total isn't known, so there may be more: Load All Features (layer.loadAll) to switch all drawn features",
+            [("layer", layer), ("drawn", drawn), ("read", read)],
+        ),
     };
-    s.notify_text(text, false);
+    s.notify_loss(rustgis_data::loss::LossCode::DroppedUnreadFeature, text);
 }
 
 /// What looked at the features of a layer read in place ([`say_streamed_checked`]).
@@ -701,9 +747,17 @@ pub(super) enum Checked {
 /// Says that a check or an analysis of layer `id`'s values looked only at the features read for the
 /// view (#4940); nothing for a layer read whole or in full.
 pub(super) fn say_streamed_checked(s: &mut Session, id: u32, what: Checked) {
-    let Some((layer, read, total)) = s.map().layer(id).and_then(partly_read) else { return };
+    if let Some(text) = s.map().layer(id).and_then(|l| streamed_checked(l, what)) {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedUnreadFeature, text);
+    }
+}
+
+/// What [`say_streamed_checked`] says of layer `l`, for work that reads its rows now and says it
+/// when it lands.
+pub(super) fn streamed_checked(l: &rustgis_map::Layer, what: Checked) -> Option<NoticeText> {
+    let (layer, read, total) = partly_read(l)?;
     let (layer, read) = (layer.into(), read.to_string().into());
-    let text = match (what, total) {
+    Some(match (what, total) {
         (Checked::Domain, Some(total)) => NoticeText::format(
             "{layer}: only {read} of its {total} features read for the view were checked: Load All Features (layer.loadAll) to check them all",
             [("layer", layer), ("read", read), ("total", total.to_string().into())],
@@ -728,8 +782,7 @@ pub(super) fn say_streamed_checked(s: &mut Session, id: u32, what: Checked) {
             "{layer}: {read} features read for the view were considered; its total isn't known, so there may be more: Load All Features (layer.loadAll) to analyze all features the definition query keeps",
             [("layer", layer), ("read", read)],
         ),
-    };
-    s.notify_text(text, false);
+    })
 }
 
 /// The hit count describes the query, regardless of whether its rows are added or removed.
@@ -891,7 +944,7 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
     let picked = if mode == PopupMode::SelectedInContents { s.selected_tile() } else { None };
     let web = matches!(mode, PopupMode::Topmost | PopupMode::Visible) || picked.is_some();
     // A WMS layer whose mask leaves the point out draws nothing there: it isn't asked (#2530).
-    let outside = if web { info::outside_masks(s, lon, lat, picked) } else { Vec::new() };
+    let outside = if web { info::outside_masks(s, lon, lat, picked, false) } else { Vec::new() };
     let map = s.map();
     // Features and the vector tile layers' features (tiles are never selectable), in the drawing
     // order of all the map's layers (#808), a higher depth priority on top as drawn: topmost takes

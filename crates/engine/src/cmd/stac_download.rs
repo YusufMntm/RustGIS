@@ -19,7 +19,7 @@ pub fn commands() -> Vec<C> {
             .opens(open_login)
             .view()
             .params(
-                r#"{"items": [STAC items as stac.search returns them, or {"url": an item's address}, each with its own "asset"?: key], "asset"?: key for those without one (default: each item's, as stac.addAsset picks it), "folder": where the files are saved (made when missing; a file already downloaded there from the same address is kept and not fetched again), "list"?: a .json or .vpc file name in the folder (a STAC ItemCollection of the items saved, naming their files: a .json one for stac.addMosaic, a .vpc one, a virtual point cloud of LAS, LAZ or COPC files, for layer.addData; replaces an earlier list of that name, and is refused if the name holds anything else), "connection"?: "as service.add: the saved web-service connection whose login the items and files at its own address are read with (others are read without it; none is sent when it is left out)", "anonymous"?: bool (read without any saved login or implicit credentials)}"#,
+                r#"{"items": [STAC items as stac.search returns them, or {"url": an item's address, "id"?, "collection"?: the item fails when the one read there has another}, each with its own "asset"?: key], "asset"?: key for those without one (default: each item's, as stac.addAsset picks it), "folder": where the files are saved (made when missing; a file already downloaded there from the same address is kept and not fetched again), "list"?: a .json or .vpc file name in the folder (a STAC ItemCollection of the items saved, naming their files: a .json one for stac.addMosaic, a .vpc one, a virtual point cloud of LAS, LAZ or COPC files, for layer.addData; replaces an earlier list of that name, and is refused if the name holds anything else), "connection"?: "as service.add: the saved web-service connection whose login the items and files at its own address are read with (others are read without it; none is sent when it is left out)", "anonymous"?: bool (read without any saved login or implicit credentials)}"#,
             ),
     ]
 }
@@ -48,10 +48,13 @@ mod desktop {
     use sha2::{Digest, Sha256};
 
     use super::super::exports::Wrote;
+    use super::super::stac::public_web;
     use super::*;
     use crate::cmd::{b, ps};
     use crate::render::rustgis_tiles::address::Reach;
-    use crate::render::rustgis_tiles::{cache, logins, stac};
+    #[cfg(test)]
+    use crate::render::rustgis_tiles::failure::Failure;
+    use crate::render::rustgis_tiles::{cache, logins, s3, stac};
     use crate::service_logins::Carried;
 
     /// The most bytes one file may have. It goes to disk as it arrives, so the limit is not memory's.
@@ -340,6 +343,164 @@ mod desktop {
         }
     }
 
+    /// What one item's download came to.
+    type Fetched = Result<(PathBuf, Option<claims::Claim>, bool, ListEntry), (Option<String>, String)>;
+
+    /// The most files fetched at once. They wait on the network, not the processor, so the count is
+    /// its own ([`rustgis_data::threads`]): enough to fill a fast link with several small files, few
+    /// enough for a catalog that limits one client's connections. The user's thread setting lowers it.
+    const CONNECTIONS: usize = 4;
+
+    /// The longest a server's own "try again in" (a 429 or 503 with a wait) is waited for, once.
+    const MOST_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    #[cfg(test)]
+    thread_local! {
+        /// For tests: the connections to use in place of [`CONNECTIONS`], set on the test's thread.
+        static TEST_CONNECTIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// The connections to fetch `items` items on: [`CONNECTIONS`], the user's thread setting at most,
+    /// and one for one item.
+    fn connections(items: usize) -> usize {
+        #[cfg(test)]
+        if let Some(n) = TEST_CONNECTIONS.with(std::cell::Cell::get) {
+            return n.min(items).max(1);
+        }
+        CONNECTIONS.min(rustgis_data::threads::max()).min(items).max(1)
+    }
+
+    /// The public buckets of the items' `s3://` assets, each placed in its region once for the run.
+    #[derive(Default)]
+    struct Buckets {
+        regions: std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
+        /// For tests: the server standing in for AWS.
+        #[cfg(test)]
+        stand_in: Option<String>,
+    }
+
+    impl Buckets {
+        /// The web address a public bucket's `s3://` file is read at, anonymously, as a data cube
+        /// reads it (#4694). A bucket's region is kept once found; a private or requester-pays
+        /// bucket is refused. The probe runs unlocked, so it holds up no other bucket's files:
+        /// connections that meet a new bucket together may each probe it.
+        fn web(&self, href: &str) -> Result<String, String> {
+            let regions = || self.regions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut found = regions().clone();
+            // Probed as the file is read: a connection given the bucket doesn't sign the request.
+            let probe = |url: &str| {
+                let url = s3::anonymous_once(url);
+                #[cfg(test)]
+                if self.stand_in.is_some() {
+                    let signable = !s3::split_anonymous(&url).1;
+                    return if signable { Err(Failure::new(&url, "the probe wasn't anonymous")) } else { Ok(()) };
+                }
+                cache::probe_blocking(&url)
+            };
+            let region_of = |href: &str| s3::public_region(href, probe, || rustgis_data::progress::check().is_err());
+            let url = public_web(href, &mut found, &region_of)?;
+            regions().extend(found);
+            #[cfg(test)]
+            if let Some(base) = &self.stand_in {
+                return Ok(url.replacen("https://", &format!("{base}/"), 1));
+            }
+            Ok(url)
+        }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// For tests: the server standing in for AWS, set on the test's thread.
+        static TEST_S3: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Fetches every item on `connections` threads, each result in the place of its item; an item
+    /// not reached because Cancel came first is `None`. Each thread looks at Cancel before taking the
+    /// next item and counts an item when it is done. A thread the system refuses costs speed, not the run.
+    fn fetch_all(
+        items: &[Value],
+        asset: Option<&str>,
+        folder: &Path,
+        anonymous: bool,
+        login: Option<&Carried>,
+        connections: usize,
+    ) -> Vec<Option<Fetched>> {
+        let buckets = Buckets {
+            #[cfg(test)]
+            stand_in: TEST_S3.with_borrow(Clone::clone),
+            ..Default::default()
+        };
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let next = AtomicUsize::new(0);
+        let slots: Mutex<Vec<Option<Fetched>>> = Mutex::new(items.iter().map(|_| None).collect());
+        let probe = rustgis_data::progress::current();
+        let guard = rustgis_data::open_guard::current();
+        let still = cache::current_still();
+        let capture = rustgis_data::diagnostics::Capture::current();
+        let run_items = || {
+            while rustgis_data::progress::check().is_ok() {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(given) = items.get(i) else { break };
+                let got = one_waiting(given, asset, folder, anonymous, login, &buckets);
+                if let Some(slot) = slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(i) {
+                    *slot = Some(got);
+                }
+                if rustgis_data::progress::step(1).is_err() {
+                    break;
+                }
+            }
+        };
+        let worker = || {
+            let _probe = rustgis_data::progress::install(probe.clone());
+            let _diagnostic_scope = capture.enter();
+            cache::with_optional_still(still.clone(), || {
+                rustgis_data::open_guard::with_guard(guard.clone(), run_items);
+            });
+        };
+        std::thread::scope(|scope| {
+            let others: Vec<_> = (1..connections).filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, worker).ok()).collect();
+            run_items();
+            for h in others {
+                if let Err(p) = h.join() {
+                    std::panic::resume_unwind(p);
+                }
+            }
+        });
+        slots.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// [`one`], and once more after the wait a server asked for (a 429 or 503 saying how long), when it
+    /// is short: several connections at once are likelier to meet one. The wait looks at Cancel and
+    /// request liveness.
+    fn one_waiting(
+        given: &Value,
+        asset: Option<&str>,
+        folder: &Path,
+        anonymous: bool,
+        login: Option<&Carried>,
+        buckets: &Buckets,
+    ) -> Fetched {
+        let got = one(given, asset, folder, anonymous, login, buckets);
+        let Err((_, why)) = &got else { return got };
+        let Some(wait) = crate::render::rustgis_tiles::cache::retry_after(why).filter(|w| *w <= MOST_WAIT) else { return got };
+        let until = web_time::Instant::now() + wait;
+        loop {
+            let now = web_time::Instant::now();
+            if now >= until {
+                break;
+            }
+            if rustgis_data::progress::check().is_err() || cache::check_still(&cache::current_still()).is_err() {
+                return got;
+            }
+            std::thread::sleep(until.saturating_duration_since(now).min(Duration::from_millis(100)));
+        }
+        if rustgis_data::progress::check().is_err() || cache::check_still(&cache::current_still()).is_err() {
+            return got;
+        }
+        one(given, asset, folder, anonymous, login, buckets)
+    }
+
     fn download(
         items: &[Value],
         asset: Option<&str>,
@@ -359,20 +520,28 @@ mod desktop {
         std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let (mut files, mut failed, mut entries) = (Vec::new(), Vec::new(), Vec::new());
         let (mut codes, mut bare) = (Vec::new(), Vec::new());
-        let (mut reused, mut shortened, mut collection_omitted) = (0usize, 0usize, 0usize);
-        let mut kept: Vec<claims::Claim> = Vec::new();
-        for (n, given) in items.iter().enumerate() {
-            rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            match one(given, asset, folder, anonymous, login) {
+        let (mut shortened, mut collection_omitted) = (0usize, 0usize);
+        let mut kept: Vec<(PathBuf, claims::Claim)> = Vec::new();
+        // The items go over several connections at once, a file each; what each gave is taken in the
+        // order of the items, as one connection would have taken it, so the answer and the list are the
+        // same whatever the count. Every result is taken before Cancel is looked at, so the files the
+        // other connections made are in `made` to be taken away.
+        let got = fetch_all(items, asset, folder, anonymous, login, connections(items.len()));
+        for (n, got) in got.into_iter().enumerate() {
+            let Some(got) = got else { continue };
+            match got {
                 Ok((path, had, cut, entry)) => {
                     let saved = path.display().to_string();
+                    // Record ownership before deduplicating: when two ticked items name one address,
+                    // a later item can publish first (`had = None`) while an earlier one gets a
+                    // reuse claim (`had = Some`).
+                    if had.is_none() && !made.files.contains(&path) {
+                        made.files.push(path.clone());
+                    }
                     // Two ticked items may name one address: one file, counted once.
                     if !files.contains(&saved) {
                         if let Some(claim) = had {
-                            reused += 1;
-                            kept.push(claim);
-                        } else {
-                            made.files.push(path);
+                            kept.push((path, claim));
                         }
                         files.push(saved);
                         collection_omitted += usize::from(entry.collection_omitted);
@@ -382,16 +551,18 @@ mod desktop {
                 }
                 Err((name, why)) => {
                     let name = name.unwrap_or_else(|| format!("item {}", n + 1));
-                    let code = rustgis_data::error::ErrorCode::from_message(&why);
+                    let failure = rustgis_data::error::Fail::from_legacy(why.as_str());
                     // The item's words without its code, for a code every item shares to lead once.
-                    let body = code.and_then(|code| why.strip_prefix(&code.message(""))).unwrap_or(&why);
-                    bare.push(format!("{name}: {body}"));
-                    codes.push(code);
+                    bare.push(format!("{name}: {}", failure.body()));
+                    codes.push(failure.code());
                     failed.push(format!("{name}: {why}"));
                 }
             }
-            rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
         }
+        // Any claim taken by an earlier duplicate item on a file this run itself published is
+        // dropped before Cancel cleanup and reuse counting.
+        kept.retain(|(path, _)| !made.files.contains(path));
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         if files.is_empty() {
             // One cause for every item (the server can't be reached) leads, once (#4972).
             let shared = codes.first().copied().flatten().filter(|code| codes.iter().all(|c| *c == Some(*code)));
@@ -400,13 +571,14 @@ mod desktop {
                 None => format!("nothing was downloaded: {}", named(&failed)),
             });
         }
-        let downloaded = files.len() - reused;
+        let downloaded = made.files.len().min(files.len());
+        let reused = files.len().saturating_sub(downloaded);
         // Written while the run can still take its files away: a list that can't be saved fails it.
         let listed = list.map(|name| write_list(folder, name, &files, entries, initial)).transpose()?;
         // Finished: what it made stays, and what it reused stays claimed.
         made.files.clear();
         made.folders.clear();
-        kept.into_iter().for_each(claims::Claim::keep);
+        kept.into_iter().for_each(|(_, claim)| claim.keep());
         let mut notes = Notes::new();
         if reused > 0 {
             notes.push(Note::plain(format!(
@@ -497,6 +669,7 @@ mod desktop {
         folder: &Path,
         anonymous: bool,
         login: Option<&Carried>,
+        buckets: &Buckets,
     ) -> Result<(PathBuf, Option<claims::Claim>, bool, ListEntry), (Option<String>, String)> {
         // An item given whole is read as `stac.addAsset` reads one: its assets may only be public.
         let mut wrapped = if given.get("url").is_some() && given.get("assets").is_none() { given.clone() } else { json!({"item": given}) };
@@ -510,10 +683,21 @@ mod desktop {
         }
         let item = crate::cmd::stac::item(&wrapped, anonymous).map_err(|e| (None, e))?;
         let fail = |e: String| (Some(item.id.clone()), e);
+        // An item reread by address must be the one asked for: saved under another's id and listed
+        // as it, its file would pass for the one chosen.
+        if wrapped.get("url").is_some() {
+            check_reread(given, &item).map_err(|e| (given["id"].as_str().map(for_message), e))?;
+        }
         // An item may name its own asset, as the STAC Search pane's choice on each card does.
         let item_asset = parse_asset_key(given).map_err(fail)?.or(asset);
-        let (key, href) = item.asset_href(item_asset).map_err(fail)?;
-        if !is_web_href(&href) {
+        let picked = item.pick(item_asset).map_err(fail)?;
+        let (key, href) = (picked.key.clone(), picked.href.clone());
+        let in_bucket = s3::is_s3(&href);
+        item.check_asset_scheme(&key, &href).map_err(fail)?;
+        // An `s3://` file is judged by AWS's address, where it is read, not a connection's endpoint.
+        let judged = if in_bucket { s3::anonymous(&href) } else { href.clone() };
+        item.check_href(&judged).map_err(fail)?;
+        if !in_bucket && !is_web_href(&href) {
             return Err(fail(format!("its {key} asset is not at a web address")));
         }
         let media = item.pick(Some(&key)).map(|a| a.media_type.clone()).unwrap_or_default();
@@ -528,12 +712,17 @@ mod desktop {
             return Err(fail(format!("{} already exists and is not a regular file", path.display())));
         }
         rustgis_data::open_guard::check(folder).map_err(|e| fail(e.to_string()))?;
-        let signed = stac::sign_blocking(&href, item.signs_with_planetary_computer()).map_err(fail)?;
-        let signed = match login {
-            Some(login) => login.bind(&signed).map_err(fail)?,
-            None => signed,
+        // An `s3://` file is read at its bucket's web address, with no login or signature of anyone's.
+        let url = if in_bucket {
+            crate::service_logins::fetch_url(true, &buckets.web(&href).map_err(fail)?)
+        } else {
+            let signed = stac::sign_blocking(&href, item.signs_with_planetary_computer()).map_err(fail)?;
+            let signed = match login {
+                Some(login) => login.bind(&signed).map_err(fail)?,
+                None => signed,
+            };
+            crate::service_logins::fetch_url(anonymous, &signed)
         };
-        let url = crate::service_logins::fetch_url(anonymous, &signed);
         let ceiling = asset_ceiling(item.origin_reach, &url);
         // Written through an owner-only temporary file, renamed into place when whole: a failure or a Cancel leaves none.
         // Fetched under a name of its own and put in place only where nothing is by then: a run that
@@ -812,6 +1001,30 @@ mod desktop {
         entry
     }
 
+    /// Refuses an item read from an address whose `id` or `collection` isn't the one given with the
+    /// address. What isn't given or is blank, or what the item read doesn't name, isn't compared.
+    /// The failure is listed under the `id` asked for, as that is the item that wasn't saved.
+    fn check_reread(given: &Value, item: &stac::Item) -> Result<(), String> {
+        for (key, read) in [("id", &item.id), ("collection", &item.collection)] {
+            let asked = match given.get(key) {
+                None | Some(Value::Null) => continue,
+                Some(Value::String(asked)) if asked.trim().is_empty() => continue,
+                Some(Value::String(asked)) => asked,
+                Some(_) => return Err(format!("its {key} must be text")),
+            };
+            // As given, spaces and all, and cut as the item's own text was when it was read.
+            if !read.is_empty() && !asked.chars().take(stac::MAX_TEXT).eq(read.chars()) {
+                return Err(format!("its address now gives the item with {key} '{}', not '{}'", for_message(read), for_message(asked)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Text from an item, short and without control characters, to be named in a message.
+    fn for_message(text: &str) -> String {
+        text.chars().take(80).map(|c| if c.is_control() { '?' } else { c }).collect()
+    }
+
     /// Reads an optional `"asset"` key name, refusing non-string, non-null values rather than
     /// falling back silently.
     fn parse_asset_key(v: &Value) -> Result<Option<&str>, String> {
@@ -823,7 +1036,7 @@ mod desktop {
     }
 
     /// Whether `href` (or its unwrapped `rustgis-login:` address) is an http(s) web address
-    /// (`Item::check_asset_scheme` also allows `s3://`, which is #4694).
+    /// (`Item::check_asset_scheme` also allows `s3://`, which is read through [`Buckets::web`]).
     pub(super) fn is_web_href(href: &str) -> bool {
         let lower = logins::inner(href).to_ascii_lowercase();
         lower.starts_with("https://") || lower.starts_with("http://")
@@ -850,9 +1063,19 @@ mod desktop {
         } else {
             None
         };
+        // The type itself, without parameters such as `profile=geotiff`.
+        let essence = media_lower.split(';').next().unwrap_or_default().trim();
         let extension = match (last.rsplit_once('.'), cloud) {
             (Some((_, e)), _) if matches!(e.to_ascii_lowercase().as_str(), "las" | "laz") => e.to_string(),
             (_, Some(cloud)) => cloud.to_string(),
+            // A GeoTIFF under another name is saved as one: `stac.addMosaic` and the raster
+            // readers know it by `.tif` or `.tiff` (#5183). Not when its type says it is something else.
+            (Some((_, e)), None)
+                if matches!(e.to_ascii_lowercase().as_str(), "cog" | "geotiff" | "gtiff")
+                    && (essence.is_empty() || essence.contains("tiff") || essence == "application/octet-stream") =>
+            {
+                "tif".into()
+            }
             (Some((_, e)), None) if !e.is_empty() && e.len() <= 8 => e.to_string(),
             _ if media.contains("tiff") => "tif".into(),
             _ => "dat".into(),
@@ -1003,6 +1226,8 @@ mod desktop {
             let items: Vec<Value> = ids.iter().map(|id| json!({"url": format!("{base}/{id}.json")})).collect();
             let s = Session::new(crate::Project::default());
             let work = download_work(&s, &json!({"items": items, "folder": folder})).unwrap();
+            // One connection, as the single-threaded server and the order these tests rely on need.
+            let _connections = with_test_connections(1);
             let installed = rustgis_data::progress::install(Some(stop));
             let done = work();
             drop(installed);
@@ -1023,6 +1248,566 @@ mod desktop {
             assert!(sent < 32 << 20, "{sent} bytes were sent");
             assert!(left(&folder).is_empty(), "{:?}", left(&folder));
             let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// What the threaded server saw: the most `.tif` files in flight at once, and how many `hold`
+        /// files had sent their first bytes.
+        #[derive(Default)]
+        struct Seen {
+            inflight: std::sync::atomic::AtomicUsize,
+            most: std::sync::atomic::AtomicUsize,
+            held: std::sync::atomic::AtomicUsize,
+            release: AtomicBool,
+        }
+
+        /// A server that answers each connection on a thread of its own: `<id>.json` items whose `data`
+        /// asset is `<id>.tif`, 1 KiB after a short wait, so downloads overlap; a `hold…` file sends a
+        /// part, counts itself, and waits for `release`. Stops when dropped.
+        fn serve_many(ids: &[&str], seen: Arc<Seen>) -> Server {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let stopped = done.clone();
+            let ids: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    for stream in listener.incoming() {
+                        let Ok(mut s) = stream else { continue };
+                        if stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let (ids, seen) = (ids.clone(), seen.clone());
+                        let _ = std::thread::Builder::new().spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            let read = s.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..read]).to_string();
+                            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                            let id = path.trim_start_matches('/').split('.').next().unwrap_or_default().to_string();
+                            if !ids.contains(&id) {
+                                let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            } else if path.ends_with(".json") {
+                                let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "geometry": null,
+                                "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                                "assets": {"data": {"href": format!("./{id}.tif"), "type": "image/tiff"}}});
+                                let body = item.to_string();
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            } else {
+                                let now = seen.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                                seen.most.fetch_max(now, Ordering::SeqCst);
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n");
+                                if id.starts_with("hold") {
+                                    let _ = s.write_all(&[7u8; 512]);
+                                    let _ = s.flush();
+                                    seen.held.fetch_add(1, Ordering::SeqCst);
+                                    let until = std::time::Instant::now() + PATIENCE; // test-wait: the test releases it
+                                    while !seen.release.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                                        std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: polls for the test's release; the deadline only ends a failed test
+                                    }
+                                    let _ = s.write_all(&[7u8; 512]);
+                                } else {
+                                    std::thread::sleep(std::time::Duration::from_millis(200)); // test-wait: holds each file long enough for downloads to overlap
+                                    let _ = s.write_all(&[7u8; 1024]);
+                                }
+                                seen.inflight.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        });
+                    }
+                })
+                .unwrap();
+            Server { base: format!("http://{addr}"), addr, done }
+        }
+
+        /// Restores [`TEST_CONNECTIONS`] on drop so one test cannot leak its override to another.
+        struct ResetConnections(Option<usize>);
+
+        impl Drop for ResetConnections {
+            fn drop(&mut self) {
+                TEST_CONNECTIONS.with(|c| c.set(self.0));
+            }
+        }
+
+        fn with_test_connections(n: usize) -> ResetConnections {
+            ResetConnections(TEST_CONNECTIONS.with(|c| c.replace(Some(n))))
+        }
+
+        /// Downloads `ids` from `server` into `folder` on `connections` connections.
+        fn download_on(server: &Server, ids: &[&str], folder: &Path, connections: usize) -> Result<Wrote, String> {
+            let items: Vec<Value> = ids.iter().map(|id| json!({"url": format!("{}/{id}.json", server.base)})).collect();
+            let s = Session::new(crate::Project::default());
+            let _connections = with_test_connections(connections);
+            download_work(&s, &json!({"items": items, "folder": folder, "list": "m.json"})).unwrap()()
+        }
+
+        /// An item reread by address that isn't the one asked for fails, naming the one asked for,
+        /// and its file isn't fetched (#4694); what the item doesn't name isn't compared.
+        #[test]
+        fn a_reread_item_that_is_another_is_not_saved() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let stopped = done.clone();
+            let files = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let fetched = files.clone();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    for stream in listener.incoming() {
+                        let Ok(mut s) = stream else { continue };
+                        if stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let mut buf = [0u8; 4096];
+                        let read = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..read]).to_string();
+                        let path = req.split_whitespace().nth(1).unwrap_or("/");
+                        let id = match path {
+                            "/padded.json" => " padded ".to_string(),
+                            "/long.json" => "a".repeat(2001),
+                            _ => "other".to_string(),
+                        };
+                        let body = if path.ends_with(".json") {
+                            json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "collection": "new", "geometry": null,
+                                "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                                "assets": {"data": {"href": "a.tif", "type": "image/tiff"}}})
+                            .to_string()
+                        } else {
+                            fetched.fetch_add(1, Ordering::Relaxed);
+                            "data".to_string()
+                        };
+                        let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    }
+                })
+                .unwrap();
+            let server = Server { base: format!("http://{addr}"), addr, done };
+            let folder = std::env::temp_dir().join(format!("rustgis-stac-reread-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            let run_at = |doc: &str, given: Value| {
+                let mut item = given;
+                item["url"] = json!(format!("{}/{doc}.json", server.base));
+                let s = Session::new(crate::Project::default());
+                download_work(&s, &json!({"items": [item], "folder": folder})).unwrap()()
+            };
+            let run = |given: Value| run_at("item", given);
+            for (given, why) in [
+                (json!({"id": "asked", "collection": "new"}), "asked: its address now gives the item with id 'other', not 'asked'"),
+                (json!({"id": "other", "collection": "old"}), "other: its address now gives the item with collection 'new', not 'old'"),
+            ] {
+                let said = run(given).map(|w| w.answer.to_string()).unwrap_or_else(|e| e);
+                assert!(said.contains(why), "{said}");
+            }
+            for (given, why) in [(json!({"id": 5}), "its id must be text"), (json!({"collection": ["new"]}), "its collection must be text")]
+            {
+                let said = run(given).map(|w| w.answer.to_string()).unwrap_or_else(|e| e);
+                assert!(said.contains(why), "{said}");
+            }
+            assert_eq!(files.load(Ordering::Relaxed), 0, "no file is fetched for another item");
+            // Spaces are part of an id, and one longer than is kept is compared as far as it is.
+            for (doc, given) in [
+                ("item", json!({"id": "other", "collection": "new"})),
+                ("item", json!({"id": " ", "collection": ""})),
+                ("item", json!({})),
+                ("padded", json!({"id": " padded ", "collection": "new"})),
+                ("long", json!({"id": "a".repeat(2001)})),
+            ] {
+                let wrote = run_at(doc, given).unwrap();
+                assert_eq!(wrote.answer["files"].as_array().unwrap().len(), 1, "{doc}: {}", wrote.answer);
+            }
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// A public bucket's `s3://` asset is read at its web address, not refused (#4694). The file
+        /// is named for the `s3://` address, so a second run keeps it without asking the bucket.
+        #[test]
+        fn a_public_s3_asset_is_downloaded() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let stopped = done.clone();
+            let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let heard = asked.clone();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    for stream in listener.incoming() {
+                        let Ok(mut s) = stream else { continue };
+                        if stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let mut buf = [0u8; 4096];
+                        let read = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..read]).to_string();
+                        let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                        let body = if path == "/dem.json" {
+                            json!({"type": "Feature", "stac_version": "1.0.0", "id": "dem", "geometry": null,
+                                "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                                "assets": {"data": {"href": "s3://public-dem/tiles/n10.tif", "type": "image/tiff"}}})
+                            .to_string()
+                        } else {
+                            "data".to_string()
+                        };
+                        if let Ok(mut heard) = heard.lock() {
+                            heard.push(path);
+                        }
+                        let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    }
+                })
+                .unwrap();
+            let server = Server { base: format!("http://{addr}"), addr, done };
+            TEST_S3.with_borrow_mut(|s| *s = Some(server.base.clone()));
+            let folder = std::env::temp_dir().join(format!("rustgis-stac-s3-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            let run = || {
+                let s = Session::new(crate::Project::default());
+                download_work(&s, &json!({"items": [{"url": format!("{}/dem.json", server.base)}], "folder": folder})).unwrap()()
+            };
+            let first = run();
+            let second = run();
+            TEST_S3.with_borrow_mut(|s| *s = None);
+            let (first, second) = (first.unwrap(), second.unwrap());
+            assert_eq!(first.answer["downloaded"], 1);
+            assert_eq!(second.answer["reused"], 1);
+            let saved = PathBuf::from(first.answer["files"][0].as_str().unwrap());
+            assert_eq!(std::fs::read(&saved).unwrap(), b"data");
+            let files = asked.lock().unwrap().iter().filter(|p| p.ends_with(".tif")).cloned().collect::<Vec<_>>();
+            assert_eq!(files, ["/public-dem.s3.amazonaws.com/tiles/n10.tif"], "asked for once");
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// A connection given a public bucket, at an endpoint of its own, doesn't decide where an
+        /// item given whole may read its `s3://` asset from: it is judged by the public address.
+        #[test]
+        fn a_connections_endpoint_does_not_judge_a_public_s3_asset() {
+            // Connecting signs the whole process out of what it read, so this runs in its own.
+            if crate::tests::isolate_process_test(
+                "cmd::stac_download::desktop::tests::a_connections_endpoint_does_not_judge_a_public_s3_asset",
+            ) {
+                return;
+            }
+            let bucket = "stac-download-endpoint";
+            s3::connect(s3::Connection {
+                name: bucket.into(),
+                endpoint: Some("http://127.0.0.1:9".into()),
+                region: "us-east-1".into(),
+                buckets: vec![bucket.into()],
+                credentials: None,
+            })
+            .unwrap();
+            TEST_S3.with_borrow_mut(|s| *s = Some("http://127.0.0.1:9".into()));
+            let folder = std::env::temp_dir().join(format!("rustgis-stac-s3-endpoint-{}", std::process::id()));
+            let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": "dem", "geometry": null,
+                "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                "assets": {"data": {"href": format!("s3://{bucket}/n10.tif"), "type": "image/tiff"}}});
+            let s = Session::new(crate::Project::default());
+            let done = download_work(&s, &json!({"items": [item], "folder": folder})).unwrap()();
+            TEST_S3.with_borrow_mut(|s| *s = None);
+            s3::disconnect(bucket);
+            let _ = std::fs::remove_dir_all(&folder);
+            // The item passed its check and got to the public address, here the stand-in for it,
+            // which an item given whole may not read for being local.
+            let error = done.err().unwrap_or_default();
+            assert!(error.contains(&format!("{bucket}.s3.amazonaws.com")), "{error}");
+        }
+
+        /// Several files arrive at once, and the answer, the files and the list are those of one
+        /// connection, in the order of the items.
+        #[test]
+        fn files_download_on_several_connections_with_the_answer_of_one() {
+            let ids = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"];
+            let (one, four) = (Arc::new(Seen::default()), Arc::new(Seen::default()));
+            let base = std::env::temp_dir().join(format!("rustgis-stac-par-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let (a, b) = (base.join("one"), base.join("four"));
+            let (server_one, server_four) = (serve_many(&ids, one.clone()), serve_many(&ids, four.clone()));
+            let first = download_on(&server_one, &ids, &a, 1).unwrap();
+            let second = download_on(&server_four, &ids, &b, 4).unwrap();
+            assert_eq!(one.most.load(Ordering::SeqCst), 1, "one connection fetches one file at a time");
+            let most = four.most.load(Ordering::SeqCst);
+            assert!((2..=4).contains(&most), "{most} files were in flight at once");
+            // A file's name ends in a digest of its address (the two servers differ), so the items are
+            // told by the id in front, and the files by their place.
+            let files = |w: &Wrote| -> Vec<PathBuf> {
+                w.answer["files"].as_array().unwrap().iter().map(|f| PathBuf::from(f.as_str().unwrap())).collect()
+            };
+            let id_of = |p: &PathBuf| p.file_name().unwrap().to_string_lossy().split('_').next().unwrap_or_default().to_string();
+            let (fa, fb) = (files(&first), files(&second));
+            assert_eq!(fa.iter().map(id_of).collect::<Vec<_>>(), ids, "the order of the items");
+            assert_eq!(fb.iter().map(id_of).collect::<Vec<_>>(), ids, "the order of the items");
+            assert_eq!(first.answer["downloaded"], second.answer["downloaded"]);
+            for (x, y) in fa.iter().zip(&fb) {
+                assert_eq!(std::fs::read(x).unwrap(), std::fs::read(y).unwrap(), "{}", x.display());
+            }
+            let order = |dir: &Path| -> Vec<String> {
+                let list: Value = serde_json::from_slice(&std::fs::read(dir.join("m.json")).unwrap()).unwrap();
+                list["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap().to_string()).collect()
+            };
+            assert_eq!(order(&a), order(&b));
+            assert!(left(&b).iter().all(|n| !n.ends_with(".part")), "{:?}", left(&b));
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// Cancel with several files arriving takes every one of them away, and a file left by none.
+        #[test]
+        fn cancel_with_several_files_arriving_leaves_nothing() {
+            let ids = ["hold0", "hold1", "hold2", "hold3"];
+            let seen = Arc::new(Seen::default());
+            let server = serve_many(&ids, seen.clone());
+            let folder = std::env::temp_dir().join(format!("rustgis-stac-par-cancel-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            let stop = Arc::new(Stop::default());
+            let (flag, watch) = (stop.clone(), seen.clone());
+            let helper = std::thread::Builder::new()
+                .spawn(move || {
+                    // test-wait: two files have begun, so they are in flight together; the timeout only ends a failed test
+                    let until = std::time::Instant::now() + PATIENCE;
+                    while watch.held.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < until {
+                        std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: polls until two files have begun; the deadline only ends a failed test
+                    }
+                    flag.0.store(true, Ordering::Relaxed);
+                    watch.release.store(true, Ordering::SeqCst);
+                })
+                .unwrap();
+            let installed = rustgis_data::progress::install(Some(stop));
+            let done = download_on(&server, &ids, &folder, 4);
+            drop(installed);
+            let _ = helper.join();
+            assert!(seen.held.load(Ordering::SeqCst) >= 2, "two files were in flight together");
+            assert_eq!(done.err().as_deref(), Some("cancelled"));
+            assert!(left(&folder).is_empty(), "{:?}", left(&folder));
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// Spawned download workers inherit the calling thread's request context (`still`): both
+        /// scope marks (such as `held_still`, restricting requests to the internet) and revocation.
+        #[test]
+        fn workers_inherit_request_context_marks_and_liveness() {
+            let ids = ["c0", "c1", "c2", "c3"];
+            let seen = Arc::new(Seen::default());
+            let server = serve_many(&ids, seen.clone());
+            let folder = std::env::temp_dir().join(format!("rustgis-stac-par-still-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            // A revoked context stops every worker before it contacts the server.
+            let revoked = cache::with_still(Arc::new(|| false), || download_on(&server, &ids, &folder, 4));
+            assert!(revoked.is_err(), "revoked context must fail all items");
+            assert_eq!(seen.most.load(Ordering::SeqCst), 0, "revoked context must not download on any worker");
+            assert!(left(&folder).is_empty(), "{:?}", left(&folder));
+            // A held context (`held_still`) blocks loopback on every worker, not just the caller.
+            let held =
+                cache::with_still(rustgis_data::source::remote::held_still(Arc::new(|| true)), || download_on(&server, &ids, &folder, 4));
+            assert!(held.is_err(), "held context must refuse loopback on every worker");
+            assert_eq!(seen.most.load(Ordering::SeqCst), 0, "held context must not reach loopback on any worker");
+            assert!(left(&folder).is_empty(), "{:?}", left(&folder));
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// When two ticked items name the same asset and the later item publishes first, the file
+        /// still counts as downloaded (not reused) and is removed if the run is cancelled.
+        #[test]
+        fn duplicate_address_items_in_parallel_count_as_downloaded_and_clean_up_on_cancel() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let stopped = done.clone();
+            let second_published = Arc::new(AtomicBool::new(false));
+            let first_sent = Arc::new(AtomicBool::new(false));
+            let hold_started = Arc::new(AtomicBool::new(false));
+            let hold_release = Arc::new(AtomicBool::new(false));
+            let (pub_srv, first_srv, hold_s, hold_r) =
+                (second_published.clone(), first_sent.clone(), hold_started.clone(), hold_release.clone());
+            std::thread::Builder::new()
+                .spawn(move || {
+                    for stream in listener.incoming() {
+                        let Ok(mut s) = stream else { continue };
+                        if stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let (pub_srv, first_srv, hold_s, hold_r) = (pub_srv.clone(), first_srv.clone(), hold_s.clone(), hold_r.clone());
+                        let _ = std::thread::Builder::new().spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            let read = s.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..read]).to_string();
+                            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                            if path == "/first.json" {
+                                // Wait until the second item has finished fetching `same.tif`, then
+                                // pause briefly so it publishes before `first.json` resolves.
+                                let until = std::time::Instant::now() + PATIENCE; // test-wait: waits for second item to fetch same.tif
+                                while !pub_srv.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                                    std::thread::sleep(Duration::from_millis(5)); // test-wait: polls until second item fetched same.tif
+                                }
+                                std::thread::sleep(Duration::from_millis(50)); // test-wait: lets second item publish before first checks claims
+                                let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": "same", "geometry": null,
+                                    "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                                    "assets": {"data": {"href": "./same.tif", "type": "image/tiff"}}});
+                                let body = item.to_string();
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                                first_srv.store(true, Ordering::SeqCst);
+                            } else if path == "/second.json" {
+                                let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": "same", "geometry": null,
+                                    "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                                    "assets": {"data": {"href": "./same.tif", "type": "image/tiff"}}});
+                                let body = item.to_string();
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            } else if path == "/same.tif" {
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n");
+                                let _ = s.write_all(&[9u8; 1024]);
+                                let _ = s.flush();
+                                pub_srv.store(true, Ordering::SeqCst);
+                            } else if path == "/hold.json" {
+                                let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": "hold", "geometry": null,
+                                    "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                                    "assets": {"data": {"href": "./hold.tif", "type": "image/tiff"}}});
+                                let body = item.to_string();
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            } else if path == "/hold.tif" {
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n");
+                                let _ = s.write_all(&[7u8; 512]);
+                                let _ = s.flush();
+                                hold_s.store(true, Ordering::SeqCst);
+                                let until = std::time::Instant::now() + PATIENCE; // test-wait: waits for test to cancel and release
+                                while !hold_r.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                                    std::thread::sleep(Duration::from_millis(10)); // test-wait: polls for test release
+                                }
+                                let _ = s.write_all(&[7u8; 512]);
+                            }
+                        });
+                    }
+                })
+                .unwrap();
+            let server = Server { base: format!("http://{addr}"), addr, done };
+            let base = std::env::temp_dir().join(format!("rustgis-stac-par-dup-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+
+            // 1) Normal completion: item 1 publishes first, item 0 reuses it, yet answer matches serial.
+            let done_dir = base.join("done");
+            let wrote = download_on(&server, &["first", "second"], &done_dir, 4).unwrap();
+            assert_eq!(wrote.answer["downloaded"], 1, "{}", wrote.answer);
+            assert_eq!(wrote.answer["reused"], 0, "{}", wrote.answer);
+            assert_eq!(wrote.answer["files"].as_array().unwrap().len(), 1);
+            assert!(!wrote.notes.texts().any(|t| t.contains("already been downloaded")));
+
+            // 2) Cancel after both duplicate items finished: the published file is cleaned up.
+            second_published.store(false, Ordering::SeqCst);
+            first_sent.store(false, Ordering::SeqCst);
+            hold_started.store(false, Ordering::SeqCst);
+            hold_release.store(false, Ordering::SeqCst);
+            let cancel_dir = base.join("cancel");
+            let stop = Arc::new(Stop::default());
+            let (flag, fs, hs, hr) = (stop.clone(), first_sent.clone(), hold_started.clone(), hold_release.clone());
+            let helper = std::thread::Builder::new()
+                .spawn(move || {
+                    let until = std::time::Instant::now() + PATIENCE; // test-wait: waits for both duplicates and hold to start
+                    while !(fs.load(Ordering::SeqCst) && hs.load(Ordering::SeqCst)) && std::time::Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(10)); // test-wait: polls until duplicate items finished and hold started
+                    }
+                    std::thread::sleep(Duration::from_millis(50)); // test-wait: lets first item finish claiming before cancel
+                    flag.0.store(true, Ordering::Relaxed);
+                    hr.store(true, Ordering::SeqCst);
+                })
+                .unwrap();
+            let installed = rustgis_data::progress::install(Some(stop));
+            let res = download_on(&server, &["first", "second", "hold"], &cancel_dir, 4);
+            drop(installed);
+            let _ = helper.join();
+            assert_eq!(res.err().as_deref(), Some("cancelled"));
+            assert!(left(&cancel_dir).is_empty(), "{:?}", left(&cancel_dir));
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// A 429 with a short `Retry-After` is waited for once and retried; a wait past
+        /// `MOST_WAIT` fails at once without a second request; Cancel stops the wait promptly.
+        #[test]
+        fn retry_after_waits_once_skips_long_waits_and_honors_cancel() {
+            use std::sync::atomic::AtomicUsize;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let stopped = done.clone();
+            let short_hits = Arc::new(AtomicUsize::new(0));
+            let long_hits = Arc::new(AtomicUsize::new(0));
+            let cancel_hits = Arc::new(AtomicUsize::new(0));
+            let (sh, lh, ch) = (short_hits.clone(), long_hits.clone(), cancel_hits.clone());
+            std::thread::Builder::new()
+                .spawn(move || {
+                    for stream in listener.incoming() {
+                        let Ok(mut s) = stream else { continue };
+                        if stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let (sh, lh, ch) = (sh.clone(), lh.clone(), ch.clone());
+                        let _ = std::thread::Builder::new().spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            let read = s.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..read]).to_string();
+                            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                            let id = path.trim_start_matches('/').split('.').next().unwrap_or_default().to_string();
+                            if path.ends_with(".json") {
+                                let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "geometry": null,
+                                    "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                                    "assets": {"data": {"href": format!("./{id}.tif"), "type": "image/tiff"}}});
+                                let body = item.to_string();
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            } else if id == "short" {
+                                if sh.fetch_add(1, Ordering::SeqCst) == 0 {
+                                    let _ = write!(
+                                        s,
+                                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    );
+                                } else {
+                                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n");
+                                    let _ = s.write_all(&[5u8; 64]);
+                                }
+                            } else if id == "long" {
+                                lh.fetch_add(1, Ordering::SeqCst);
+                                let _ = write!(
+                                    s,
+                                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                            } else if id == "waitcancel" {
+                                ch.fetch_add(1, Ordering::SeqCst);
+                                let _ = write!(
+                                    s,
+                                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 20\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                            }
+                        });
+                    }
+                })
+                .unwrap();
+            let server = Server { base: format!("http://{addr}"), addr, done };
+            let base = std::env::temp_dir().join(format!("rustgis-stac-par-retry-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+
+            // 1) Short 429 wait (1 s): retried once and succeeds.
+            let ok = download_on(&server, &["short"], &base.join("short"), 1).unwrap();
+            assert_eq!(short_hits.load(Ordering::SeqCst), 2);
+            assert_eq!(ok.answer["downloaded"], 1);
+
+            // 2) Wait longer than MOST_WAIT (60 s > 30 s): fails immediately with no retry.
+            let started = std::time::Instant::now();
+            let err = download_on(&server, &["long"], &base.join("long"), 1);
+            assert!(err.is_err());
+            assert_eq!(long_hits.load(Ordering::SeqCst), 1);
+            assert!(started.elapsed() < Duration::from_secs(5), "long wait should not sleep: {:?}", started.elapsed());
+
+            // 3) Cancel during a 20 s wait stops promptly without retrying.
+            let stop = Arc::new(Stop::default());
+            let (flag, hits) = (stop.clone(), cancel_hits.clone());
+            let helper = std::thread::Builder::new()
+                .spawn(move || {
+                    let until = std::time::Instant::now() + PATIENCE; // test-wait: waits for first 429 request
+                    while hits.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(10)); // test-wait: polls until 429 sent
+                    }
+                    std::thread::sleep(Duration::from_millis(50)); // test-wait: lets worker enter wait loop
+                    flag.0.store(true, Ordering::Relaxed);
+                })
+                .unwrap();
+            let started = std::time::Instant::now();
+            let installed = rustgis_data::progress::install(Some(stop));
+            let res = download_on(&server, &["waitcancel"], &base.join("cancel"), 1);
+            drop(installed);
+            let _ = helper.join();
+            assert_eq!(res.err().as_deref(), Some("cancelled"));
+            assert_eq!(cancel_hits.load(Ordering::SeqCst), 1);
+            assert!(started.elapsed() < Duration::from_secs(5), "cancel during wait took {:?}", started.elapsed());
+            let _ = std::fs::remove_dir_all(&base);
         }
 
         /// A cancel during the last file ends the run as cancelled and keeps nothing (a regression check: the
@@ -1152,6 +1937,21 @@ mod desktop {
                 let why = download_work(&s, &p).err().expect("an unreadable anonymous flag took a connection");
                 assert!(why.contains("anonymous must be true or false"), "{unreadable}: {why}");
             }
+        }
+
+        /// A GeoTIFF named `.cog` or `.geotiff` is saved as `.tif`, which the mosaic takes (#5183).
+        #[test]
+        fn a_geotiff_under_another_extension_is_saved_as_tif() {
+            for href in ["https://x.org/t.cog", "https://x.org/t.GeoTIFF?sig=1", "https://x.org/t.gtiff"] {
+                for media in ["image/tiff; application=geotiff", "application/octet-stream", ""] {
+                    let (name, _) = super::file_name("t", href, media);
+                    assert!(name.starts_with("t_") && name.ends_with(".tif"), "{href} {media}: {name}");
+                }
+            }
+            // A type that says it is something else keeps the address's extension.
+            assert!(super::file_name("t", "https://x.org/t.cog", "application/json").0.ends_with(".cog"));
+            assert!(super::file_name("t", "https://x.org/t.cog", "application/json; profile=geotiff").0.ends_with(".cog"));
+            assert!(super::file_name("t", "https://x.org/t.tiff", "").0.ends_with(".tiff"));
         }
 
         #[test]

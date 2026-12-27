@@ -119,25 +119,31 @@ choose **Download selected** and a folder. Each ticked item saves the asset chos
 with progress by file and Cancel. Cancelling removes what that run had saved. Each file's name ends
 in a short code made from its address, so files from different places don't overwrite each other;
 a file already downloaded from the same address is kept and not fetched again, and a notice says
-how many. A very long name is cut short, and a notice says so. Items that fail are named in
-a notice and the others are saved. A file over 16 GiB is not downloaded. Each file is written to
-disk as it arrives, so a large one doesn't fill memory, and Cancel is looked at between its chunks.
-A file may take 30 minutes at most, so a very large one needs a fast link (16 GiB in that time is
-about 9 MB a second). On macOS and Linux, each file is created readable by you alone (on Windows it
-inherits the folder's access rules). If the app is closed in the middle of one, its unfinished file
-stays in the folder under a name that starts with a dot and ends in `.tmp`: delete it. An item on a
-private network that has no address of its own can't be ticked. The files are saved, not added to
-the map: add them with **Add Data**. When a saved connection is picked for the API, its login is
-sent for the items and files at the connection's own address, and for no other address.
+how many. A very long name is cut short, and a notice says so. Up to four files arrive at once
+(fewer with a lower thread setting), and a server that asks to be left alone for up to 30 seconds
+(a 429 or 503 that says how long) is waited for once; the files, the list and the answer are those
+of one at a time. Items that fail are named in a notice and the others are saved. A file over
+16 GiB is not downloaded. Each file is written to disk as it arrives, so a large one doesn't fill
+memory, and Cancel is looked at between its chunks. A file may take 30 minutes at most, so a very
+large one needs a fast link (16 GiB in that time is about 9 MB a second). On macOS and Linux, each
+file is created readable by you alone (on Windows it inherits the folder's access rules). If the
+app is closed in the middle of one, its unfinished file stays in the folder under a name that
+starts with a dot and ends in `.tmp` or `.part`: delete it. An item on a private network that has
+no address of its own can't be ticked. The files are saved, not added to the map: add them with
+**Add Data**. When a saved connection is picked for the API, its login is sent for the items and
+files at the connection's own address, and for no other address.
 
-From the command line or Python it is `stac.download`, with `items` (as `stac.search` returns
-them, or `{"url": …}`), an optional `asset` key and a `folder`. Add `"list": "mosaic.json"` and it
-also saves a STAC ItemCollection beside the files, one item for each file it saved, which the next
-section reads; `"list": "points.vpc"` saves it as a virtual point cloud instead (see
-[Adding downloaded point clouds as one layer](#adding-downloaded-point-clouds-as-one-layer)). A file of that name that isn't a list is never replaced. `connection` is a saved
-connection's id: its login is sent to the items and files at that connection's address and to no
-other, and none is sent when it is left out. It can't be given with `anonymous`, and a connection
-whose login isn't open and can't be read is refused before anything is fetched.
+From the command line or Python it is `stac.download`, with `items` (as `stac.search` returns them,
+or `{"url": …}`), an optional `asset` key and a `folder`. An `id` or `collection` given beside a
+`url` is checked: the item fails when the one read at that address has another. Add `"list":
+"mosaic.json"` and it also saves a STAC ItemCollection beside the files, one item for each file it
+saved, which the next section reads; `"list": "points.vpc"` saves it as a virtual point cloud
+instead (see [Adding downloaded point clouds as one
+layer](#adding-downloaded-point-clouds-as-one-layer)). A file of that name that isn't a list is
+never replaced. `connection` is a saved connection's id: its login is sent to the items and files at
+that connection's address and to no other, and none is sent when it is left out. It can't be given
+with `anonymous`, and a connection whose login isn't open and can't be read is refused before
+anything is fetched.
 
 ### Adding downloaded tiles as one mosaic
 
@@ -678,8 +684,10 @@ The token is kept until RustGIS closes, unless you tick **Remember on this compu
 default; `earthdata.login` with `"remember": true`). The desktop app then keeps it in the system's
 credential store (macOS Keychain, Windows Credential Manager, or the Secret Service on Linux) and
 reads it back the next time it is needed: when the pane opens or a file is read from a data
-server. A token saved without the box ticked deletes the one remembered before. An expired token
-is forgotten, here and in the credential store, and the pane asks for a new one.
+server. A token saved without the box ticked deletes the one remembered before. A token other than
+the one kept, or given when none is kept, empties the download cache, so what was read before is
+read again when next needed. An expired token is forgotten, here and in the credential store, and the pane asks for a
+new one.
 `earthdata.status` reports whether a token is kept, its expiry, whether it is remembered and
 whether an expired one was forgotten; `earthdata.logout` (**Remove token**) forgets it, deletes
 the remembered one and empties the download cache, so files and documents read with the token

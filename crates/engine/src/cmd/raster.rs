@@ -55,6 +55,43 @@ pub(crate) fn pixels_of(
     })
 }
 
+/// One classified loss per operation, with the original and used grids of the inputs it names.
+/// The key identifies one source even when the operation uses it more than once.
+pub(crate) fn overview_inputs<'a, K: Eq + std::hash::Hash>(
+    inputs: impl IntoIterator<Item = (K, &'a str, &'a Raster)>,
+) -> Option<NoticeText> {
+    let mut seen = std::collections::HashSet::new();
+    let overview_details = inputs
+        .into_iter()
+        .filter_map(|(key, name, raster)| {
+            let (full_width, full_height) = raster.overview?;
+            seen.insert(key).then(|| {
+                NoticeText::format(
+                    "{name} ({width} × {height} overview of {full_width} × {full_height})",
+                    [
+                        ("name", name.to_string().into()),
+                        ("width", raster.width.to_string().into()),
+                        ("height", raster.height.to_string().into()),
+                        ("full_width", full_width.to_string().into()),
+                        ("full_height", full_height.to_string().into()),
+                    ],
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    let count = overview_details.len();
+    (count != 0).then(|| {
+        NoticeText::format(
+            if count == 1 {
+                "{count} raster input used at reduced resolution: {layers}"
+            } else {
+                "{count} raster inputs used at reduced resolution: {layers}"
+            },
+            [("count", count.to_string().into()), ("layers", NoticeText::list_capped(overview_details))],
+        )
+    })
+}
+
 pub(crate) fn need_raster(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(l) if l.raster.as_ref().is_some_and(|r| r.data.is_some()) => None,
@@ -68,6 +105,7 @@ pub fn commands() -> Vec<C> {
     vec![
         C::new("raster.imageGrid", "Original Image Grid", "Analyze › Annotate", crate::image_grid::query)
             .on_a_copy(OnACopy::Yes)
+            .scoped_read(crate::ScopedRead::Native)
             .read_ahead("Read Original Image Grid", true, |s, p, _| Ok(crate::image_grid::ahead(s, p).into()))
             .inputs(crate::cmd::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).view()
             .params(r#"{"layer"?:name|id}"#),
@@ -112,6 +150,7 @@ pub fn commands() -> Vec<C> {
             .when(need_raster)
             .roles(&[])
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files).with(crate::policy::Effect::Network))
+            .scoped_read(crate::ScopedRead::RasterUnits)
             .read_ahead("Read Raster Values", true, prepare_units)
             .params(r#"{"layer"?, "scaled"?: bool (true: physical units, each band's scale and offset applied; false: the values as stored; left out: the other of the two)} — reads the raster again from its source"#),
         C::new("raster.bands", "Band Combination", "Style › Rendering", bands).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -590,7 +629,7 @@ fn like_stretch(s: &Session, name: &str) -> Result<Stretch, String> {
     Ok(if channels == 3 { Stretch::custom_bands(pairs) } else { Stretch::custom(pairs[0][0], pairs[0][1]) })
 }
 
-fn stretch(s: &mut Session, p: &Value) -> CmdResult {
+pub(super) fn stretch(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(like) = like_name(p)? {
         let st = like_stretch(s, like)?;
         let done = with(s, p, |rl, _| {

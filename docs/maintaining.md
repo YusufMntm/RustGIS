@@ -381,6 +381,13 @@ saving it again without it. Saved `layout.addElement` and `layout.update` comman
 alignment needs nothing. A saved `layout.import` whose `text` has a justified text requires it as
 well, and a layout file (`.rgislayout`) with one lists it in its header.
 
+Projects with a layout text whose marks are read (`markup` on a text element, #5198) require
+`layout-text-markup`, so an older reader refuses them instead of drawing the marks as typed and
+saving it again without it. Saved `layout.addElement` and `layout.update` commands with
+`"markup": true` require it too, since an older reader ignores the key; `false` and `null` need
+nothing. A saved `layout.import` whose `text` has such a text requires it as well, and a layout
+file (`.rgislayout`) with one lists it in its header.
+
 Projects with a layout chart grouped by a field, or with a statistic, an order or a number of bars
 other than the defaults, or with an Other bar (`group`, `statistic`, `order`, `bars`, `other` on a
 chart element) require `layout-chart-data`, so an older reader refuses them instead of drawing a
@@ -955,10 +962,11 @@ side and save the project again without the flag.
 A feature whose vertices have heights (Z) or measures (M) is saved with `z` and `m` beside its
 `geometry` (#726): a number for each vertex, in the order the geometry lists them, and `null` for a
 vertex without one; a feature in x and y alone has neither key. Projects, map files and layer files
-with either require `feature-heights`, in a layer, a table or a layer's archive of edits, as an
-older reader would open the features in x and y alone, say nothing, and save the project again
-without them. Lists that aren't one value for each vertex of the geometry are refused as the file
-is read, naming the feature: there is no telling which vertices the values are of.
+with either require `feature-heights`, in a layer, a table, a layer's archive of edits or a conflict
+an offline area keeps, as an older reader would open the features in x and y alone, say nothing, and
+save the project again without them. Lists that aren't one value for each vertex of the geometry are
+refused as the file is read, naming the feature: there is no telling which vertices the values are
+of.
 
 A coordinate system read from WKT is saved with its PROJ definition, which older readers read,
 and its WKT beside it (`wkt`), which this release reads first. Projects, map files and layer

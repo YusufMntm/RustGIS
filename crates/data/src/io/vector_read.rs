@@ -435,8 +435,30 @@ pub(crate) fn gzip_path(path: &Path, options: ReadOptions<'_>) -> Result<Vec<Lay
     Ok(plain([super::read_gzip_text(BufReader::new(crate::provenance::open(path)?), &path.to_string_lossy(), &options.csv)?]))
 }
 
+/// A Shapefile whose `.shp` or `.dbf` is past what the whole-file reader takes
+/// ([`super::max_bytes`]) is read through its in-place reader, within the whole-read budget, as
+/// Add Data copies it (#4678 B7): refused by what its rows hold, not by the size of its files.
 pub(crate) fn shp_path(path: &Path, options: ReadOptions<'_>) -> Result<Vec<LayerRead>> {
-    Ok(plain([super::read_shapefile_with_encoding(path, stem(path, "layer"), options.csv.crs, options.encoding)?]))
+    let name = stem(path, "layer");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let past = |f: &Path| std::fs::metadata(f).is_ok_and(|m| m.len() > super::max_bytes());
+        if past(path) || past(&super::dbf_sidecar(path)) {
+            // Refused for its rows before its index is built, where its `.shx` counts them.
+            crate::source::shp::refuse_whole_read_before_open(path, name)?;
+            let src = crate::source::shp::ShpSource::open_path_with_encoding(path, name, options.csv.crs, options.encoding)?;
+            // A tool reads only the messages: the records skipped are said there.
+            let (ds, mut report) = crate::source::materialize(&src)?;
+            // Its rows are read with the layout read at open: files replaced since are refused, as
+            // the read itself refuses those replaced while it reads.
+            if !crate::source::FeatureSource::same_as_opened(&src)? {
+                return Err(crate::source::shp::changed_while_read(path));
+            }
+            crate::source::say_skipped(&src, &mut report);
+            return Ok(plain([(ds, report)]));
+        }
+    }
+    Ok(plain([super::read_shapefile_with_encoding(path, name, options.csv.crs, options.encoding)?]))
 }
 
 pub(crate) fn dbf(input: BytesInput<'_>) -> Result<Vec<LayerRead>> {
@@ -517,12 +539,12 @@ pub(crate) fn zip(input: BytesInput<'_>) -> Result<Vec<LayerRead>> {
 }
 
 /// A KML or KMZ file: past the size every computer reads whole, read from the file a placemark at
-/// a time ([`crate::kml::read_file`]; its ground overlays aren't layers), else read whole within it.
+/// a time ([`crate::kml::read_layers`]; its ground overlays aren't layers, so a KMZ's pictures
+/// aren't copied), else read whole within it.
 pub(crate) fn kml_path(path: &Path, options: ReadOptions<'_>) -> Result<Vec<LayerRead>> {
     crate::open_guard::check(path)?;
     if crate::kml::reads_from_file(path) {
-        return Ok(crate::kml::read_file(path)?
-            .layers
+        return Ok(crate::kml::read_layers(path)?
             .into_iter()
             .map(|l| LayerRead { dataset: l.dataset, report: l.report, styles: l.styles, group: None })
             .collect());

@@ -459,3 +459,124 @@ fn duckdb_reads_every_shape_of_our_exports_in_place() {
     let wrong = moved(DuckDb);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// GDAL finds each height of a GeoJSON at its own vertex: of several parts, of a hole, of 0 and of
+/// vertices at one place. A vertex without a height is written with two numbers and keeps its
+/// place; GDAL has no way to say one of a line's heights is missing, and reads 0 there.
+#[test]
+fn gdal_reads_the_heights_of_our_geojson() {
+    if !crate::source::gdal::test_runs().unwrap() {
+        return;
+    }
+    let c = Coord::new;
+    let square = |at: f64, side: f64| vec![c(at, at), c(at + side, at), c(at + side, at + side), c(at, at)];
+    let lines = Geometry::Line(vec![vec![c(1.0, 1.0), c(1.0, 1.0)], vec![c(2.0, 2.0), c(3.0, 2.0), c(4.0, 2.0)]]);
+    let areas = Geometry::Polygon(vec![vec![square(0.0, 9.0), square(4.0, 1.0)], vec![square(20.0, 5.0)]]);
+    let layers = [
+        (GeometryType::Point, Geometry::Point(c(1.0, 2.0)), vec![-7.5]),
+        (GeometryType::Polyline, lines.clone(), vec![0.0, 12.5, 3.0, 4.0, 5.0]),
+        (GeometryType::Polyline, lines, vec![0.0, 12.5, 3.0, f64::NAN, 5.0]),
+        (GeometryType::Polygon, areas, (0..12).map(f64::from).collect()),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (kind, geometry, heights) in layers {
+        let mut places = Vec::new();
+        geometry.for_each_coord(|c| places.push([c.x, c.y]));
+        let expected: Vec<_> = places.iter().zip(&heights).map(|([x, y], z)| [*x, *y, if z.is_nan() { 0.0 } else { *z }]).collect();
+        let mut ds = Dataset::new("heights", kind, vec![]);
+        ds.push_next(Some(geometry.clone()), vec![]);
+        let shape = crate::Shape::with_zm(geometry, crate::Zm::new(Some(heights), None).unwrap()).unwrap();
+        ds.features.set_shape(0, Some(shape), &mut crate::ZmDrops::default());
+        for ext in ["geojson", "json"] {
+            for file in export(&ds, ext, Crs::LonLat, dir.path()) {
+                let ogr2ogr = crate::source::gdal::program("ogr2ogr").unwrap();
+                let out = Command::new(ogr2ogr).args(["-f", "CSV", "-lco", "GEOMETRY=AS_WKT", "/vsistdout/"]).arg(&file).output().unwrap();
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(out.status.success(), "{}: {}", file.display(), String::from_utf8_lossy(&out.stderr));
+                assert!(text.contains(" Z ("), "{}: {text}", file.display());
+                let numbers: Vec<f64> = text.split(['(', ')', ',', ' ', '"', '\n']).filter_map(|n| n.parse().ok()).collect();
+                assert_eq!(numbers.as_chunks::<3>().0, expected, "{}: {text}", file.display());
+            }
+        }
+    }
+}
+
+/// Heights written to a GeoParquet, and measures to one of 2.0, are what DuckDB reads, and what DuckDB
+/// writes of them we read back the same.
+#[test]
+fn duckdb_reads_and_writes_the_heights_of_our_geoparquet() {
+    use crate::source::parquet::{GeoParquetVersion, ParquetLayout};
+    if !crate::source::duckdb::test_runs().unwrap() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut ds = Dataset::new("points", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    let point = |x: f64| Geometry::Point(Coord::new(x, 1.0));
+    ds.push_next(Some(point(5.0)), vec![Value::Text("flat".into())]);
+    ds.push_next(Some(point(1.0)), vec![Value::Text("raised".into())]);
+    let zm = crate::Zm::new(Some(vec![-7.5]), Some(vec![20.0])).unwrap();
+    let heights = crate::Zm::new(Some(vec![-7.5]), None).unwrap();
+    ds.features.set_shape(1, Some(crate::Shape::with_zm(point(1.0), zm.clone()).unwrap()), &mut crate::ZmDrops::default());
+    let run = |sql: String| {
+        let out = Command::new(crate::source::duckdb::program().unwrap()).args(["-json", "-c", &format!("LOAD spatial; {sql}")]).output();
+        let out = out.unwrap();
+        assert!(out.status.success(), "{sql}: {}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    for (version, holds, m) in [(GeoParquetVersion::V1_1, heights, Json::Null), (GeoParquetVersion::V2_0, zm, json!(20.0))] {
+        let layout = ParquetLayout { version, spatial_order: Some(false), ..Default::default() };
+        let (ours, theirs) = (dir.path().join("ours.parquet"), dir.path().join("theirs.parquet"));
+        crate::io::write_path_placed(&ds, &ours, Crs::LonLat, &GpkgTable::default(), layout).unwrap();
+        let from = ours.display().to_string().replace('\'', "''");
+        let to = theirs.display().to_string().replace('\'', "''");
+        let read = run(format!("SELECT name, ST_X(geometry) AS x, ST_Z(geometry) AS z, ST_M(geometry) AS m FROM read_parquet('{from}')"));
+        let read: Json = serde_json::from_slice(&read).unwrap();
+        assert_eq!(read[0], json!({"name": "flat", "x": 5.0, "z": null, "m": null}), "{version:?}");
+        assert_eq!(read[1], json!({"name": "raised", "x": 1.0, "z": -7.5, "m": m}), "{version:?}");
+        run(format!("COPY (SELECT name, geometry FROM read_parquet('{from}')) TO '{to}' (FORMAT parquet)"));
+        let (back, _) = crate::io::read_path(&theirs).unwrap();
+        assert_eq!(back.features.rows().map(|r| r.zm().cloned()).collect::<Vec<_>>(), [None, Some(holds)], "{version:?}");
+        std::fs::remove_file(theirs).unwrap();
+    }
+}
+
+/// Heights and measures written by us are what GDAL reads, a feature without any keeps its place, and
+/// what GDAL writes of them we read back the same.
+#[test]
+fn gdal_reads_and_writes_the_heights_and_measures_of_our_exports() {
+    if !crate::source::gdal::test_runs().unwrap() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut ds = Dataset::new("lines", GeometryType::Polyline, vec![Field::new("name", FieldType::Text)]);
+    let line = |x: f64| Geometry::Line(vec![vec![Coord::new(x, 1.0), Coord::new(x + 1.0, 2.0)]]);
+    ds.push_next(Some(line(5.0)), vec![Value::Text("flat".into())]);
+    ds.push_next(Some(line(1.0)), vec![Value::Text("raised".into())]);
+    let zm = crate::Zm::new(Some(vec![0.0, -7.5]), Some(vec![10.0, 20.0])).unwrap();
+    ds.features.set_shape(1, Some(crate::Shape::with_zm(line(1.0), zm.clone()).unwrap()), &mut crate::ZmDrops::default());
+    let ogr2ogr = |args: &[&str]| {
+        let out = Command::new(crate::source::gdal::program("ogr2ogr").unwrap()).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for ext in ["gpkg", "fgb"] {
+        for file in export(&ds, ext, Crs::LonLat, dir.path()) {
+            let path = file.display().to_string();
+            let text = ogr2ogr(&["-f", "CSV", "/vsistdout/", &path, "-lco", "GEOMETRY=AS_WKT"]);
+            assert!(text.contains(" ZM ((1 1 0 10,2 2 -7.5 20))"), "{path}: {text}");
+            // A FlatGeobuf file has one shape of coordinate, so what a row lacks is missing there, not 0.
+            let flat = if ext == "fgb" { "LINESTRING ZM ((5 1 nan nan,6 2 nan nan))" } else { "LINESTRING ((5 1,6 2))" };
+            assert!(text.contains(flat), "{path}: {text}");
+            for back in ["gpkg", "fgb"] {
+                let theirs = file.with_extension(format!("theirs.{back}"));
+                let _ = std::fs::remove_file(&theirs);
+                // GDAL is told which shape of coordinate a FlatGeobuf file has.
+                let dim: &[&str] = if back == "fgb" { &["-dim", "XYZM"] } else { &[] };
+                ogr2ogr(&[&[theirs.display().to_string().as_str(), &path], dim].concat());
+                let (read, _) = crate::io::read_path(&theirs).unwrap();
+                let found = read.features.rows().find(|r| r.value(0).to_value() == Value::Text("raised".into())).unwrap();
+                assert_eq!(found.zm(), Some(&zm), "{}", theirs.display());
+            }
+        }
+    }
+}

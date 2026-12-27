@@ -12,6 +12,7 @@ mod grid_halo;
 mod grid_labels_outside;
 mod grid_step_y;
 mod legend_breaks;
+mod legend_decimal;
 mod legend_details;
 mod legend_effects;
 mod legend_flush;
@@ -35,6 +36,7 @@ mod statistic_passes;
 mod text_halo;
 mod text_hatch;
 mod text_justify;
+mod text_markup;
 mod text_outline;
 
 thread_local! {
@@ -2601,7 +2603,7 @@ fn row_kinds(rows: &[LegendRow]) -> Vec<String> {
             LegendRow::Plain(_, name, _) => format!("Plain({name})"),
             LegendRow::Head(..) => "Head".into(),
             LegendRow::Class(..) => "Class".into(),
-            LegendRow::Picture(_) => "Picture".into(),
+            LegendRow::Picture(..) => "Picture".into(),
             LegendRow::Sizes(..) => "Sizes".into(),
             LegendRow::Break | LegendRow::OneRow => "Break".into(),
             LegendRow::Under => "Under".into(),
@@ -3028,7 +3030,7 @@ fn a_legend_picture_is_measured_as_its_column_draws_it() {
     wait_for_tile_legends(&map, 1e6, &[], web_time::Instant::now() + LEGEND_WAIT).unwrap();
     let rows = legend_rows(&map, None, &opts(false));
     assert_eq!(row_kinds(&rows), ["Picture"]);
-    let LegendRow::Picture(p) = &rows[0] else { panic!("not a picture row") };
+    let LegendRow::Picture(p, _) = &rows[0] else { panic!("not a picture row") };
     let rustgis_tiles::cache::Payload::Image(pic) = &**p else { panic!("not a picture") };
     // The painter narrows it to its column: whole in 300 points, not in 100.
     let k = picture_scale(Rect::from_xywh(0.0, 0.0, 200.0, 300.0).unwrap(), pic, 1.0);
@@ -3142,7 +3144,7 @@ fn a_legends_rows_are_measured_once_a_size() {
     let map = rows_map(r);
     let rows = legend_rows(&map, None, &opts(true));
     assert_eq!(rows.len(), r);
-    assert!(!rows.iter().any(|row| matches!(row, LegendRow::Picture(_))), "every row has a text");
+    assert!(!rows.iter().any(|row| matches!(row, LegendRow::Picture(..))), "every row has a text");
     // Manual, in one column in a box ten rows tall at the default size. The drawing measures
     // the R rows' symbols once (`symbol_sides`) and their texts once (`RowSizes::of`), and
     // `legend_column` takes its swatch column and each row's height from those measures, so
@@ -3665,9 +3667,28 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
     assert!(said[0].starts_with("dem: ") && said[0].contains("read in place"), "{said:?}");
     assert_eq!(said[0].loss, Some(rustgis_data::loss::LossCode::DroppedReliefLight), "{said:?}");
     assert!(said[1].starts_with(undrawn), "{said:?}");
-    // What the map view's frame said is not a page's: a clean page drawn after it says nothing.
     let camera = rustgis_map::Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.5, 0.5)), res: 2000.0, bearing: 0.0, pitch: 0.0 };
-    crate::render(&mut map, &crate::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera, sky: false });
+    let view = crate::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera, sky: false };
+    // A draw that may still be discarded returns its relief-light notices to its caller.
+    let (attempt, ambient) = crate::shadows_said(|| {
+        crate::render_frame_attempt(
+            &mut map,
+            &view,
+            true,
+            crate::Backend::Cpu,
+            crate::Labels::Own,
+            false,
+            &mut None,
+            &crate::Env::default(),
+            &mut crate::LinkedProjectionReuse::Fresh,
+        )
+    });
+    assert!(attempt.frame.is_some());
+    assert_eq!(attempt.reports.shadow_notices, [said[0].text.clone()]);
+    assert!(ambient.notices.iter().all(|n| n.loss != Some(rustgis_data::loss::LossCode::DroppedReliefLight)));
+
+    // What the map view's frame said is not a page's: a clean page drawn after it says nothing.
+    crate::render(&mut map, &view);
     let clean = ramp_map(relief(0.0), rustgis_map::raster::Stretch::MinMax);
     let (_, said) = crate::shadows_said(|| colorbar_page(&clean, Orientation::Horizontal, false, ""));
     assert!(said.notices.is_empty(), "{said:?}");
@@ -4260,7 +4281,7 @@ fn a_legend_lists_a_classified_rasters_classes() {
                 LegendRow::Head(name, ..) => format!("[{name}]"),
                 LegendRow::Class(_, en, _) => en.label.clone(),
                 LegendRow::Plain(_, name, _) => format!("plain {name}"),
-                LegendRow::Picture(_) => "picture".into(),
+                LegendRow::Picture(..) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
                 LegendRow::Break | LegendRow::OneRow => "break".into(),
                 LegendRow::Under => "under".into(),
@@ -4368,7 +4389,7 @@ fn styled_line(style: TextStyle) -> Pixmap {
     pm.fill(tiny_skia::Color::WHITE);
     let r = Rect::from_xywh(0.0, 0.0, 400.0, 60.0).unwrap();
     crate::canvas::with_canvas(&mut pm, |c| {
-        text_block(c, r, "Oceano Atlântico", &[], 20.0, Rgba::rgb(0, 0, 0), Default::default(), style, 1.0)
+        text_block(c, r, Words::plain("Oceano Atlântico"), 20.0, Rgba::rgb(0, 0, 0), Default::default(), style, 1.0)
     });
     pm
 }
@@ -5000,7 +5021,7 @@ fn a_turned_texts_picture_covers_its_lines() {
         justify: false,
     };
     let px = 14.0 * 1.33;
-    let area = |align| text_area(r, "Fonte: IBGE", &[], 14.0, TextStyle { align, ..plain }, 1.0).unwrap();
+    let area = |align| text_area(r, Words::plain("Fonte: IBGE"), 14.0, TextStyle { align, ..plain }, 1.0).unwrap();
     let left = area(TextAlign::Left);
     assert!(left.width() < 200.0 && left.height() < 4.0 * px, "{left:?}");
     assert!(left.left() < 0.0 && left.top() < 0.0, "a line's height of room: {left:?}");
@@ -5011,16 +5032,17 @@ fn a_turned_texts_picture_covers_its_lines() {
     // Two lines, twice the pitch; nothing when there is no line.
     let two = text_area(
         r,
-        "Fonte: IBGE
+        Words::plain(
+            "Fonte: IBGE
 Elaboração: RustGIS",
-        &[],
+        ),
         14.0,
         plain,
         1.0,
     )
     .unwrap();
     assert!((two.height() - left.height() - px * 1.25).abs() < 0.01);
-    assert!(text_area(r, "", &[], 14.0, plain, 1.0).is_none());
+    assert!(text_area(r, Words::plain(""), 14.0, plain, 1.0).is_none());
 }
 
 /// A turned box past the page's budget is still drawn turned, at a lower resolution, not
@@ -5113,8 +5135,7 @@ fn text_takes_italic_alignment_and_letter_spacing() {
             text_block(
                 c,
                 r,
-                "l",
-                &[],
+                Words::plain("l"),
                 60.0,
                 Rgba::rgb(0, 0, 0),
                 Default::default(),
@@ -5137,7 +5158,7 @@ fn text_takes_italic_alignment_and_letter_spacing() {
         pm.fill(tiny_skia::Color::WHITE);
         let r = Rect::from_xywh(0.0, 0.0, 300.0, 60.0).unwrap();
         crate::canvas::with_canvas(&mut pm, |c| {
-            text_block(c, r, "Oceano Atlântico", &[], 20.0, Rgba::rgb(0, 0, 0), Default::default(), style, 1.0)
+            text_block(c, r, Words::plain("Oceano Atlântico"), 20.0, Rgba::rgb(0, 0, 0), Default::default(), style, 1.0)
         });
         let (l, r, ..) = text_ink(&pm);
         assert!((296..=300).contains(&r) && l < r, "inked {l}..{r} in a 300 px box");
@@ -5150,8 +5171,7 @@ fn text_takes_italic_alignment_and_letter_spacing() {
         text_block(
             c,
             r,
-            "MMMM",
-            &[],
+            Words::plain("MMMM"),
             2.0,
             Rgba::rgb(0, 0, 0),
             Default::default(),
@@ -7062,6 +7082,52 @@ fn measured_grids_draw_eastings_and_northings() {
     measured_lines(&utm, &tr, &[], false, &mut none);
     assert!(none.is_empty());
     assert_eq!((nice_step(2000.0, 1.0), nice_step(7000.0, 1.0), nice_step(1.0, 1.0)), (500.0, 1000.0, 1.0));
+}
+
+/// Past 84° N and 80° S, where MGRS leaves UTM, a measured grid labelled as MGRS is in that
+/// pole's UPS grid, and names the squares as MGRS does there, with no zone number.
+#[test]
+fn mgrs_labels_name_the_polar_squares() {
+    use rustgis_map::layout::{Grid, GridKind};
+    let mut map = Map::new("m");
+    map.projection = rustgis_map::Projection::Custom("EPSG:32661".into());
+    let mut south = Map::new("s");
+    south.projection = rustgis_map::Projection::Custom("EPSG:32761".into());
+    let g = Grid { kind: GridKind::Measured, mgrs: true, ..Grid::default() };
+    for (map, center, epsg, halves) in
+        [(&map, Coord::new(10.0, 87.0), 32661, ['Y', 'Z']), (&south, Coord::new(-30.0, -86.0), 32761, ['A', 'B'])]
+    {
+        let crs = measured_crs(&g, map, center).unwrap();
+        assert_eq!(crs.epsg(), epsg);
+        let tr = crs.transformer().unwrap();
+        let view = View {
+            width: 80.0 * PT_PER_MM,
+            height: 80.0 * PT_PER_MM,
+            pixels_per_point: 1.0,
+            camera: frame_camera(map, center, 4_000_000.0, 0.0, 0.0),
+            sky: false,
+        };
+        let squares = mgrs_squares(map, &view, None, 0, &tr, |_| (30.0, 12.0));
+        assert!(squares.len() >= 2, "{squares:?}");
+        for (text, x, y) in &squares {
+            let at = map.to_lonlat(view.camera.to_map(f64::from(*x), f64::from(*y), view.width, view.height)).unwrap();
+            assert_eq!(&rustgis_geom::to_mgrs(at, 0).unwrap().to_string(), text);
+            assert!(text.starts_with(halves), "{text}");
+        }
+        // The frame's drawn grid names them too: a system typed or the map's zone still wins.
+        let named = Grid { crs: Some("EPSG:32633".into()), ..g.clone() };
+        assert_eq!(measured_crs(&named, map, center).map(|c| c.epsg()), Some(32633));
+    }
+    // UPS from 84° N on and south of 80° S, UTM up to those; a map in a UTM zone keeps it.
+    let web = Map::new("w");
+    let at = |m: &Map, lat: f64| measured_crs(&g, m, Coord::new(10.0, lat)).map(|c| c.epsg());
+    assert_eq!([84.0, 83.9, -80.0, -80.1].map(|lat| at(&web, lat)), [Some(32661), Some(32633), Some(32732), Some(32761)]);
+    let mut utm = Map::new("u");
+    utm.projection = rustgis_map::Projection::Custom("EPSG:32633".into());
+    assert_eq!(at(&utm, 87.0), Some(32633));
+    // Without MGRS labels a measured grid stays in a UTM zone, as before.
+    let plain = Grid { mgrs: false, ..g };
+    assert_eq!(measured_crs(&plain, &web, Coord::new(10.0, 85.0)).map(|c| c.epsg()), Some(32632));
 }
 
 /// A measured grid labelled as MGRS names each 100 km square that shows, by its grid zone
@@ -11050,7 +11116,7 @@ fn a_legend_lists_its_layers_in_its_own_order() {
             .iter()
             .map(|r| match r {
                 LegendRow::Plain(l, _, _) => l.name.clone(),
-                LegendRow::Picture(_) => "picture".into(),
+                LegendRow::Picture(..) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
                 _ => "other".into(),
             })
@@ -11138,7 +11204,7 @@ fn a_legend_counts_the_features_of_each_row() {
                 LegendRow::Head(n, ..) => n.to_string(),
                 LegendRow::Plain(_, n, _) => n.to_string(),
                 LegendRow::Class(_, e, _) => e.label.clone(),
-                LegendRow::Picture(_) => "picture".into(),
+                LegendRow::Picture(..) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
                 LegendRow::Break | LegendRow::OneRow => "break".into(),
                 LegendRow::Under => "under".into(),
