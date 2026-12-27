@@ -5562,6 +5562,7 @@ dependencies = [
  "log",
  "rustgis-analysis",
  "rustgis-data",
+ "rustgis-geom",
  "rustix 1.1.7",
  "serde",
  "serde_json",
@@ -6541,7 +6542,7 @@ dependencies = [
 [[package]]
 name = "terrio-crs"
 version = "0.5.0"
-source = "git+https://github.com/opengeos/terrio?rev=c01faab88911d3a6262ae7848c9f278dae369934#c01faab88911d3a6262ae7848c9f278dae369934"
+source = "git+https://github.com/opengeos/terrio?rev=b8928481333b707a0b72bd3701fb1b9d9c00ad52#b8928481333b707a0b72bd3701fb1b9d9c00ad52"
 dependencies = [
  "geographiclib-rs",
  "libc",

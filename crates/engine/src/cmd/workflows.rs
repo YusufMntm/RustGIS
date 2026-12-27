@@ -1100,6 +1100,9 @@ struct Remaps {
     past_f32: Vec<(String, usize, bool)>,
     /// Each distinct raster resampled onto a primary grid in `bandMath`, grouped by source identity.
     resampled: Vec<ResampledEntry>,
+    /// Each `bandMath` that left cells without a value outside another raster it reads: the
+    /// primary raster's name, the others' and how many.
+    outside: Vec<(String, String, usize)>,
 }
 
 impl Remaps {
@@ -1175,6 +1178,15 @@ impl Remaps {
                 self.resampled.iter().map(|e| e.format(&target_label)).collect::<Vec<_>>().join("; ")
             )),
         };
+        let outside = self
+            .outside
+            .iter()
+            .map(|(primary, others, n)| {
+                let cells = if *n == 1 { "1 cell".to_string() } else { format!("{n} cells") };
+                format!("{primary}: {cells} outside {others} left without a value")
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
         Box::new(move |s, _| {
             for note in notes {
                 s.notify(note, false);
@@ -1188,6 +1200,9 @@ impl Remaps {
             }
             if let Some(note) = resampled {
                 s.notify_loss(rustgis_data::loss::LossCode::ApproximatedResampled, note.into());
+            }
+            if !outside.is_empty() {
+                s.notify_loss(rustgis_data::loss::LossCode::DroppedOutsideInput, outside.into());
             }
         })
     }
@@ -2042,6 +2057,66 @@ fn run_model(s: &mut Session, p: &Value) -> CmdResult {
 const MODEL_AHEAD: &str = "model.run";
 
 #[cfg(not(target_arch = "wasm32"))]
+/// A saved project model and its trust bit captured before background work runs (#5877).
+#[derive(Clone, PartialEq)]
+pub(crate) struct PreparedModel {
+    model: Model,
+    trusted: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// A saved-model snapshot recorded when `model.run` ran on a worker copy (#5877).
+pub(crate) struct ModelAhead {
+    params: Value,
+    prepared: Option<PreparedModel>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Saved-model snapshots recorded on a copy of the session and verified in order at landing,
+/// independently of `tools_ahead` so an earlier tool's fallback does not drop the guard (#5877).
+pub(crate) enum ModelsAhead {
+    Recording(Vec<ModelAhead>),
+    Taking(std::collections::VecDeque<ModelAhead>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Resolves the saved project model targeted by `p` (ignoring inline `"graph"` runs).
+pub(crate) fn resolved_project_model(s: &Session, p: &Value) -> Option<PreparedModel> {
+    if p.get("graph").is_some_and(|g| !g.is_null()) {
+        return None;
+    }
+    let model = match ps(p, "name") {
+        Some(n) => s.project.models.iter().find(|m| m.name.eq_ignore_ascii_case(n))?,
+        None => s.project.models.last()?,
+    };
+    Some(PreparedModel { model: model.clone(), trusted: s.item_trusted("model", &model.name) })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Explains why a prepared saved-model run can no longer land or start (#5877).
+pub(crate) fn model_changed_error(prepared: Option<&PreparedModel>, live: Option<&PreparedModel>, models: &[Model]) -> String {
+    match (prepared, live) {
+        (Some(was), Some(now)) if !was.model.name.eq_ignore_ascii_case(&now.model.name) => {
+            if models.iter().any(|m| m.name.eq_ignore_ascii_case(&was.model.name)) {
+                format!(
+                    "another model ('{}') is now the last model while '{}' was running: run the model again",
+                    now.model.name, was.model.name
+                )
+            } else {
+                format!(
+                    "model '{}' is no longer the last model (now '{}') while its run was under way: run the model again",
+                    was.model.name, now.model.name
+                )
+            }
+        }
+        (Some(was), None) => format!("model '{}' was removed or renamed while its run was under way: run it again", was.model.name),
+        (Some(was), Some(_)) => format!("model '{}' changed while its run was under way: run it again", was.model.name),
+        (None, Some(now)) => format!("model '{}' was added while its run was under way: run it again", now.model.name),
+        (None, None) => "the model changed while its run was under way: run it again".into(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 /// The key of a script's tools run ahead ([`ahead_on_copy`]).
 const SCRIPT_AHEAD: &str = "script.run";
 
@@ -2111,6 +2186,7 @@ fn ahead_on_copy_with_sql(
         copy.grids_ahead = Some(crate::image_grid::Ahead::Recording(Vec::new()));
         copy.zones_ahead = Some(super::imagery::ZonesAhead::Recording(Vec::new()));
         copy.points_ahead = Some(super::imagery::PointsAhead::Recording(Vec::new()));
+        copy.models_ahead = Some(ModelsAhead::Recording(Vec::new()));
         rustgis_data::source::duckdb::with_local_passwords(|| {
             let prefix = copy.run(command, &p);
             let mut ran = super::gp::ran_ahead(&mut copy);
@@ -2264,15 +2340,19 @@ fn trailing_script_sql(s: &Session, lines: &[(usize, String, Value)], from: usiz
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Prepares a native script's replayable prefix and any trailing `layer.addSql` queries. Grid
-/// queries and table writes must fit within the copy-ahead prefix; otherwise refuse before any
-/// line runs, so neither header reads nor table edits reach the UI thread. Restricted callers keep
-/// their existing authority and dispatch those operations individually (#4846).
-pub(crate) fn script_ahead(s: &Session, p: &Value, native: bool) -> Result<Option<super::reads::ReadWork>, String> {
+struct ScriptPlan {
+    prefix_end: usize,
+    trailing_sql: Vec<(usize, super::layer::SqlSpec)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The file-free check used both before desktop dispatch and when preparing the worker.
+/// A malformed script is diagnosed by ordinary dispatch. The only refusals here are for
+/// queries or table writes that cannot be prepared.
+fn script_plan(s: &Session, p: &Value, native: bool) -> Result<Option<ScriptPlan>, String> {
     let Some(script) = ps(p, "script") else { return Ok(None) };
     let Ok(lines) = script_commands(script) else { return Ok(None) };
-    let table = |id: &str, p: &Value| super::edit::table_edit_in_background(id).is_some() && p.get("table").is_some_and(|t| !t.is_null());
-    if lines.iter().any(|(_, id, p)| table(id, p) || id == "raster.imageGrid") {
+    if lines.iter().any(needs_prepared_script_line) {
         if !native {
             return Err(
                 "this script cannot prepare queries or table writes under its current permissions: run those commands directly".into()
@@ -2284,15 +2364,38 @@ pub(crate) fn script_ahead(s: &Session, p: &Value, native: bool) -> Result<Optio
         return Ok(None);
     }
     let prefix_end = lines.iter().position(|(_, id, params)| !runs_on_a_copy(s, id, params)).unwrap_or(lines.len());
-    let trailing = trailing_script_sql(s, &lines, prefix_end);
+    let trailing_sql = trailing_script_sql(s, &lines, prefix_end);
+    Ok((prefix_end > 0 || !trailing_sql.is_empty()).then_some(ScriptPlan { prefix_end, trailing_sql }))
+}
+
+/// Whether a desktop ID call can start background work. A refusal here is determined before
+/// admission, so the ordinary inline command can run without repeating any work.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn script_has_worker(s: &Session, p: &Value) -> bool {
+    script_plan(s, p, true).is_ok_and(|plan| plan.is_some())
+}
+
+/// Whether a script contains grid queries or table writes that need the background worker.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn script_needs_worker(p: &Value) -> bool {
+    ps(p, "script").and_then(|script| script_commands(script).ok()).is_some_and(|lines| lines.iter().any(needs_prepared_script_line))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn needs_prepared_script_line((_, id, p): &(usize, String, Value)) -> bool {
+    id == "raster.imageGrid" || (super::edit::table_edit_in_background(id).is_some() && p.get("table").is_some_and(|t| !t.is_null()))
+}
+
+/// Prepares a native script's replayable prefix and trailing queries (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn script_ahead(s: &Session, p: &Value, native: bool) -> Result<Option<super::reads::ReadWork>, String> {
+    let Some(ScriptPlan { prefix_end, trailing_sql }) = script_plan(s, p, native)? else { return Ok(None) };
     if prefix_end > 0 {
-        Ok(Some(ahead_on_copy_with_sql(s, SCRIPT_AHEAD, p, trailing)))
-    } else if !trailing.is_empty() {
-        Ok(Some(super::reads::ahead("Run Script", SCRIPT_AHEAD.into(), move || {
-            super::gp::RanAheads::from_sql_steps(prepare_sql_steps(trailing))
-        })))
+        Ok(Some(ahead_on_copy_with_sql(s, SCRIPT_AHEAD, p, trailing_sql)))
     } else {
-        Ok(None)
+        Ok(Some(super::reads::ahead("Run Script", SCRIPT_AHEAD.into(), move || {
+            super::gp::RanAheads::from_sql_steps(prepare_sql_steps(trailing_sql))
+        })))
     }
 }
 
@@ -2301,9 +2404,7 @@ pub(crate) fn script_ahead(s: &Session, p: &Value, native: bool) -> Result<Optio
 /// model tool metadata too: their command id alone does not reveal file-producing or plugin steps.
 /// Recheck at landing, since a named model may have changed while the script worker ran.
 fn check_prepared_prefix(s: &Session, lines: &[(usize, String, Value)]) -> Result<(), String> {
-    let Some(last) = lines.iter().rposition(|(_, id, p)| {
-        id == "raster.imageGrid" || (super::edit::table_edit_in_background(id).is_some() && p.get("table").is_some_and(|t| !t.is_null()))
-    }) else {
+    let Some(last) = lines.iter().rposition(needs_prepared_script_line) else {
         return Ok(());
     };
     let recordable_tool = |id: &str| {
@@ -2352,6 +2453,26 @@ fn runs_on_a_copy(s: &Session, id: &str, params: &Value) -> bool {
 }
 
 fn run_model_here(s: &mut Session, p: &Value) -> CmdResult {
+    #[cfg(not(target_arch = "wasm32"))]
+    if p.get("graph").is_none_or(Value::is_null) {
+        let current = resolved_project_model(s, p);
+        match &mut s.models_ahead {
+            Some(ModelsAhead::Recording(models)) => {
+                models.push(ModelAhead { params: p.clone(), prepared: current });
+            }
+            Some(ModelsAhead::Taking(models)) => {
+                if let Some(next) = models.pop_front() {
+                    if next.params != *p {
+                        return Err("the script's prepared model changed: run the script again".into());
+                    }
+                    if next.prepared != current {
+                        return Err(model_changed_error(next.prepared.as_ref(), current.as_ref(), &s.project.models));
+                    }
+                }
+            }
+            None => {}
+        }
+    }
     // A model saved as steps runs as steps: `%n` may stand anywhere in them, and inputs may be files.
     if p.get("graph").is_none_or(Value::is_null) {
         let model = match ps(p, "name") {
@@ -2923,7 +3044,32 @@ struct BandMathPlan {
 enum ExtraStorage {
     SameGrid { layer: String, read: Read, bands: Vec<usize> },
     SameGridStep { layer: String, raster: std::sync::Arc<Raster> },
-    Resampled { layer: String, bands: Vec<(usize, Vec<f32>)>, nodata: Option<f64> },
+    Resampled { layer: String, source: ExtraSource, bands: Vec<(usize, Vec<f32>)>, nodata: Option<f64> },
+}
+
+/// Records the cells `pixels`, a `bandMath` over `input`, leaves empty outside one of the rasters
+/// in `storage` that was resampled onto its grid (one on the same grid covers every cell).
+fn record_outside(
+    input: &Raster,
+    p: &Value,
+    pixels: &[f32],
+    plan: Option<&BandMathPlan>,
+    storage: &[ExtraStorage],
+    remaps: &mut Remaps,
+) -> Result<(), String> {
+    let (Some(plan), Some(expr)) = (plan, ps(p, "expression")) else { return Ok(()) };
+    let (mut names, mut others) = (Vec::<&str>::new(), Vec::<&Raster>::new());
+    for item in storage {
+        if let ExtraStorage::Resampled { layer, source, .. } = item {
+            names.push(layer);
+            others.push(source);
+        }
+    }
+    let n = rasterops::count_outside(input, expr, &collect_extra_bands(input, Some(plan), storage), pixels, &others)?;
+    if n > 0 {
+        remaps.outside.push((plan.primary_name.clone(), names.join(" or "), n));
+    }
+    Ok(())
 }
 
 /// Resolves a quoted `bandMath` raster name across raster layers only, refusing when two or more
@@ -3309,7 +3455,7 @@ fn load_band_math_extras(
         // source's no-data marker (one bilinear made) is a value.
         let nodata = None;
         remaps.record_resampled(source_id, layer_name.clone(), plan.primary_layer_id, &plan.primary_name, used.id());
-        storage.push(ExtraStorage::Resampled { layer: layer_name, bands: kept, nodata });
+        storage.push(ExtraStorage::Resampled { layer: layer_name, source, bands: kept, nodata });
     }
     Ok(storage)
 }
@@ -3337,7 +3483,7 @@ fn collect_extra_bands<'a>(src: &'a Raster, plan: Option<&'a BandMathPlan>, stor
                     out.push(rasterops::ExtraBand { layer, band: 0, data: &band.data, nodata: raster.nodata });
                 }
             }
-            ExtraStorage::Resampled { layer, bands, nodata } => {
+            ExtraStorage::Resampled { layer, bands, nodata, .. } => {
                 for (b, data) in bands {
                     out.push(rasterops::ExtraBand { layer, band: *b, data, nodata: *nodata });
                 }
@@ -3449,6 +3595,7 @@ fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
         };
         let extras = collect_extra_bands(&src_read, bm_plan.as_ref(), &storage);
         let pixels = apply_function(&src_read, &p, target_read.as_deref(), &extras, &mut remaps, None, None)?;
+        record_outside(&src_read, &p, &pixels, bm_plan.as_ref(), &storage, &mut remaps)?;
         // Only a resample takes another raster's grid.
         let raster = derive_function(target_read.as_deref().unwrap_or(&src_read), &name, &p, pixels)?;
         let made = made_then(raster, None, Some(remaps.then()))?;
@@ -3614,6 +3761,7 @@ impl BlockRemaps {
             emptied: self.emptied.flatten(),
             past_f32: self.past_f32,
             resampled: Vec::new(),
+            outside: Vec::new(),
         }
     }
 }
@@ -4243,6 +4391,8 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
             let extras = collect_extra_bands(input, st.bm_plan.as_ref(), &storage);
             let pixels = apply_function(input, &st.step, target.as_deref(), &extras, &mut remaps, None, None)
                 .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.func)))?;
+            record_outside(input, &st.step, &pixels, st.bm_plan.as_ref(), &storage, &mut remaps)
+                .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.func)))?;
             // Only a resample takes another raster's grid; otherwise the grid is the current one.
             let next = derive_function(target.as_deref().unwrap_or(input), &input.name, &st.step, pixels)?;
             drop(extras);
@@ -4575,6 +4725,13 @@ fn interpolate(s: &mut Session, p: &Value) -> CmdResult {
     made_or_ran(s, p, "analysis.interpolate")
 }
 
+/// How [`super::select::streamed_checked`] words what a run read of `l`: its definition query
+/// filtering it or not.
+fn checked_rows(l: &rustgis_map::Layer) -> super::select::Checked {
+    let filtered = rustgis_data::rows::Query::compile(l.definition_query.as_deref(), &l.dataset).is_ok_and(|query| query.is_filtered());
+    if filtered { super::select::Checked::FilteredAnalysis } else { super::select::Checked::Analysis }
+}
+
 /// What an IDW surface reads of the session, and the work that makes it.
 fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
     let id = s.layer_id(p)?;
@@ -4665,6 +4822,9 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
     let retained = s.undo_memory.readers().retain(dataset.features.pieces().collect());
     let selection = layer.selection.clone();
     let definition_query = layer.definition_query.clone();
+    // The surface is made from the part of a layer read in place that was read for the view; a
+    // selection is of rows the layer holds, and says nothing.
+    let streamed = selection.is_empty().then(|| super::select::streamed_checked(layer, checked_rows(layer))).flatten();
     Ok(Box::new(move || {
         // Off the window's thread: filter rows, collect points, and make the grid in the system.
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -4780,12 +4940,16 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
             && cell_note.is_none()
             && clamped_power.is_none()
             && clamped_neighbors.is_none()
+            && streamed.is_none()
         {
             return Ok(m);
         }
         let then: Then = Box::new(move |s: &mut Session, v: &mut Value| {
             if let Some(notice) = query_notice {
                 s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+            }
+            if let Some(notice) = streamed {
+                s.notify_loss(rustgis_data::loss::LossCode::DroppedUnreadFeature, notice);
             }
             let mut why = Vec::new();
             if no_point > 0 {
@@ -5143,6 +5307,11 @@ fn route(s: &mut Session, p: &Value) -> CmdResult {
     for note in outcome.join_notes {
         s.notify(format!("Network Analysis: {note}"), false);
     }
+    // The network of a layer read in place is the part read for the view, whatever is selected.
+    if let Some(l) = s.map().layer(input.layer_id) {
+        let what = checked_rows(l);
+        super::select::say_streamed_checked(s, input.layer_id, what);
+    }
     Ok(json!({"layer": nid, "lengthKm": outcome.length_m / 1000.0, "cost": outcome.cost, "segments": outcome.segments}))
 }
 
@@ -5166,9 +5335,18 @@ fn neighborhood(s: &mut Session, p: &Value) -> CmdResult {
     let mut invalid = Vec::new();
     let mut query_errors = Vec::new();
     let mut query_error_count = 0;
+    let mut partly = Vec::new();
+    // The last partly-read layer a definition query filters.
+    let mut filtered = None;
     for l in s.map().layers.iter().filter(|l| s.map().shows(l) && !l.is_raster() && !l.graphics) {
         if only.as_ref().is_some_and(|o| !o.contains(&l.name.to_ascii_lowercase())) {
             continue;
+        }
+        if let Some(read) = super::select::partly_read(l) {
+            partly.push(read);
+            if matches!(checked_rows(l), super::select::Checked::FilteredAnalysis) {
+                filtered = Some(l.id);
+            }
         }
         let resolved = l.resolve_rows(&l.dataset, rustgis_map::rows::Policy::Query, None)?;
         if let Some(error) = resolved.query_error {
@@ -5218,6 +5396,11 @@ fn neighborhood(s: &mut Session, p: &Value) -> CmdResult {
     }
     if let Some(notice) = crate::notice_text::NoticeText::unreadable_queries(query_error_count, query_errors) {
         s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+    }
+    // One notice for them all. A filtered layer on its own isn't said as searched in every row read.
+    match filtered {
+        Some(id) if partly.len() == 1 => super::select::say_streamed_checked(s, id, super::select::Checked::FilteredAnalysis),
+        _ => super::select::say_searched(s, partly),
     }
     Ok(json!({"radiusKm": radius / 1000.0, "layers": out}))
 }
@@ -5398,7 +5581,7 @@ fn simulate_here(input: &SimulateInput) -> Result<Simulated, String> {
         }
         match polygons.features.geometry(r) {
             Some(g) => unusable += usize::from(matches!(g, Geometry::Polygon(_)) && !network::usable_polygon_extent(g.extent())),
-            None => unplaced += usize::from(l.dataset.features.geometry(r).is_some()),
+            None => unplaced += usize::from(l.dataset.features.has_geometry(r)),
         }
     }
     // Whether `random_points` makes points in row `r`: only in a polygon with an extent it can use.
@@ -5421,7 +5604,7 @@ fn simulate_here(input: &SimulateInput) -> Result<Simulated, String> {
             // A point or line, which a layer of polygons can hold.
             Some(_) => no_polygon += 1,
             // No geometry of its own: a polygon left out for its place is counted above.
-            None => no_polygon += usize::from(l.dataset.features.geometry(r).is_none()),
+            None => no_polygon += usize::from(!l.dataset.features.has_geometry(r)),
         }
     };
     let pts: Vec<(usize, Coord)> = match input.field {
@@ -5588,10 +5771,7 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
     // The polygons looked at are the part of a layer read in place that was read for the view, worded
     // as Exploratory Analysis words it; nothing for a selection.
     if input.layer.selection.is_empty() {
-        let has_query = rustgis_data::rows::Query::compile(input.layer.definition_query.as_deref(), &input.layer.dataset)
-            .is_ok_and(|query| query.is_filtered());
-        let what = if has_query { super::select::Checked::FilteredAnalysis } else { super::select::Checked::Analysis };
-        super::select::say_streamed_checked(s, id, what);
+        super::select::say_streamed_checked(s, id, checked_rows(&input.layer));
     }
     // A capped `count` is a parameter held to its range, not a loss (#4849).
     let asked = input.count;

@@ -598,6 +598,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Minimum Bounding Geometry | `convexHull` | Data Management › Features |
 | Feature To Point | `featureToPoint` | Data Management › Features |
 | Merge | `merge` | Data Management › General |
+| Set Values To Null | `setValuesToNull` | Data Management › General |
 | Feature Vertices To Points | `featureVerticesToPoints` | Data Management › Features |
 | Points Along Lines | `pointsAlongLines` | Data Management › Features |
 | Polygon To Line | `polygonToLine` | Data Management › Features |
@@ -637,12 +638,13 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 **Heights and measures.** What a tool does with the Z and M values of the features it reads
 (`gp.tools` gives it as `heights`):
 
-- *Keeps them*: Export Features, Join Field, Calculate Geometry Attributes, Near, Spatial Join (the
-  target's), Summarize Within (the polygons'), Zonal Statistics, Hot Spot Analysis, Polygon To Line,
-  Split Line At Vertices, Feature Vertices To Points, Simplify and Unsplit Line. Simplify keeps
-  those of the vertices it keeps, and chooses them by x and y alone, so a rise or dip along a
-  straight stretch can go. A line Unsplit Line makes has heights when every line in it had them;
-  where two ends that meet have different ones, it keeps the first line's, with a notice.
+- *Keeps them*: Export Features, Set Values To Null, Join Field, Calculate Geometry Attributes,
+  Near, Spatial Join (the target's), Summarize Within (the polygons'), Zonal Statistics, Hot Spot
+  Analysis, Polygon To Line, Split Line At Vertices, Feature Vertices To Points, Simplify and
+  Unsplit Line. Simplify keeps those of the vertices it keeps, and chooses them by x and y alone,
+  so a rise or dip along a straight stretch can go. A line Unsplit Line makes has heights when
+  every line in it had them; where two ends that meet have different ones, it keeps the first
+  line's, with a notice.
 - *Keeps them where every input has them*: Merge. When a layer merged has none, those of the others
   are dropped, with a notice. Minimum Bounding Geometry gives a hull the values of the vertices it
   runs through (where several are at one place, the first's), and the one hull of a whole layer has
@@ -1357,6 +1359,24 @@ into a `target` table or layer based on matching key values:
 gp.run={"tool":"joinField","params":{"target":"parcels","targetField":"owner_id","joinTable":"owners","fields":["name","phone"],"duplicates":"First"}}
 ```
 
+**Set Values To Null** (`setValuesToNull`) copies a layer or standalone table with the numbers that
+stand for a missing value, such as -99997, made null, so means, sums and class breaks leave them
+out. `values` gives them: a number, text with numbers separated by commas (`"-99997, -99995"`) or a
+list, up to 100. A whole number past 2^53 (about 9 quadrillion) is matched exactly when given as
+text or as a JSON integer, and a decimal field matches it only where it holds that very number. A
+JSON number written with a point or an exponent, or one outside the 64-bit integer range, is rounded
+to a double before the tool reads it, so it can match a neighbouring number. `fields` names the
+numeric fields to change (a name or a list); without it, every numeric field changes. With a
+selection, the output holds the selected features, and with a **Definition Query** those the query
+keeps. The message says how many values became null, gives the count for each of the first five
+fields changed and says how many more changed. The input stays as it was: a standalone table's
+output can't take the table's own name. For one column of a layer you want to change in place, use
+Calculate Field with `nullif(population, -99997)`.
+
+```text
+gp.run={"tool":"setValuesToNull","params":{"input":"areas","values":"-99997, -99995"}}
+```
+
 **Summary Statistics** (`summaryStatistics`) makes a standalone table of statistics: one row for
 the whole table (none for an empty one), or one for each combination of values of the `case`
 fields (one field, or several as a list such as `["county", "year"]`). Rows are sorted by those
@@ -1418,7 +1438,10 @@ get no notice. Without `statistics`, `field` gives that field's `COUNT`, `SUM`, 
 Numeric sentinels are real values to these statistics: for example, a FEMA vector field's
 `STATIC_BFE = -9999` is included in `MEAN`, `MIN` and `COUNT`, not treated as empty. Check the
 dataset's field definitions and exclude its sentinel first: set a **Definition Query** such as
-`STATIC_BFE IS NOT NULL AND STATIC_BFE <> -9999` before running Summary Statistics.
+`STATIC_BFE IS NOT NULL AND STATIC_BFE <> -9999` before running Summary Statistics. That leaves out
+the whole row. To leave out only the value, clear that query (the tool reads only the rows a query
+keeps), run **Set Values To Null** (`setValuesToNull`) with `"values": -9999` and
+`"fields": "STATIC_BFE"`, and run the statistics on its output.
 
 **Count records by month.** To count permits by issue month, start with `issue_date` as a Date/Date-time field or ISO text
 (`YYYY-MM-DD`, optionally followed by a time). Convert other date spellings, such as
@@ -2214,6 +2237,10 @@ joined with commas. A text option that holds a matrix, such as `matrix` of Pairw
 Weights, takes its JSON array (`[[1, 3], [0.333, 1]]`). Follow the parameter's help if its runner
 needs different list syntax, and check the tool's own help for what a weight field left blank means.
 
+- **Principal Component Analysis** also adds its report as a table, named after the output with
+  `report` (for example `PC report`): one row for each component, with its eigenvalue, the explained
+  and cumulative variance in percent, its eigenvector and its factor loadings, a column for each
+  band. Give **Inverse PCA** the table's name in `pca_report` (the report's JSON text works too).
 - Raster inputs are passed as their own files; vector layers (or their selection) are written in
   the first raster input's coordinate system. With no raster input, layers that are all held in
   one projected system with an EPSG code (other than Web Mercator) whose datum has no shift from
@@ -2955,6 +2982,23 @@ commands described here aren't on the tab or part of the extension, and run whet
   "<layer> georeferenced" from the scan's file with the points in the table, leaving the adjustable scan
   as it is (the command is `raster.georeference` with `name` on the fitted scan). Pressing it again adds
   another layer; the scan is never replaced.
+
+  A scan laid over the view and not yet fitted can be put nearer its place by hand before any point: **Move Scan**, in
+  the Georeference section, turns on a mode in which dragging the scan moves it and dragging one of its four corners
+  scales it from the opposite corner, keeping its shape; a blue outline with a handle on each corner follows the
+  pointer, and the scan is laid over the new box when the button comes up (the command is `raster.moveScan`,
+  `{"layer": "scan", "extent": [west, south, east, north]}` in degrees, one Undo step; it refuses a box that is not
+  four numbers with each west below its east and each south below its north, latitudes within ±90, longitudes within
+  ±720, and a layer that is fitted or has coordinates of its own). Esc drops a drag under way; it is also the Explore
+  tool's key, so it ends the mode. The scan stays a scan: it reopens where it was left and Apply still fits it from its
+  file (`raster.georeference` with an `extent` makes a raster with coordinates of its own instead).
+  Move Scan needs the Web Mercator map facing north and looking straight down (it is off on the globe, in another
+  projection, on a turned map and on a tilted one, where a box on the screen is not a box in degrees) and chooses the
+  Explore tool: a drag off the scan is a box with Select, and with Measure or another tool it is that tool's own.
+  The mode ends when its button is pressed again, a tool is chosen, another layer is chosen in the section or another
+  section is opened, or **Pick on Map** or a row's **Edit** is started (selecting a layer in Contents does not change the
+  section's layer); a drag outside the scan pans the map as always. The phone interface doesn't show the
+  pane.
 
   For layers that are not scans, Apply makes a new layer "<layer> georeferenced", as before. A fitted scan is picked
   with the mouse all the same: its pixels are the warp's, so the click is taken back through the fit the

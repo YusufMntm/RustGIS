@@ -79,6 +79,10 @@ explanation; materialize these columns or select a feature table explicitly. A f
 attribute or tile tables is refused with the count. Selecting a feature table explicitly adds only
 that table.
 
+One layer of a GPX, KML, KMZ or GeoRSS file picked with `"layer"` brings the notices of what that
+layer lost, and of what no layer holds, such as a feed's items with no place. What the other layers
+lost isn't said.
+
 On the desktop, **Home › Add › Add Data › Add Folder…** connects a folder to the Browser; the web
 app does not offer folder connections.
 On the desktop, a file Add Data reads whole (a GeoTIFF or another raster, one GDAL converts, a
@@ -426,6 +430,14 @@ See [Editing](editing.md) for field
 calculations and data-design rules. Streamed layers must first be loaded with **Load All
 Features**.
 
+**Codes for missing values.** Some published tables write a missing value as a number, such as
+-99997, which then counts in means, sums and class breaks. When a layer or table added from a file
+has a numeric field with -999, or a number of four digits or more that is all nines but the last,
+which isn't 0 (-9999, -99997, -999999), in three or more rows, and every other value not itself
+written this way is above a tenth of that number, a notice names the number, the field and the
+count. No value is changed, since a file doesn't say which numbers are codes: [Set Values To Null](analysis.md#geoprocessing-tools)
+makes them null. A layer read in place isn't checked.
+
 ## Formats through GDAL
 
 When [GDAL](https://gdal.org) is installed (its `ogr2ogr` and `ogrinfo` programs on the `PATH`,
@@ -760,7 +772,9 @@ is rounded to the nearest millisecond, and a notice says each. A stored date tha
 unless that value is edited. If a DELETE trigger recreates
 a target row, that stored row reappears in the layer and is not counted as deleted. If triggers
 change or remove other rows already loaded in the layer, those rows are refreshed or removed
-before the next edits; rows outside the load are not added.
+before the next edits; rows outside the load are not added. The layer takes the geometry a trigger
+gave a row with the heights and measures it has in the table, and a notice counts the features that
+lost some to a trigger ([`dropped.zm`](loss-codes.md#dropped.zm)).
 
 New-feature saves also check the table's persisted `last_change` revision. If it changed since
 the layer was loaded, the save is refused rather than risking duplicate inserts from an older
@@ -1324,12 +1338,30 @@ background on both desktop and web; database tests run synchronously on desktop.
 doesn't offer database kinds for new connections; saved database rows remain visible but cannot
 be opened or tested there. Earth Search and Planetary Computer remain available under **Library**.
 
-For a new web-service connection, enter its Basic password or header/query API key to test it before
-saving. The test uses only the entered login, not a saved service login or an S3 session login
-at the same address.
+Many OGC API servers show their landing page to anyone, so **Test** also asks for the list of
+collections that page links to, with the same login. A server that answers 401 or 403 there has
+refused the login, and the test says so. Any other failure is told beside the service's name, as is
+an answer that isn't such a list, for example a sign-in page. The login isn't sent to a list at
+another origin. A list over 8 MiB is said to be too long to check. For the request of that list, the
+desktop app waits at most 60 seconds and stops reading when you edit or close the form; in the
+browser there is no overall time limit, and the answer is dropped without stopping the request. If
+the address you typed redirects and the page's links work only from where it leads, the test names
+that address: use it for the connection.
+
+Enter a web-service connection's Basic password, header/query API key or token to test it before
+saving. The test then uses only the entered login, not a saved service login or an S3 session login
+at the same address. With nothing entered, a saved connection is tested with the login it has.
+Testing a typed password, key or pasted token never changes a saved connection's login.
 For an `http://` address, tick the confirmation before sending the login unencrypted. After a test
-starts, RustGIS clears the password or key and the confirmation from the form; enter them again
-if you want to save a session login. The test does not save the connection or retain its login.
+starts, RustGIS clears the password, key or token and the confirmation from the form, and leaves
+**Remember on this computer** as you set it. For a new connection the empty box says so, and **Save**
+asks you to type the login again instead of saving the connection without it.
+For a saved connection, **Save** right after a test that passed uses the login you tested, for this
+session only. If the test failed, the answer came from another origin (which never gets the login),
+you changed the form since, the connection was logged in or out since (by a script, for example), or
+**Remember on this computer** is ticked, **Save** asks for the new login again and leaves the
+connection's own as it was.
+The test itself does not save the connection.
 Test status masks echoed login credentials, and the command log keeps response sizes rather than
 response bodies.
 For an existing service connection, save changes to its address or login definition before testing.
@@ -1707,8 +1739,7 @@ of **Choose Layers**, starting at **Link to the file** if any table would be lin
 answer is untouched, a note says each table follows its own size (a large one is linked, a small
 one copied); clicking either answer sends it for every table. A GeoPackage table's size is the
 feature count GDAL keeps in `gpkg_ogr_contents`, when the file has one along with the triggers GDAL
-keeps it up to date by, so a large table isn't scanned to count it; otherwise its rows are counted
-(a table with Z or M on every geometry is always counted, as that also counts its geometries). A
+keeps it up to date by, so a large table isn't scanned to count it; otherwise its rows are counted. A
 linked layer shows "(linked)" after its name in Layers, and Package Project
 names the layers it leaves linked to files outside the package. LiDAR is always linked, and a `.json`
 file (which may be a city model) isn't asked about: it is linked or copied by the size rule above,
@@ -1800,9 +1831,11 @@ are read at once, up to 2 million features (500,000 in the web app; a source tha
 that, since a read that reaches the limit is refused). A source past its limit, memory or
 count, is refused rather than processed as a sample, and these limits also apply to a file added
 without streaming (`layer.addData` with `"stream": false`) or given to a geoprocessing tool as a
-file path (a Shapefile added with `"stream": false` goes through the whole-file Shapefile reader up
-to its file-size limit, `fileBytes`, and past it through its in-place reader, within the budget; a
-Shapefile path given directly to a tool keeps the file-size limit). An
+file path. A Shapefile, added with `"stream": false` or given to a tool, goes through the
+whole-file Shapefile reader up to its file-size limit, `fileBytes`. One whose `.shp` or `.dbf` is
+past that limit is read through its in-place reader instead, a part at a time within the budget and
+without the feature count limit, so a file that fits the budget needn't be split; a `.shx` alone
+past the limit still gets the file-size error. An
 incomplete read is an error, not a successful sample. In the web app, a GeoParquet or FlatGeobuf
 file read in place by its web address isn't read whole: download it to load it. A tool given a
 streamed layer with a selection uses the selected features read for the view.

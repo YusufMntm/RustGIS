@@ -146,7 +146,7 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         let src = postgis::PostgisSource::open_for_editing(std::sync::Arc::clone(&conn), t, edit.origin.family, edit.origin.crs.as_deref())
             .map_err(err)?;
         let rows = changes.insert_rows.clone();
-        let without_zm = super::saved_zm_note(super::unsaved_zm(&changes), &super::saved_target(&name, &table));
+        let without_zm = super::saved_zm_note(super::unsaved_zm(&changes), (false, false), &super::saved_target(&name, &table));
         let edits = rustgis_data::source::edits::Edits { updates: changes.updates, deletes: changes.deletes, inserts: changes.inserts };
         // In the system the layer holds its geometry in: the table's own, longitude/latitude for
         // a layer a project saved before RustGIS kept a table's own coordinates, or another (the
@@ -772,7 +772,7 @@ fn require_geometry(layer_name: &str, ds: &rustgis_data::Dataset) -> Result<(), 
             if i.is_multiple_of(4096) {
                 rustgis_data::progress::check().map_err(|e| e.to_string())?;
             }
-            if r.geometry().is_some() {
+            if r.has_geometry() {
                 return Ok(());
             }
         }
@@ -1078,6 +1078,15 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<Work, String> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use serde_json::json;
+
+    /// Its "table" is the one to make: with no layer, the refusal is that there is none to
+    /// export, not that the project has no such standalone table (#5183).
+    #[test]
+    fn exporting_with_no_layer_says_there_is_none_to_export() {
+        let mut s = crate::Session::new(crate::Project::default());
+        let e = s.run("pg.exportLayer", &serde_json::json!({"table": "roads"})).unwrap_err();
+        assert!(e.contains(crate::cmd::NO_ACTIVE_LAYER) && !e.contains("standalone table"), "{e}");
+    }
 
     #[test]
     fn connections_are_built_from_their_parts_without_the_password() {

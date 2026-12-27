@@ -529,7 +529,14 @@ fn add(out: &mut Batch, from: Batch) {
             crate::source::unread_dates_by(into, k, n);
         }
     }
-    out.notes.extend(from.notes);
+    for note in from.notes.into_vec() {
+        match note.tally.as_deref() {
+            Some(crate::loss::Tally { counted: crate::loss::Counted::InfiniteZm, count, .. }) => {
+                out.notes.count_infinite_zm(count.unwrap_or(0));
+            }
+            _ => out.notes.push(note),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -675,7 +682,7 @@ mod tests {
             let (one, report, joined) = fields(threads(1), keep);
             assert_eq!(joined, 0);
             assert!(one.features.len() > 16_000, "{}", one.features.len());
-            assert!((0..one.features.len()).all(|r| one.features.geometry(r).is_none()));
+            assert!((0..one.features.len()).all(|r| !one.features.has_geometry(r)));
             assert!(report.skipped > 0, "{report:?}");
             for n in [2, 3, 4] {
                 let (split, split_report, joined) = fields(threads(n), keep);

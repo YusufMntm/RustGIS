@@ -22,6 +22,7 @@ mod frame;
 mod grid;
 mod legend;
 mod lines;
+mod markup;
 mod north;
 mod picture;
 mod profile;
@@ -38,6 +39,7 @@ pub use frame::*;
 pub use grid::*;
 pub use legend::*;
 pub use lines::*;
+pub use markup::*;
 pub use north::*;
 pub use picture::*;
 pub use profile::*;
@@ -757,7 +759,9 @@ pub struct Layout {
     pub guides: Guides,
     /// Numbers its surrounds print (graticule, scale bar and colorbar labels, `{scale}`) take a
     /// decimal comma and a point between thousands (`0,05`, `1:6.300.000`), as maps in Portuguese,
-    /// Spanish, French or German do; off, the other way round.
+    /// Spanish, French or German do; off, the other way round. A legend's Graduated Colors,
+    /// Proportional Symbols and size-by numbers, written without thousands separators, take the
+    /// decimal comma only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub decimal_comma: bool,
     /// Its texts' `{date}` reads day first, `04/12/2026`, as Portuguese and Spanish sheets write it

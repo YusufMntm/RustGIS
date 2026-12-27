@@ -1782,6 +1782,10 @@ pub struct Session {
     /// Full-resolution spectral points read by a script worker, consumed without live file I/O.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) points_ahead: Option<cmd::imagery::PointsAhead>,
+    /// Saved project model snapshots recorded on a worker copy for `model.run` replay (#5877),
+    /// kept separate from `tools_ahead` so tool fallback does not drop model-change guards.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) models_ahead: Option<cmd::workflows::ModelsAhead>,
     /// Trailing `layer.addSql` queries prepared by a script worker past its copy-ahead prefix,
     /// consumed by line number when the live script reaches each line (#4846).
     #[cfg(not(target_arch = "wasm32"))]
@@ -1842,6 +1846,9 @@ pub(crate) struct PendingRun {
     pub(crate) crs_converted: Vec<(String, String)>,
     /// The systems its worker thread asked for, as an export's (`Wrote::crs_used`).
     pub(crate) crs_used: Vec<(String, String)>,
+    /// A selection's rows as it completed, fitted again when it is finished
+    /// ([`cmd::gp::Fitted`]).
+    pub(crate) fitted: Option<cmd::gp::Fitted>,
 }
 
 /// Empties the windows of a project's streamed layers (they are read again from their sources, or
@@ -2356,6 +2363,8 @@ impl Session {
             zones_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             points_ahead: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            models_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             sql_ahead: std::collections::VecDeque::new(),
             requests_into: None,
@@ -3176,8 +3185,10 @@ impl Session {
             }
         };
         // Preserve an explicit standalone-table error before classifying a layer selection
-        // or type refusal that ran without that table as its condition target.
-        if matches!(why, cmd::NO_ACTIVE_LAYER | cmd::FEATURE_LAYER_REQUIRED)
+        // or type refusal that ran without that table as its condition target. Export to
+        // PostGIS's "table" is the one it makes, not one of the project's (#5183).
+        if spec.id != "pg.exportLayer"
+            && matches!(why, cmd::NO_ACTIVE_LAYER | cmd::FEATURE_LAYER_REQUIRED)
             && params.get("layer").is_none_or(Value::is_null)
             && params.get("table").is_some_and(|table| !table.is_null())
             && spec.param_keys().is_some_and(|keys| keys.contains(&"table"))
@@ -4457,10 +4468,12 @@ impl Session {
         self.cog_headers_seen = landed;
         for m in &mut self.project.maps {
             for t in m.tiles.iter_mut().filter(|t| t.kind == rustgis_map::tiles::TileKind::Cog) {
+                let anonymous = t.anonymous;
+                let fetch = |u: &str| crate::service_logins::fetch_url(anonymous, u);
                 // The address shown now, while its header is being read, is kept among those shown,
                 // whatever showed it (a dated series added, its project opened).
                 let dated = t.time_url.is_some() || !t.time_urls.is_empty();
-                if dated && cog::info_loading(&t.url) {
+                if dated && cog::info_loading(&fetch(&t.url)) {
                     t.note_shown();
                 }
                 let back = look_back.then_some(t.headers_shown.iter().filter(|u| **u != t.url)).into_iter().flatten();
@@ -4471,7 +4484,7 @@ impl Session {
                     if t.headers_said.iter().any(|f| f == file) || hits.iter().any(|(f, _, _, _): &(String, _, _, _)| f == file) {
                         continue;
                     }
-                    let Some(info) = cog::info_landed(address) else { continue };
+                    let Some(info) = cog::info_landed(&fetch(address)) else { continue };
                     hits.push((file.to_string(), cmd::layer::cog_tile_where(t, address), info, cog::split(address).1));
                 }
                 for (file, shown, info, look) in hits {
@@ -4483,7 +4496,8 @@ impl Session {
                     // read, or landed since this look (said on the next).
                     let (said, now) = (&t.headers_said, &t.url);
                     t.headers_shown.retain(|u| {
-                        !said.iter().any(|f| f == cog::split(u).0) && (u == now || cog::info_loading(u) || cog::info_landed(u).is_some())
+                        !said.iter().any(|f| f == cog::split(u).0)
+                            && (u == now || cog::info_loading(&fetch(u)) || cog::info_landed(&fetch(u)).is_some())
                     });
                 }
             }
