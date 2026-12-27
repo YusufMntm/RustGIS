@@ -47,12 +47,18 @@ fn a_sized_picture_that_fails_takes_no_lock() {
     assert!(s.map().label_lock.is_none(), "a picture that failed took the lock");
 }
 
-/// The view's own picture still takes it: it is what the user sees.
+/// The view's own picture still takes it headless (no live view), but leaves a live view's lock alone.
 #[test]
 fn a_picture_of_the_view_takes_the_lock() {
     let mut s = locked();
     crate::cmd::share::map_png(&mut s, None, None, None).unwrap();
     assert!(s.map().label_lock.is_some());
+
+    let mut s = locked();
+    s.live_view = true;
+    crate::cmd::share::map_png(&mut s, None, None, None).unwrap();
+    assert!(s.map().label_lock.is_none(), "in-app capture must leave the live map's lock alone");
+    assert!(s.map().label_lock_line_anchors.is_empty());
 }
 
 /// Nor does a time animation, drawn on the live map a frame at a time.
@@ -325,8 +331,8 @@ fn headless_first_export_lock_names_incomplete_streamed_layers() {
         assert!(said.is_empty(), "{file}: clean export must emit no DroppedLockedLabel notice: {said:?}");
     }
 
-    // Printing a map PDF from a detached copy still forwards streamed read-loss notes to the
-    // session and leaves the live map's label lock alone.
+    // Printing a map PDF leaves the live map's label lock alone while keeping live streamed read
+    // notes and errors intact on the live source (never dropped on a detached copy).
     {
         struct NotedSource {
             info: SourceInfo,
@@ -373,14 +379,21 @@ fn headless_first_export_lock_names_incomplete_streamed_layers() {
         };
         let src = SourceLayer::from_path("sites.gpkg", None, Box::new(NotedSource { info, rows: ds.features.to_vec() }));
         let mut s = make_session(src);
-        let mark = s.notice_mark();
         let pdf = crate::cmd::share::map_pdf(&mut s, 96.0).unwrap();
         assert!(!pdf.is_empty());
         assert!(s.map().label_lock.is_none(), "map_pdf must leave label_lock alone");
-        let forwarded: Vec<_> =
-            s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedGeometry)).map(|n| n.text.clone()).collect();
-        assert_eq!(forwarded.len(), 1, "expected forwarded read-loss note: {forwarded:?}");
-        assert!(forwarded[0].contains("Sites"), "forwarded note names layer: {forwarded:?}");
+        let live_src = s.map().layer_by_name("Sites").unwrap().source.as_ref().unwrap();
+        assert!(
+            live_src.read_notes().iter().any(|n| n.loss == Some(LossCode::DroppedGeometry)),
+            "live source retains read-loss notes after map_pdf"
+        );
+
+        let mut s = make_session(mock_source(Mode::Failed));
+        let pdf = crate::cmd::share::map_pdf(&mut s, 96.0).unwrap();
+        assert!(!pdf.is_empty());
+        assert!(s.map().label_lock.is_none(), "failed-read map_pdf must leave label_lock alone");
+        let live_src = s.map().layer_by_name("Sites").unwrap().source.as_ref().unwrap();
+        assert!(live_src.error.is_some(), "live source retains failed read error after map_pdf");
     }
 
     let _ = std::fs::remove_dir_all(&dir);

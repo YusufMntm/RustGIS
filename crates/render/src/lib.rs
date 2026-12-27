@@ -3313,6 +3313,8 @@ struct Candidate {
     /// Its polygon on the screen, where its class may draw a line back to it: a name mostly over
     /// its own polygon needs none (#4825).
     ground: Option<std::sync::Arc<label_line::Ground>>,
+    /// Whether a lock keeping this label needs its anchor on the map ([`LockCandidate`]).
+    needs_anchor: bool,
 }
 
 /// Moves a label's polygon as `at` moves the label into another view or onto its ground.
@@ -3566,6 +3568,7 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
             marks_point: false,
             repel: None,
             ground: None,
+            needs_anchor: false,
         }
     }
 }
@@ -6840,8 +6843,6 @@ fn draw_frame_attempt(
 
     // Layers, bottom first.
     let mut label_candidates: Vec<Candidate> = Vec::new();
-    // Whether a lock of this frame's labels needs places on the map ([`LockCandidate`]).
-    let mut lock_needs_anchors = false;
     let mut compacted_labels: Vec<(rustgis_map::LabelKey, String)> = Vec::new();
     let mut label_obstacles: Vec<Obstacle> = Vec::new();
     // How many obstacles a frame may hold, asked of the system once a frame, when a layer needs it.
@@ -9591,13 +9592,15 @@ fn draw_frame_attempt(
                         let mut squared = false;
                         // The forms whole inside its polygon at its first place (`LabelPlace::inside`).
                         let mut inside = 0;
+                        // Whether a lock of this label needs a saved map anchor ([`LockCandidate`]).
+                        let mut needs_anchor = false;
                         if let Some((mx, my)) = moved {
                             places.push((0, mx as f32, my as f32, None, Vec::new()));
                         } else if let (LabelPlacement::Parallel | LabelPlacement::Curved, Geometry::Line(parts)) = (class.placement, g) {
                             let key = (lid, label_id(row), ci, 0);
                             let repeat = class.repeat.map(|r| r * 1.33 * label_factor);
                             let try_others = class.other_positions && repeat.is_none();
-                            lock_needs_anchors |= try_others;
+                            needs_anchor = try_others;
                             let saved_anchor = lock.as_ref().and(map.label_lock_line_anchors.get(&key)).copied().filter(|_| try_others);
                             // A lock naming this label without its saved anchor (a failed back-projection) has
                             // no place to hold: sliding it to whatever stretch shows now would move it.
@@ -9955,7 +9958,7 @@ fn draw_frame_attempt(
                             // shape fits best inside (a pole of inaccessibility), then here. A curved
                             // or guided one has its own course, which this is only what's left of.
                             let tries = moved.is_none() && goes_inside(class, g);
-                            lock_needs_anchors |= tries;
+                            needs_anchor = tries;
                             let key = (lid, label_id(row), ci, 0);
                             // A polygon's label that may take another form (stack, shrink) and tries
                             // other places keeps a slot for each it may try, so a lock's number in
@@ -10422,6 +10425,7 @@ fn draw_frame_attempt(
                                 marks_point: is_point,
                                 repel,
                                 ground,
+                                needs_anchor,
                             });
                             // A layer held in memory gives its candidates up as they are
                             // gathered, not after the last, when nothing keeps them for a later frame.
@@ -10976,6 +10980,7 @@ fn draw_frame_attempt(
         }
         None => (view.width, view.height),
     };
+    let lock_needs_anchors = label_candidates.iter().any(|c| c.needs_anchor);
     let placed = place_labels_with_previews(
         label_candidates,
         fixed_labels,
@@ -16103,6 +16108,7 @@ mod tests {
             marks_point: false,
             repel: None,
             ground: None,
+            needs_anchor: false,
         };
         let at = |p: &Placement| p.labels.iter().map(|l| (l.text.clone(), l.x, l.y)).collect::<Vec<_>>();
         // None: left out, as before.
@@ -16161,6 +16167,7 @@ mod tests {
             marks_point: false,
             repel: None,
             ground: None,
+            needs_anchor: false,
             alternatives: vec![other.clone()],
         };
         let blocker = label("Blocker", 100.0, None, 0.0);
@@ -16215,6 +16222,7 @@ mod tests {
             marks_point: false,
             repel: None,
             ground: None,
+            needs_anchor: false,
             alternatives: vec![alternative.clone()],
         };
         let projected = tilt_candidate(c, &|x, y| (y > 50.0).then_some((2.0 * x + 10.0, 2.0 * y))).unwrap();
@@ -16255,6 +16263,7 @@ mod tests {
             marks_point: false,
             repel: None,
             ground: None,
+            needs_anchor: false,
         };
         let c = tilt_candidate(offer((10.0, 50.0), vec![(10.0, 60.0), (10.0, 150.0), (20.0, 160.0)]), &at).unwrap();
         assert_eq!((c.label.x, c.label.y), (1010.0, 150.0));
@@ -16324,6 +16333,7 @@ mod tests {
                         marks_point: false,
                         repel: None,
                         ground: None,
+                        needs_anchor: false,
                     }
                 })
                 .collect()

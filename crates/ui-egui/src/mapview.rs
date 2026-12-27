@@ -1496,7 +1496,6 @@ fn paint_split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect,
     let Some(m) = app.session.project.maps.get_mut(other) else { return };
     let saved_paper = m.paper;
     m.paper = theme_paper(m, t).or(saved_paper);
-    let view = View { width: w, height: h, pixels_per_point: ppp as f64, camera: m.camera, sky: true };
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, c32(m.palette().0));
     let key = [
@@ -2411,8 +2410,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         }
         if unlocked && app.session.map().label_lock.is_some() {
             let active = app.session.project.active_map;
-            let height = if rendered_gpu { view.height } else { vh };
-            say_locked_loading_labels_for(&mut app.session, active, &view.camera, Some(height));
+            say_locked_loading_labels_for(&mut app.session, active, &view.camera, Some(vh));
         }
         if app.map.lock_deferred {
             owe_lock(app, ui.ctx());

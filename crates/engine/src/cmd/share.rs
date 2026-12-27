@@ -406,18 +406,28 @@ pub fn map_png(s: &mut Session, width: Option<f64>, height: Option<f64>, dpi: Op
     // (A size that isn't a number asks for none, as in `export_view`.)
     let sized = [width, height].iter().flatten().any(|v| v.is_finite());
     let draw = |s: &mut Session| saying_shadows(s, "The map image", |s| png_of(s.map_mut(), view_size, width, height, dpi, &Limit::none()));
-    if sized { keeping_label_lock(s, draw) } else { draw(s) }
+    if sized || s.live_view { keeping_label_lock(s, draw) } else { draw(s) }
 }
 
-/// Runs `draw`, which draws the live map at a size of its own, and leaves the map's label lock as it
-/// was, taken or not, whether it drew or failed (#5115).
+/// Runs `draw`, which draws the live map without changing its label lock, leaving the lock as it
+/// was, taken or not, whether `draw` succeeds, fails or unwinds (#5115).
 pub(super) fn keeping_label_lock<T>(s: &mut Session, draw: impl FnOnce(&mut Session) -> T) -> T {
-    let (lock, anchors) = (s.map().label_lock.clone(), s.map().label_lock_line_anchors.clone());
-    let drawn = draw(s);
-    let map = s.map_mut();
-    map.label_lock = lock;
-    map.label_lock_line_anchors = anchors;
-    drawn
+    struct Restore<'a> {
+        session: &'a mut Session,
+        lock: Option<Vec<(rustgis_map::LabelKey, rustgis_map::LockedPlace)>>,
+        anchors: std::collections::HashMap<rustgis_map::LabelKey, rustgis_geom::Coord>,
+    }
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            let map = self.session.map_mut();
+            map.label_lock = std::mem::take(&mut self.lock);
+            map.label_lock_line_anchors = std::mem::take(&mut self.anchors);
+        }
+    }
+    let lock = s.map().label_lock.clone();
+    let anchors = s.map().label_lock_line_anchors.clone();
+    let guard = Restore { session: s, lock, anchors };
+    draw(guard.session)
 }
 
 /// [`map_png`] for a caller that draws several frames inside one [`saying_shadows`], which says
@@ -670,7 +680,7 @@ pub fn map_pdf(s: &mut Session, dpi: f64) -> Result<Vec<u8>, String> {
     let revisions = rustgis_render::archive_revisions([s.map()]);
     let name = format!("{}.pdf", s.map().name);
     let out = super::exports::Output::here(s, &name)?;
-    let result = saying_shadows(s, "The map PDF", |s| map_pdf_inner(s, dpi, out));
+    let result = keeping_label_lock(s, |s| saying_shadows(s, "The map PDF", |s| map_pdf_inner(s, dpi, out)));
     revisions.finish_revision(rustgis_render::archive_revisions([s.map()]), Some(result), "could not draw the map")?
 }
 
@@ -679,13 +689,12 @@ fn map_pdf_inner(s: &mut Session, dpi: f64, out: super::exports::Output<'_>) -> 
     let ppp = (dpi / 96.0).clamp(0.5, 6.0);
     let view =
         View { width: vw.clamp(16.0, 8000.0), height: vh.clamp(16.0, 8000.0), pixels_per_point: ppp, camera: s.map().camera, sky: false };
-    let mut map = s.map().detached();
-    let drawing = rustgis_render::render_drawing(&mut map, &view)?;
+    let drawing = rustgis_render::render_drawing(s.map_mut(), &view)?;
     let mm = |pt: f64| pt * 25.4 / 96.0;
     let (w, h) = (mm(view.width), mm(view.height));
     let page = if drawing.overflowed() {
         // Too large for vectors: the map as one picture, as it is drawn on screen.
-        let pm = rustgis_render::render_pixmap(&mut map, &view)?;
+        let pm = rustgis_render::render_pixmap(s.map_mut(), &view)?;
         // Said once the picture is drawn. The budget counts the drawing's pictures (rasters,
         // tiles) as well as its shapes.
         let (mb, items) = (rustgis_render::vector::MAX_COST >> 20, rustgis_render::vector::MAX_ITEMS / 1_000_000);
@@ -696,30 +705,7 @@ fn map_pdf_inner(s: &mut Session, dpi: f64, out: super::exports::Output<'_>) -> 
     } else {
         rustgis_render::pdf::Page::drawing(drawing, w, h)
     };
-    let pdf = out.held_to(|limit| rustgis_render::pdf::write_within(&[page], &s.map().name, limit))?;
-    forward_detached_read_notes(s, &mut map);
-    Ok(pdf)
-}
-
-/// Forwards read-loss notes recorded on a detached map's streamed sources to `s`, and marks them
-/// said on the matching live source so the UI doesn't report them twice.
-fn forward_detached_read_notes(s: &mut Session, map: &mut rustgis_map::Map) {
-    for layer in &mut map.layers {
-        let instance = layer.instance_id();
-        let Some(copied) = layer.source.as_mut().filter(|src| !src.read_notes().is_empty()) else {
-            continue;
-        };
-        let notes = copied.take_read_notes();
-        let live = s.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()).find(|l| l.instance_id() == instance);
-        if let Some(src) = live.and_then(|l| l.source.as_mut())
-            && src.same_opening(copied)
-        {
-            src.read_notes_said(&notes);
-        }
-        for note in notes {
-            s.say(note.prefixed(&layer.name));
-        }
-    }
+    out.held_to(|limit| rustgis_render::pdf::write_within(&[page], &s.map().name, limit))
 }
 
 /// The live map as an export that may keep its label lock found it.
