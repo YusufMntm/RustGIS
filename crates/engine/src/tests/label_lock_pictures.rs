@@ -78,9 +78,9 @@ fn export(s: &mut Session, path: &std::path::Path) {
 /// With no live view, the first export's lock is the one later exports draw with.
 #[test]
 fn exports_without_a_live_view_keep_the_first_ones_labels() {
+    let dir = scratch(line!());
     for name in ["map.png", "map.tif"] {
         let mut s = locked();
-        let dir = scratch(line!());
         export(&mut s, &dir.join(name));
         let first = (s.map().label_lock.clone(), s.map().label_lock_line_anchors.clone());
         assert!(first.0.as_ref().is_some_and(|l| !l.is_empty()), "{name}: no lock kept");
@@ -88,6 +88,7 @@ fn exports_without_a_live_view_keep_the_first_ones_labels() {
         export(&mut s, &dir.join(format!("again-{name}")));
         assert_eq!((s.map().label_lock.clone(), s.map().label_lock_line_anchors.clone()), first, "{name}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -97,6 +98,20 @@ fn an_export_with_a_live_view_leaves_its_lock_alone() {
     let dir = scratch(line!());
     export(&mut s, &dir.join("map.png"));
     assert!(s.map().label_lock.is_none() && s.map().label_lock_line_anchors.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Printing a map PDF draws a detached copy and leaves the live map's label lock alone.
+#[test]
+fn map_pdf_leaves_the_live_maps_lock_alone() {
+    for live_view in [false, true] {
+        let mut s = locked();
+        s.live_view = live_view;
+        let pdf = crate::cmd::share::map_pdf(&mut s, 96.0).unwrap();
+        assert!(!pdf.is_empty());
+        assert!(s.map().label_lock.is_none(), "live_view {live_view}: map_pdf took the live map's lock");
+        assert!(s.map().label_lock_line_anchors.is_empty(), "live_view {live_view}: map_pdf kept anchors");
+    }
 }
 
 /// An export written on a worker keeps its lock only if nothing changed while it was drawn.
@@ -117,6 +132,7 @@ fn an_export_the_map_changed_under_keeps_no_lock() {
         export_land(&mut s, started, done).unwrap();
         assert_eq!(s.map().label_lock.is_some(), !changed, "changed: {changed}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A failed first headless locked export still reports its error and keeps no lock.
@@ -265,6 +281,37 @@ fn headless_first_export_lock_names_incomplete_streamed_layers() {
         let said = dropped_notices(&s, mark);
         assert_eq!(said.len(), 1, "pending: expected one DroppedLockedLabel notice: {said:?}");
         assert!(said[0].contains("Sites"), "pending: notice names layer: {said:?}");
+    }
+
+    // Sized export (600x400 vs 300x200 view) doubles resolution: a sampled layer whose min_scale
+    // draws only at the export scale must still emit DroppedLockedLabel (PNG and GeoTIFF).
+    for file in ["sized-sampled.png", "sized-sampled.tif"] {
+        let mut s = make_session(mock_source(Mode::Sampled));
+        let session_scale = s.map().ground_res_at(&s.map().camera) / rustgis_geom::PIXEL_M;
+        let id = s.map().layer_by_name("Sites").unwrap().id;
+        // Session scale is ~2x export scale; midpoint excludes session camera and includes export camera.
+        s.map_mut().layer_mut(id).unwrap().min_scale = Some(session_scale * 0.75);
+        let mark = s.notice_mark();
+        let path = dir.join(file);
+        s.run("share.exportMap", &json!({"path": path, "width": 600, "height": 400})).unwrap();
+        assert!(path.exists());
+        assert!(s.map().label_lock.is_some(), "{file}: lock kept");
+        let said = dropped_notices(&s, mark);
+        assert_eq!(said.len(), 1, "{file}: expected DroppedLockedLabel at export scale: {said:?}");
+        assert!(said[0].contains("Sites"), "{file}: notice names layer: {said:?}");
+    }
+
+    // A sampled layer whose only visible label class is outside its scale range emits no notice.
+    {
+        let mut s = make_session(mock_source(Mode::Sampled));
+        let scale = s.map().ground_res_at(&s.map().camera) / rustgis_geom::PIXEL_M;
+        let id = s.map().layer_by_name("Sites").unwrap().id;
+        s.map_mut().layer_mut(id).unwrap().labels.default.min_scale = Some(scale * 0.5);
+        let mark = s.notice_mark();
+        export(&mut s, &dir.join("out-of-class-scale.png"));
+        assert!(s.map().label_lock.is_some(), "class out of range: lock kept");
+        let said = dropped_notices(&s, mark);
+        assert!(said.is_empty(), "class out of range must emit no DroppedLockedLabel: {said:?}");
     }
 
     // Clean streamed layer emits no DroppedLockedLabel notice (PNG and GeoTIFF).

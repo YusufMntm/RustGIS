@@ -679,12 +679,13 @@ fn map_pdf_inner(s: &mut Session, dpi: f64, out: super::exports::Output<'_>) -> 
     let ppp = (dpi / 96.0).clamp(0.5, 6.0);
     let view =
         View { width: vw.clamp(16.0, 8000.0), height: vh.clamp(16.0, 8000.0), pixels_per_point: ppp, camera: s.map().camera, sky: false };
-    let drawing = rustgis_render::render_drawing(s.map_mut(), &view)?;
+    let mut map = s.map().detached();
+    let drawing = rustgis_render::render_drawing(&mut map, &view)?;
     let mm = |pt: f64| pt * 25.4 / 96.0;
     let (w, h) = (mm(view.width), mm(view.height));
     let page = if drawing.overflowed() {
         // Too large for vectors: the map as one picture, as it is drawn on screen.
-        let pm = rustgis_render::render_pixmap(s.map_mut(), &view)?;
+        let pm = rustgis_render::render_pixmap(&mut map, &view)?;
         // Said once the picture is drawn. The budget counts the drawing's pictures (rasters,
         // tiles) as well as its shapes.
         let (mb, items) = (rustgis_render::vector::MAX_COST >> 20, rustgis_render::vector::MAX_ITEMS / 1_000_000);
@@ -714,8 +715,16 @@ fn first_export_lock(s: &Session) -> Option<FirstLock> {
 }
 
 /// Keeps the lock `drawn` took for the exports that follow, once the file is written: not where the
-/// map or anything else in the session changed while it was drawn.
-fn keeping_first_lock(mut wrote: Wrote, first: Option<FirstLock>, drawn: rustgis_map::Map) -> Wrote {
+/// map or anything else in the session changed while it was drawn. Missing-label notices are judged
+/// at `drawn_camera` and `drawn_height` (the export's own view), while `first.camera` guards the
+/// live session.
+fn keeping_first_lock(
+    mut wrote: Wrote,
+    first: Option<FirstLock>,
+    drawn: rustgis_map::Map,
+    drawn_camera: rustgis_map::Camera,
+    drawn_height: f64,
+) -> Wrote {
     if let Some(first) = first {
         let prev = wrote.then.take();
         wrote.then = Some(Box::new(move |s, answer| {
@@ -726,7 +735,7 @@ fn keeping_first_lock(mut wrote: Wrote, first: Option<FirstLock>, drawn: rustgis
                 && let Some(live) = s.project.maps.iter_mut().find(|m| m.instance_id() == first.map && m.camera == first.camera)
                 && live.adopt_label_lock(&drawn)
             {
-                let loading = super::labels::labels_still_loading(&drawn, &first.camera);
+                let loading = super::labels::labels_still_loading(&drawn, &drawn_camera, Some(drawn_height));
                 if !loading.is_empty() {
                     s.say(Note::loss(
                         LossCode::DroppedLockedLabel,
@@ -793,6 +802,7 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
         return Err("cog is for a GeoTIFF (.tif or .tiff) export".into());
     }
     let (mut map, view_size) = (s.map().detached(), s.view_size);
+    let export = export_view(map.camera, view_size, width, height, dpi);
     let first_lock = first_export_lock(s);
     let download = s.download_room()?;
     Ok(Box::new(move || {
@@ -816,7 +826,7 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
         // file written.
         let sized = if written.is_ok() { sized } else { Vec::new() };
         super::exports::drawn_with_notes(std::slice::from_ref(&map), sized, shadows, written, path)
-            .map(|wrote| keeping_first_lock(Wrote { download: held, ..wrote }, first_lock, map))
+            .map(|wrote| keeping_first_lock(Wrote { download: held, ..wrote }, first_lock, map, export.camera, export.height))
     }))
 }
 
@@ -919,7 +929,7 @@ fn geotiff_work(
             if let Some(note) = copyright_loss {
                 wrote.notes.insert(0, note);
             }
-            keeping_first_lock(Wrote { download: held, ..wrote }, first_lock, map)
+            keeping_first_lock(Wrote { download: held, ..wrote }, first_lock, map, view.camera, view.height)
         })
     }))
 }

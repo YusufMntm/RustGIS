@@ -1532,7 +1532,7 @@ fn paint_split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect,
     let took_lock = unlocked && m.label_lock.is_some();
     m.paper = saved_paper;
     if took_lock {
-        say_locked_loading_labels_for(&mut app.session, other, &view.camera);
+        say_locked_loading_labels_for(&mut app.session, other, &view.camera, Some(view.height));
     }
     say_locked_tile_labels_for(app, other, LockTilesFrame::Split(key.map(f64::to_bits)));
     if let (Some((_, bufs, labels)), Some(gr)) = (&app.map.split_gpu, &app.map.gpu_renderer) {
@@ -1683,7 +1683,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         shown: shown_layers(&app.session),
         map: app.session.map().instance_id(),
     };
-    lock_pressed_view(app, key);
+    lock_pressed_view(app, key, h);
     if !wants_lock(app.session.map()) {
         app.map.lock_owed = false;
     } else if app.map.lock_owed && !app.map.lock_deferred {
@@ -1940,7 +1940,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                         if app.map.lock_deferred {
                             owe_lock(app, ui.ctx());
                         } else if !(globe_view && k.draft) {
-                            take_lock(app, k, &done.map, &done.view.camera);
+                            take_lock(app, k, &done.map, &done.view.camera, Some(done.view.height));
                         }
                         // Over terrain the settled frame's mesh is finer than the drape's
                         // (#1523): the relief's outline would jump, so it fades in over it.
@@ -1953,7 +1953,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                             if app.map.lock_deferred {
                                 owe_lock(app, ui.ctx());
                             } else {
-                                take_lock(app, k, &done.map, &done.view.camera);
+                                take_lock(app, k, &done.map, &done.view.camera, Some(done.view.height));
                             }
                             // The GPU scene is now on screen: stop any drape worker started while
                             // trying the GPU off the UI thread.
@@ -2375,7 +2375,8 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         }
         if unlocked && app.session.map().label_lock.is_some() {
             let active = app.session.project.active_map;
-            say_locked_loading_labels_for(&mut app.session, active, &view.camera);
+            let height = if rendered_gpu { view.height } else { vh };
+            say_locked_loading_labels_for(&mut app.session, active, &view.camera, Some(height));
         }
         if app.map.lock_deferred {
             owe_lock(app, ui.ctx());
@@ -6901,7 +6902,7 @@ fn lock_waits_for_rows(app: &mut RustGisApp, ctx: &egui::Context, index: usize, 
         rustgis_engine::render::sync_view(map, view);
         let mut pending = false;
         let mut failed = false;
-        for (_, source) in rustgis_engine::cmd::labels::labelled_sources(map, &view.camera) {
+        for (_, source) in rustgis_engine::cmd::labels::labelled_sources(map, &view.camera, Some(view.height)) {
             pending |= source.is_pending();
             failed |= source.error.is_some() || source.has_failed_window();
         }
@@ -6920,7 +6921,7 @@ fn lock_waits_for_rows(app: &mut RustGisApp, ctx: &egui::Context, index: usize, 
 /// if navigation moves the camera before the next paint (#5115). Only while nothing but Lock
 /// changed since it was drawn: one revision on, the same map, pressed camera, size, layers and
 /// rows taken in.
-fn lock_pressed_view(app: &mut RustGisApp, key: Key) {
+fn lock_pressed_view(app: &mut RustGisApp, key: Key, view_height: f64) {
     if !wants_lock(app.session.map()) {
         return;
     }
@@ -6943,7 +6944,7 @@ fn lock_pressed_view(app: &mut RustGisApp, key: Key) {
     map.label_lock = Some(candidate.keys);
     map.label_lock_line_anchors.clear();
     let active = app.session.project.active_map;
-    say_locked_loading_labels_for(&mut app.session, active, &pressed.camera);
+    say_locked_loading_labels_for(&mut app.session, active, &pressed.camera, Some(view_height));
 }
 
 /// Takes the label lock a worker's copy of the map (`drawn`, the frame keyed `key`, drawn at
@@ -6960,7 +6961,7 @@ fn lock_pressed_view(app: &mut RustGisApp, key: Key) {
 /// to be read again after a failed read, aren't waited for: features they bring have no label
 /// while the lock holds, and a notice says so. The tile labels a lock hides are named by
 /// [`say_locked_tile_labels`].
-fn take_lock(app: &mut RustGisApp, key: Key, drawn: &rustgis_engine::map::Map, camera: &Camera) {
+fn take_lock(app: &mut RustGisApp, key: Key, drawn: &rustgis_engine::map::Map, camera: &Camera, view_height: Option<f64>) {
     // The cheap checks first: `shown_layers` hashes every layer.
     if !app.session.map().takes_label_lock_from(drawn) {
         return;
@@ -6971,21 +6972,26 @@ fn take_lock(app: &mut RustGisApp, key: Key, drawn: &rustgis_engine::map::Map, c
     if !app.session.map_mut().adopt_label_lock(drawn) {
         return;
     }
-    say_locked_loading_labels(&mut app.session, drawn, camera);
+    say_locked_loading_labels(&mut app.session, drawn, camera, view_height);
     // The tile labels it hides are named once the frame is painted (`say_locked_tile_labels`).
 }
 
 /// Reports `LossCode::DroppedLockedLabel` when a frame takes a label lock while any labelled
 /// layer drawn at `camera`'s scale lacks rows: on their way, a failed read or left out of a sample
 /// (#4607, #5115).
-fn say_locked_loading_labels(session: &mut rustgis_engine::Session, drawn: &rustgis_engine::map::Map, camera: &Camera) {
-    say_locked_loading(session, &rustgis_engine::cmd::labels::labels_still_loading(drawn, camera));
+fn say_locked_loading_labels(
+    session: &mut rustgis_engine::Session,
+    drawn: &rustgis_engine::map::Map,
+    camera: &Camera,
+    view_height: Option<f64>,
+) {
+    say_locked_loading(session, &rustgis_engine::cmd::labels::labels_still_loading(drawn, camera, view_height));
 }
 
 /// [`say_locked_loading_labels`] for a live map in `session.project.maps`.
-fn say_locked_loading_labels_for(session: &mut rustgis_engine::Session, map_index: usize, camera: &Camera) {
+fn say_locked_loading_labels_for(session: &mut rustgis_engine::Session, map_index: usize, camera: &Camera, view_height: Option<f64>) {
     let Some(map) = session.project.maps.get(map_index) else { return };
-    let loading = rustgis_engine::cmd::labels::labels_still_loading(map, camera);
+    let loading = rustgis_engine::cmd::labels::labels_still_loading(map, camera, view_height);
     say_locked_loading(session, &loading);
 }
 
@@ -11890,8 +11896,28 @@ mod tests {
         let source = layer.source.as_mut().expect("streamed");
         source.error = Some("the server went away".into());
         let map = app.session.map();
-        assert_eq!(rustgis_engine::cmd::labels::labels_still_loading(map, &drawn), ["Sites"]);
-        assert_eq!(rustgis_engine::cmd::labels::labels_still_loading(map, &zoomed_out), Vec::<String>::new(), "not drawn at that scale");
+        assert_eq!(rustgis_engine::cmd::labels::labels_still_loading(map, &drawn, Some(200.0)), ["Sites"]);
+        assert_eq!(
+            rustgis_engine::cmd::labels::labels_still_loading(map, &zoomed_out, Some(200.0)),
+            Vec::<String>::new(),
+            "not drawn at that scale"
+        );
+        // Label class outside its scale or viewing-distance range: none.
+        app.session.map_mut().layer_mut(id).expect("Sites").labels.default.min_scale = Some(scale * 0.5);
+        assert_eq!(
+            rustgis_engine::cmd::labels::labels_still_loading(app.session.map(), &drawn, Some(200.0)),
+            Vec::<String>::new(),
+            "label class outside scale range"
+        );
+        app.session.map_mut().layer_mut(id).expect("Sites").labels.default.min_scale = None;
+        let dist = rustgis_engine::render::viewing_distance(app.session.map().ground_res_at(&drawn), 200.0);
+        app.session.map_mut().layer_mut(id).expect("Sites").labels.default.farthest = Some(dist * 0.5);
+        assert_eq!(
+            rustgis_engine::cmd::labels::labels_still_loading(app.session.map(), &drawn, Some(200.0)),
+            Vec::<String>::new(),
+            "label class outside viewing distance"
+        );
+        app.session.map_mut().layer_mut(id).expect("Sites").labels.default.farthest = None;
         // Nothing loading or failed: none.
         let set_error = |app: &mut RustGisApp, error: Option<&str>| {
             let layer = app.session.map_mut().layer_mut(id).expect("Sites");
@@ -11899,13 +11925,13 @@ mod tests {
         };
         set_error(&mut app, None);
         for camera in [drawn, zoomed_out] {
-            assert_eq!(rustgis_engine::cmd::labels::labels_still_loading(app.session.map(), &camera), Vec::<String>::new());
+            assert_eq!(rustgis_engine::cmd::labels::labels_still_loading(app.session.map(), &camera, Some(200.0)), Vec::<String>::new());
         }
         // Without labels: none.
         set_error(&mut app, Some("the server went away"));
         app.run("labels.enable", json!({"layer": "Sites", "on": false})).expect("labels off");
         for camera in [drawn, zoomed_out] {
-            assert_eq!(rustgis_engine::cmd::labels::labels_still_loading(app.session.map(), &camera), Vec::<String>::new());
+            assert_eq!(rustgis_engine::cmd::labels::labels_still_loading(app.session.map(), &camera, Some(200.0)), Vec::<String>::new());
         }
     }
 
