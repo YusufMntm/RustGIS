@@ -237,6 +237,7 @@ fn headless_first_export_lock_names_incomplete_streamed_layers() {
             indexed: false,
             notes: Default::default(),
             zm_dropped: false,
+            crs_block: None,
         };
         SourceLayer::from_path("sites.gpkg", None, Box::new(MockSource { info, rows: ds.features.to_vec(), mode }))
     };
@@ -322,6 +323,64 @@ fn headless_first_export_lock_names_incomplete_streamed_layers() {
         assert!(s.map().label_lock.is_some(), "{file}: lock kept");
         let said = dropped_notices(&s, mark);
         assert!(said.is_empty(), "{file}: clean export must emit no DroppedLockedLabel notice: {said:?}");
+    }
+
+    // Printing a map PDF from a detached copy still forwards streamed read-loss notes to the
+    // session and leaves the live map's label lock alone.
+    {
+        struct NotedSource {
+            info: SourceInfo,
+            rows: Vec<rustgis_data::Feature>,
+        }
+        impl FeatureSource for NotedSource {
+            fn info(&self) -> &SourceInfo {
+                &self.info
+            }
+            fn walks_views(&self) -> bool {
+                true
+            }
+            fn read(&self, _req: &Request) -> rustgis_data::Result<Batch> {
+                let mut notes = rustgis_data::loss::Notes::default();
+                notes.push(rustgis_data::loss::Note::loss(LossCode::DroppedGeometry, "1 invalid feature skipped"));
+                Ok(Batch {
+                    matched: self.rows.len() as u64,
+                    features: self.rows.clone(),
+                    complete: true,
+                    skipped: 1,
+                    unread_dates: Vec::new(),
+                    rounded_dates: Vec::new(),
+                    null_text: Vec::new(),
+                    notes,
+                    not_utf8: Vec::new(),
+                    every_row: None,
+                })
+            }
+        }
+        let mut ds = Dataset::new("Sites", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds.push(Some(Geometry::Point(Coord::new(-10.0, 0.0))), vec![Attr::Text("Alpha".into())]);
+        let info = SourceInfo {
+            name: "Sites".into(),
+            geometry_type: GeometryType::Point,
+            fields: ds.fields.clone(),
+            crs: "EPSG:4326".into(),
+            extent: Extent::new(-30.0, -10.0, 30.0, 10.0),
+            count: Some(1),
+            format: "Mock",
+            indexed: false,
+            notes: Default::default(),
+            zm_dropped: false,
+            crs_block: None,
+        };
+        let src = SourceLayer::from_path("sites.gpkg", None, Box::new(NotedSource { info, rows: ds.features.to_vec() }));
+        let mut s = make_session(src);
+        let mark = s.notice_mark();
+        let pdf = crate::cmd::share::map_pdf(&mut s, 96.0).unwrap();
+        assert!(!pdf.is_empty());
+        assert!(s.map().label_lock.is_none(), "map_pdf must leave label_lock alone");
+        let forwarded: Vec<_> =
+            s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedGeometry)).map(|n| n.text.clone()).collect();
+        assert_eq!(forwarded.len(), 1, "expected forwarded read-loss note: {forwarded:?}");
+        assert!(forwarded[0].contains("Sites"), "forwarded note names layer: {forwarded:?}");
     }
 
     let _ = std::fs::remove_dir_all(&dir);

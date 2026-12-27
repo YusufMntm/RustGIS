@@ -696,7 +696,30 @@ fn map_pdf_inner(s: &mut Session, dpi: f64, out: super::exports::Output<'_>) -> 
     } else {
         rustgis_render::pdf::Page::drawing(drawing, w, h)
     };
-    out.held_to(|limit| rustgis_render::pdf::write_within(&[page], &s.map().name, limit))
+    let pdf = out.held_to(|limit| rustgis_render::pdf::write_within(&[page], &s.map().name, limit))?;
+    forward_detached_read_notes(s, &mut map);
+    Ok(pdf)
+}
+
+/// Forwards read-loss notes recorded on a detached map's streamed sources to `s`, and marks them
+/// said on the matching live source so the UI doesn't report them twice.
+fn forward_detached_read_notes(s: &mut Session, map: &mut rustgis_map::Map) {
+    for layer in &mut map.layers {
+        let instance = layer.instance_id();
+        let Some(copied) = layer.source.as_mut().filter(|src| !src.read_notes().is_empty()) else {
+            continue;
+        };
+        let notes = copied.take_read_notes();
+        let live = s.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()).find(|l| l.instance_id() == instance);
+        if let Some(src) = live.and_then(|l| l.source.as_mut())
+            && src.same_opening(copied)
+        {
+            src.read_notes_said(&notes);
+        }
+        for note in notes {
+            s.say(note.prefixed(&layer.name));
+        }
+    }
 }
 
 /// The live map as an export that may keep its label lock found it.
