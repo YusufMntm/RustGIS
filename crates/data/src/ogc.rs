@@ -1796,7 +1796,7 @@ fn wfs(url: &str, root: &Node) -> Service {
         return service;
     };
     // Keep a non-empty `sortBy` the user put in the service address unless GetFeature already sets one.
-    let sort_by = wfs_sort_param(url).filter(|_| query_value(&get, "sortby").is_none());
+    let sort_by = wfs_sort_param(url).filter(|_| query_value(&get, "sortby").is_none() && wfs_sort_param(&get).is_none());
     let Some(list) = child(root, "FeatureTypeList") else { return service };
     let per_layer = get.len() + json.len() + sort_by.map_or(0, |s| s.len() + 1);
     let limit = read_limit(per_layer);
@@ -3826,6 +3826,7 @@ pub fn max_decoded_bytes() -> usize {
 }
 
 /// A non-empty `sortBy=...` query parameter in `url`, in any case.
+/// Splits on both `&` and `;` so semicolon-delimited options never ride along with `sortBy`.
 fn wfs_sort_param(url: &str) -> Option<&str> {
     crate::login_address::inner(url)
         .split('#')
@@ -3833,14 +3834,14 @@ fn wfs_sort_param(url: &str) -> Option<&str> {
         .and_then(|u| u.split_once('?'))
         .map(|(_, q)| q)
         .unwrap_or_default()
-        .split('&')
+        .split(['&', ';'])
         .find(|kv| kv.split_once('=').is_some_and(|(k, v)| k.eq_ignore_ascii_case("sortby") && !v.trim().is_empty()))
 }
 
 /// Appends `sort_by` (`sortBy=…`) when `url` does not already set `SORTBY`.
 fn with_wfs_sort(url: String, sort_by: Option<&str>) -> String {
     match sort_by {
-        Some(s) if query_value(&url, "sortby").is_none() => with_query(&url, s),
+        Some(s) if query_value(&url, "sortby").is_none() && wfs_sort_param(&url).is_none() => with_query(&url, s),
         _ => url,
     }
 }
@@ -3923,11 +3924,11 @@ fn wfs_sort_refused(answer: &Result<Vec<u8>, String>, sort_by: &str) -> bool {
             if bytes.len() > DESCRIPTION_MAX {
                 return false;
             }
-            let Ok(text) = std::str::from_utf8(bytes) else { return false };
-            let text = text.trim_start_matches('\u{feff}').trim_start();
-            if !text.starts_with('<') {
+            let trimmed = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes).trim_ascii_start();
+            if !trimmed.starts_with(b"<") {
                 return false;
             }
+            let Ok(text) = std::str::from_utf8(trimmed) else { return false };
             let Ok(doc) = xml(text, 1024) else { return false };
             let root = doc.root_element();
             if !is_exception(local(&root)) {
@@ -4071,15 +4072,7 @@ fn with_first_note(notes: crate::loss::Notes, wrap: impl FnOnce(Option<crate::lo
 
 /// Replaces one query value in any case, preserving opaque settings, login bindings and fragments.
 pub(crate) fn with_query_value(query: &str, key: &str, value: &str) -> String {
-    if let Ok(Some(bound)) = crate::login_address::parse(query) {
-        return crate::login_address::inherit(query, &with_query_value(bound.url, key, value));
-    }
-    let (url, fragment) = query.split_once('#').map_or((query, None), |(u, f)| (u, Some(f)));
-    let (base, q) = url.split_once('?').unwrap_or((url, ""));
-    let kept: Vec<&str> =
-        q.split('&').filter(|kv| !kv.is_empty() && !kv.split('=').next().is_some_and(|k| k.eq_ignore_ascii_case(key))).collect();
-    let asked = with_query(&with_query(base, &kept.join("&")), &format!("{key}={}", encode(value)));
-    if let Some(f) = fragment { format!("{asked}#{f}") } else { asked }
+    with_query(&without_query_param(query, key), &format!("{key}={}", encode(value)))
 }
 
 /// An ArcGIS feature query with its SQL where clause replaced as one encoded value. Other
@@ -4612,67 +4605,11 @@ pub struct Pages {
     /// Notice carried when the server refused the service address's `sortBy` for this layer and
     /// the read continued without it.
     sort_dropped: Option<String>,
-    /// Rows already collected in the address's `sortBy` order when a later request is refused for
-    /// that sort, kept until the unsorted replacement holds at least as many rows.
-    sort_fallback: Option<SortFallback>,
     /// Whether an ArcGIS layer read in GeoJSON would lack measures it has ([`measures_left_out`]).
     measures: bool,
     /// How an ArcGIS layer's description says it is drawn (its `drawingInfo`, an object), or what
     /// says why it couldn't be read, until taken ([`Pages::take_drawing_info`]).
     drawing_info: Option<Result<serde_json::Value, String>>,
-}
-
-/// Collected rows kept aside when a WFS address's `sortBy` is refused part way through a read.
-#[derive(Debug)]
-struct SortFallback {
-    url: String,
-    doc: serde_json::Value,
-    features: Vec<Box<RawValue>>,
-    decoded: Option<(crate::Dataset, crate::ReadReport, crate::esripbf::Losses)>,
-    placed_as: Option<PlacedAs>,
-    duplicates: usize,
-    matched: Option<u64>,
-}
-
-impl SortFallback {
-    fn count(&self) -> usize {
-        self.features.len() + self.decoded.as_ref().map_or(0, |(ds, ..)| ds.features.len())
-    }
-
-    fn into_step(self, detail: String) -> Step {
-        let count = self.count();
-        let prefix = match self.matched {
-            Some(matched) => format!("{count} of {matched} WFS features read: "),
-            None => format!("{count} WFS features read: "),
-        };
-        let note = crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedFeature,
-            format!(
-                "{prefix}the address's sortBy was refused part way and the unsorted read couldn't be completed{detail}; the rows read before the refusal are kept"
-            ),
-        );
-        Pages {
-            url: self.url,
-            doc: self.doc,
-            features: self.features,
-            max: usize::MAX,
-            seen: std::collections::HashSet::new(),
-            next: String::new(),
-            from: String::new(),
-            phase: Phase::WfsHits { received: 0, duplicates: self.duplicates, ids: None },
-            decoded: self.decoded,
-            placed_as: self.placed_as,
-            decoded_bytes: 0,
-            decoded_budget: 0,
-            pbf_failed: None,
-            paging_failed: None,
-            sort_dropped: None,
-            sort_fallback: None,
-            measures: false,
-            drawing_info: None,
-        }
-        .finish(Some(note))
-    }
 }
 
 /// What the answer being fetched is.
@@ -4890,7 +4827,6 @@ fn start(url: &str, max: usize, pbf: bool) -> Step {
         pbf_failed: None,
         paging_failed: None,
         sort_dropped: None,
-        sort_fallback: None,
         measures: false,
         // A query asking for a window of its own skips the description that says how it is drawn.
         drawing_info: (arcgis && !paged).then(|| Err(WINDOW_DRAWING.to_string())),
@@ -4966,7 +4902,6 @@ fn read_first(url: &str, first: Vec<u8>, max: usize, paging: Option<ArcgisPaging
         pbf_failed: None,
         paging_failed: None,
         sort_dropped: None,
-        sort_fallback: None,
         measures: false,
         drawing_info: None,
     };
@@ -5047,7 +4982,6 @@ impl Pages {
     fn land_noted(mut self, answer: Result<Vec<u8>, String>) -> Step {
         let paging = self.paging_failed.take();
         let sort_dropped = self.sort_dropped.take();
-        let sort_fallback = self.sort_fallback.take();
         let step = match self.pbf_failed.take() {
             None => self.land_page(answer),
             Some(why) => match self.land_page(answer) {
@@ -5061,61 +4995,31 @@ impl Pages {
                 step => step,
             },
         };
-        let join_sort_dropped = |why: Option<String>, note: Option<crate::loss::Note>| match (why, note) {
-            (Some(why), Some(note)) => Some(note.map_text(|t| format!("{why}; {t}"))),
-            (Some(why), None) => Some(crate::loss::Note::plain(why)),
-            (None, note) => note,
-        };
-        // The same for the notes a joined answer ends with: put before the first of them.
-        let join_sort_dropped_notes = |why: Option<String>, notes: crate::loss::Notes| match why {
-            Some(why) => with_first_note(notes, |note| match note {
-                Some(note) => note.map_text(|t| format!("{why}; {t}")),
-                None => crate::loss::Note::plain(why),
-            }),
-            None => notes,
-        };
-        let is_incomplete = |note: &crate::loss::Note| note.loss.is_some() || note.text.contains("incomplete");
-        let step = match (step, sort_fallback) {
-            (Step::Fetch(mut pages), Some(fallback)) => {
-                if pages.read() < fallback.count() {
-                    pages.sort_fallback = Some(fallback);
-                }
-                if let Some(why) = sort_dropped {
+        let step = if let Some(why) = sort_dropped {
+            match step {
+                Step::Fetch(mut pages) => {
                     pages.sort_dropped.get_or_insert(why);
+                    Step::Fetch(pages)
                 }
-                Step::Fetch(pages)
+                Step::Done(bytes, notes) => Step::Done(
+                    bytes,
+                    with_first_note(notes, |note| match note {
+                        Some(note) => note.map_text(|t| format!("{why}; {t}")),
+                        None => crate::loss::Note::plain(why),
+                    }),
+                ),
+                Step::Decoded(ds, report, note) => Step::Decoded(
+                    ds,
+                    report,
+                    Some(match note {
+                        Some(note) => note.map_text(|t| format!("{why}; {t}")),
+                        None => crate::loss::Note::plain(why),
+                    }),
+                ),
+                Step::Failed(e) => Step::Failed(format!("{e} ({why})")),
             }
-            (Step::Failed(e), Some(fallback)) => fallback.into_step(page_error_detail(&e)),
-            (Step::Done(bytes, notes), Some(fallback)) => match split_page(&bytes).ok().flatten().map(|(_, features)| features.len()) {
-                None => fallback.into_step(" (page isn't a feature collection)".into()),
-                Some(n) if n < fallback.count() && notes.iter().any(is_incomplete) => {
-                    fallback.into_step(format!(" ({})", notes.texts().collect::<Vec<_>>().join("; ")))
-                }
-                Some(_) => Step::Done(bytes, join_sort_dropped_notes(sort_dropped, notes)),
-            },
-            (Step::Decoded(ds, report, note), Some(fallback)) => {
-                if ds.features.len() < fallback.count() && note.as_ref().is_some_and(is_incomplete) {
-                    let detail = note.map_or_else(String::new, |n| format!(" ({})", n.text));
-                    fallback.into_step(detail)
-                } else {
-                    Step::Decoded(ds, report, join_sort_dropped(sort_dropped, note))
-                }
-            }
-            (step, None) => {
-                if let Some(why) = sort_dropped {
-                    match step {
-                        Step::Fetch(mut pages) => {
-                            pages.sort_dropped.get_or_insert(why);
-                            Step::Fetch(pages)
-                        }
-                        Step::Done(bytes, notes) => Step::Done(bytes, join_sort_dropped_notes(Some(why), notes)),
-                        Step::Decoded(ds, report, note) => Step::Decoded(ds, report, join_sort_dropped(Some(why), note)),
-                        Step::Failed(e) => Step::Failed(format!("{e} ({why})")),
-                    }
-                } else {
-                    step
-                }
-            }
+        } else {
+            step
         };
         let Some(why) = paging else { return step };
         // Preserve any loss code from the fallback read's terminal outcome, while keeping a
@@ -5151,29 +5055,24 @@ impl Pages {
     /// Applies one answer, retrying only failures a smaller query can plausibly fix.
     fn land_page(mut self, answer: Result<Vec<u8>, String>) -> Step {
         // When the server refuses a WFS request carrying the address's `sortBy` (e.g., this
-        // feature type lacks the property), drop that sort and start over cleanly without mixing
-        // rows from different orders, noting once that the address's sort wasn't applied.
+        // feature type lacks the property), drop that sort before any rows are held and start
+        // over cleanly, noting once that the address's sort wasn't applied. Once rows are
+        // already held, keep them and stop with a loss notice rather than holding a second copy.
         if is_get_feature(&self.url)
             && let Some(sort_by) = query_value(&self.url, "SORTBY")
             && query_value(&self.next, "SORTBY").is_some()
             && wfs_sort_refused(&answer, sort_by)
         {
-            if self.read() > 0 {
-                let (duplicates, matched) = match &self.phase {
-                    Phase::WfsOffsets { duplicates, matched, .. } => (*duplicates, Some(*matched)),
-                    Phase::Linked { duplicates, total, .. } => (*duplicates, *total),
-                    Phase::WfsHits { duplicates, .. } => (*duplicates, None),
-                    _ => (0, None),
+            let read = self.read();
+            if read > 0 {
+                let detail = match &answer {
+                    Err(e) => page_error_detail(e),
+                    Ok(_) => " (service exception)".to_string(),
                 };
-                self.sort_fallback = Some(SortFallback {
-                    url: self.url.clone(),
-                    doc: std::mem::take(&mut self.doc),
-                    features: std::mem::take(&mut self.features),
-                    decoded: self.decoded.take(),
-                    placed_as: self.placed_as.take(),
-                    duplicates,
-                    matched,
-                });
+                return self.stop(crate::loss::Note::loss(
+                    crate::loss::LossCode::DroppedFeature,
+                    format!("the address's sortBy was refused after feature {read}{detail}; the rest aren't read"),
+                ));
             }
             self.url = without_query_param(&self.url, "SORTBY");
             self.seen.clear();
@@ -5210,6 +5109,11 @@ impl Pages {
                 }
             };
             if matched == self.features.len() as u64 {
+                if dup_count > 0 && self.features.iter().any(|f| feature_id(f).is_none()) {
+                    return self.stop(crate::loss::Note::plain(
+                        "possible overlap in rows without ids; all returned rows are kept and the read may be incomplete",
+                    ));
+                }
                 return self.finish(None);
             }
             if matched < self.features.len() as u64 {
@@ -5604,6 +5508,22 @@ impl Pages {
                 unidentified.extend(hashes);
                 *duplicates = duplicates.saturating_add(returned.saturating_sub(more.len()));
                 if more.is_empty() {
+                    if (self.features.len() as u64) < *matched
+                        && *duplicates > 0
+                        && self.features.len() < self.max
+                        && query_value(&self.url, "SORTBY").is_none()
+                        && matches!(order, WfsOrder::FirstOffset | WfsOrder::Original)
+                    {
+                        if let Some(next) = wfs_schema_url(&self.url) {
+                            *order = WfsOrder::OverlapDescribe;
+                            self.from = std::mem::replace(&mut self.next, next);
+                            return self.advance();
+                        }
+                        return self.stop(crate::loss::Note::loss(
+                            crate::loss::LossCode::DroppedFeature,
+                            "the WFS pages overlap; a second ordered read couldn't be made (the address names no single feature type); the rest aren't read",
+                        ));
+                    }
                     return self.stop(crate::loss::Note::loss(
                         crate::loss::LossCode::DroppedFeature,
                         "the WFS repeated an earlier page instead of advancing; the rest aren't read",
@@ -5694,11 +5614,10 @@ impl Pages {
                 let next = next_page(&self.next, &page).map(|n| carry_wfs_sort(&self.url, n));
                 if next.is_some() {
                     if *empty_streak >= MAX_EMPTY_LINKED_PAGES {
+                        let what = if ids.is_some() { "pages in a row without a new feature" } else { "empty pages in a row" };
                         linked_stop = Some(crate::loss::Note::loss(
                             crate::loss::LossCode::DroppedFeature,
-                            format!(
-                                "the server sent {MAX_EMPTY_LINKED_PAGES} pages in a row without a new feature while still giving a next link; the rest aren't read"
-                            ),
+                            format!("the server sent {MAX_EMPTY_LINKED_PAGES} {what} while still giving a next link; the rest aren't read"),
                         ));
                     } else if *pages >= MAX_LINKED_PAGES {
                         linked_stop = Some(crate::loss::Note::loss(
@@ -9144,8 +9063,8 @@ mod tests {
         for (last, expected_calls) in [
             (Err("timeout".into()), 2),
             (Ok(br#"{"features":[]}"#.to_vec()), 2),
-            (Ok(first.to_vec()), 2),
-            // Overlapping unsorted page short of matched triggers DescribeFeatureType for a second pass.
+            // Duplicate-only and partially overlapping unsorted pages short of matched trigger DescribeFeatureType.
+            (Ok(first.to_vec()), 3),
             (Ok(br#"{"features":[{"id":2},{"id":3}]}"#.to_vec()), 3),
         ] {
             let mut calls = 0;
@@ -9253,6 +9172,24 @@ mod tests {
         let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(doc["features"].as_array().unwrap().len(), 4);
         assert!(note.unwrap().contains("the first 4 of 5 WFS features are read"));
+
+        // Duplicate-only unsorted offset page ([1, 2] repeated at offset 2) triggers ordered recovery too.
+        let (bytes, note) = join_pages_note(url, first.to_vec(), 100, |next| {
+            match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "SORTBY")) {
+                (Some("DescribeFeatureType"), None, None) => Ok(schema.to_vec()),
+                (_, None, None) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
+                (_, Some("2"), None) => Ok(first.to_vec()),
+                (_, Some("0"), Some("label")) => Ok(br#"{"features":[{"id":"roads.1"},{"id":"roads.2"}]}"#.to_vec()),
+                (_, Some("2"), Some("label")) => Ok(br#"{"features":[{"id":"roads.3"},{"id":"roads.4"}]}"#.to_vec()),
+                _ => panic!("unexpected request: {next}"),
+            }
+        });
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["roads.1", "roads.2", "roads.3", "roads.4"]);
+        let note = note.unwrap();
+        assert_eq!(note.loss, None, "{note:?}");
+        assert_eq!(note.text, "2 repeated service-id rows ignored");
     }
 
     /// A failed or incomplete second pass keeps every first-pass row, reports the final count,
@@ -9560,6 +9497,18 @@ mod tests {
         let Offer::Features { url } = &svc.layers[0].offer else { panic!("{:?}", svc.layers[0].offer) };
         assert_eq!(count_sortby(url), 1, "{url}");
         assert_eq!(query_value(url, "SORTBY"), Some("id"));
+        // Semicolon-separated query options never ride along with `sortBy` onto advertised endpoints or links.
+        let other_origin = v20.replace("https://x.org/wfs?", "https://data.other.org/wfs?");
+        let svc = parse("https://x.org/wfs?sortBy=name;token=secret", other_origin.as_bytes()).unwrap();
+        let Offer::Features { url } = &svc.layers[0].offer else { panic!("{:?}", svc.layers[0].offer) };
+        assert_eq!(query_value(url, "SORTBY"), Some("name"), "{url}");
+        assert!(!url.contains("secret") && !url.contains("token"), "{url}");
+        let carried = carry_wfs_sort(
+            "https://x.org/wfs?sortBy=name;token=secret",
+            "https://data.other.org/wfs?SERVICE=WFS&REQUEST=GetFeature&STARTINDEX=2".to_string(),
+        );
+        assert_eq!(query_value(&carried, "SORTBY"), Some("name"), "{carried}");
+        assert!(!carried.contains("secret") && !carried.contains("token"), "{carried}");
     }
 
     /// Geometry properties are never chosen as a sort key for the overlap second pass.
@@ -9703,42 +9652,21 @@ mod tests {
         let [note] = &note[..] else { panic!("{note:?}") };
         assert_eq!(note.loss, None, "{note:?}");
         assert!(note.text.contains("sort") && note.text.contains("wasn't applied"), "{note:?}");
-
-        // Refusal after page 1 was taken starts over cleanly without mixing orders.
-        let (bytes, note) = super::join_pages(rivers_url, 100, |u| {
-            match (query_value(u, "RESULTTYPE"), query_value(u, "STARTINDEX"), query_value(u, "SORTBY")) {
-                (None, None, Some("road_id")) => Ok(br#"{"features":[{"id":"rivers.9"},{"id":"rivers.8"}]}"#.to_vec()),
-                (Some("hits"), _, Some("road_id")) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
-                (None, Some("2"), Some("road_id")) => Err("http status: 400".into()),
-                (None, None, None) => Ok(br#"{"features":[{"id":"rivers.1"},{"id":"rivers.2"}]}"#.to_vec()),
-                (Some("hits"), _, None) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
-                (None, Some("2"), None) => Ok(br#"{"features":[{"id":"rivers.3"},{"id":"rivers.4"}]}"#.to_vec()),
-                _ => panic!("unexpected request: {u}"),
-            }
-        })
-        .unwrap();
-        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
-        assert_eq!(ids, ["rivers.1", "rivers.2", "rivers.3", "rivers.4"]);
-        let [note] = &note[..] else { panic!("{note:?}") };
-        assert_eq!(note.loss, None, "{note:?}");
-        assert!(note.text.contains("sort") && note.text.contains("wasn't applied"), "{note:?}");
     }
 
-    /// When a WFS address's `sortBy` is refused after earlier sorted rows were collected, those
-    /// rows are kept as a fallback if the unsorted replacement fails or ends incomplete with fewer
-    /// rows, and dropped once the unsorted read catches up or completes cleanly.
+    /// When a WFS address's `sortBy` is refused after earlier sorted rows were collected, the
+    /// collected rows are kept and the read stops with a loss notice instead of restarting with a
+    /// second copy.
     #[test]
-    fn wfs_late_sortby_refusal_keeps_collected_rows_as_fallback() {
+    fn wfs_late_sortby_refusal_keeps_collected_rows_and_stops() {
         let url = "https://x.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads&COUNT=50000&sortBy=road_id";
 
-        // Page 1 ok, page 2 refuses the sort, unsorted first page fails -> page 1's rows and note.
+        // Page 1 ok, page 2 refuses the sort with HTTP 400 (with secret path) -> page 1's rows and loss notice.
         let (bytes, note) =
             super::join_pages(url, 100, |u| match (query_value(u, "RESULTTYPE"), query_value(u, "STARTINDEX"), query_value(u, "SORTBY")) {
                 (None, None, Some("road_id")) => Ok(br#"{"features":[{"id":"roads.9"},{"id":"roads.8"}]}"#.to_vec()),
                 (Some("hits"), _, Some("road_id")) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
-                (None, Some("2"), Some("road_id")) => Err("http status: 400".into()),
-                (None, None, None) => Err("http status: 500: https://x.org/secret-path?token=xyz".into()),
+                (None, Some("2"), Some("road_id")) => Err("http status: 400: https://x.org/secret-path?token=xyz".into()),
                 _ => panic!("unexpected request: {u}"),
             })
             .unwrap();
@@ -9749,24 +9677,24 @@ mod tests {
         assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedFeature), "{note:?}");
         assert!(
             note.text.contains("2 of 4 WFS features read")
-                && note.text.contains("sortBy was refused part way")
-                && note.text.contains("unsorted read couldn't be completed")
-                && note.text.contains("HTTP 500")
+                && note.text.contains("sortBy was refused after feature 2")
+                && note.text.contains("HTTP 400")
                 && !note.text.contains("secret-path")
                 && !note.text.contains("xyz"),
             "{note:?}"
         );
 
-        // Page 1 ok (2 rows), page 2 refuses sort, unsorted read ends incomplete with 1 row ->
-        // fallback's 2 rows are returned without mixing the two orders.
+        // Page 1 ok, page 2 refuses the sort with an XML exception -> page 1's rows and loss notice.
+        let exception = br#"<ows:ExceptionReport version="2.0.0" xmlns:ows="http://www.opengis.net/ows/1.1">
+            <ows:Exception exceptionCode="InvalidParameterValue" locator="sortBy">
+                <ows:ExceptionText>Illegal property name: road_id</ows:ExceptionText>
+            </ows:Exception>
+        </ows:ExceptionReport>"#;
         let (bytes, note) =
             super::join_pages(url, 100, |u| match (query_value(u, "RESULTTYPE"), query_value(u, "STARTINDEX"), query_value(u, "SORTBY")) {
                 (None, None, Some("road_id")) => Ok(br#"{"features":[{"id":"roads.9"},{"id":"roads.8"}]}"#.to_vec()),
                 (Some("hits"), _, Some("road_id")) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
-                (None, Some("2"), Some("road_id")) => Err("http status: 400".into()),
-                (None, None, None) => Ok(br#"{"features":[{"id":"roads.1"}]}"#.to_vec()),
-                (Some("hits"), _, None) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
-                (None, Some("1"), None) => Err("http status: 500".into()),
+                (None, Some("2"), Some("road_id")) => Ok(exception.to_vec()),
                 _ => panic!("unexpected request: {u}"),
             })
             .unwrap();
@@ -9775,29 +9703,10 @@ mod tests {
         assert_eq!(ids, ["roads.9", "roads.8"]);
         let [note] = &note[..] else { panic!("{note:?}") };
         assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedFeature), "{note:?}");
-        assert!(note.text.contains("sortBy was refused part way") && note.text.contains("unsorted read couldn't be completed"), "{note:?}");
-
-        // Page 1 ok, page 2 refuses sort, unsorted read completes -> unsorted rows, no incomplete note.
-        let (bytes, note) =
-            super::join_pages(url, 100, |u| match (query_value(u, "RESULTTYPE"), query_value(u, "STARTINDEX"), query_value(u, "SORTBY")) {
-                (None, None, Some("road_id")) => Ok(br#"{"features":[{"id":"roads.9"},{"id":"roads.8"}]}"#.to_vec()),
-                (Some("hits"), _, Some("road_id")) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
-                (None, Some("2"), Some("road_id")) => Err("http status: 400".into()),
-                (None, None, None) => Ok(br#"{"features":[{"id":"roads.1"},{"id":"roads.2"}]}"#.to_vec()),
-                (Some("hits"), _, None) => Ok(br#"<FeatureCollection numberMatched="4"/>"#.to_vec()),
-                (None, Some("2"), None) => Ok(br#"{"features":[{"id":"roads.3"},{"id":"roads.4"}]}"#.to_vec()),
-                _ => panic!("unexpected request: {u}"),
-            })
-            .unwrap();
-        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
-        assert_eq!(ids, ["roads.1", "roads.2", "roads.3", "roads.4"]);
-        let [note] = &note[..] else { panic!("{note:?}") };
-        assert_eq!(note.loss, None, "{note:?}");
         assert!(
-            note.text.contains("sortBy wasn't applied")
-                && !note.text.contains("couldn't be completed")
-                && !note.text.contains("incomplete"),
+            note.text.contains("2 of 4 WFS features read")
+                && note.text.contains("sortBy was refused after feature 2")
+                && note.text.contains("service exception"),
             "{note:?}"
         );
 
@@ -9855,6 +9764,22 @@ mod tests {
             }
         });
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["features"].as_array().unwrap().len(), 4);
+        let note = note.unwrap();
+        assert_eq!(note.loss, None, "{note:?}");
+        assert!(
+            note.text.contains("possible overlap in rows without ids") && note.text.contains("1 repeated service-id rows ignored"),
+            "{note:?}"
+        );
+
+        // Hits path where deduplicated count already matches total while id-less rows are held:
+        // still reports possible id-less overlap and keeps all returned rows.
+        let first_exact_with_dup_and_idless =
+            br#"{"features":[{"id":"roads.1"},{"id":"roads.1"},{"id":"roads.2"},{"properties":{"label":"a"}}]}"#;
+        let (bytes, note) = join_pages_note(url, first_exact_with_dup_and_idless.to_vec(), 100, |next| {
+            assert_eq!(query_value(next, "RESULTTYPE"), Some("hits"), "unexpected request: {next}");
+            Ok(br#"<FeatureCollection numberMatched="3"/>"#.to_vec())
+        });
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["features"].as_array().unwrap().len(), 3);
         let note = note.unwrap();
         assert_eq!(note.loss, None, "{note:?}");
         assert!(
@@ -10539,7 +10464,6 @@ mod tests {
             pbf_failed: None,
             paging_failed: None,
             sort_dropped: None,
-            sort_fallback: None,
             measures: false,
             drawing_info: None,
         };
@@ -12987,10 +12911,7 @@ mod tests {
             Ok(empty(calls + 1))
         });
         assert!(calls <= MAX_EMPTY_LINKED_PAGES, "expected cutoff after consecutive empty pages, got {calls} fetches");
-        assert!(
-            note.is_some_and(|n| n.contains("pages in a row without a new feature")),
-            "missing stop notice for pages without a new feature"
-        );
+        assert!(note.is_some_and(|n| n.contains("empty pages")), "missing empty-page stop notice");
     }
 
     /// Linked pages carrying only already-seen service ids count towards `MAX_EMPTY_LINKED_PAGES`
