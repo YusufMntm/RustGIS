@@ -358,6 +358,9 @@ fn select_all(s: &mut Session, p: &Value) -> CmdResult {
                 let count = rows.len() as u64;
                 (rows, count)
             } else {
+                // Unfiltered: every row is drawn, so no expression is evaluated; the only work is
+                // building the selection vector that is immediately stored on the layer (#5847).
+                // Filtered layers run on the background worker via `select_all_ahead`.
                 let n = l.dataset.features.len();
                 ((0..n).collect(), n as u64)
             }
@@ -423,8 +426,8 @@ fn select_switch(s: &mut Session, p: &Value) -> CmdResult {
         None => {
             let l = s.map().layer(id).ok_or("no layer")?;
             let scale = s.scale();
-            let selected = l.selection_mask();
             if l.has_drawn_filter(scale) {
+                let selected = l.selection_mask();
                 let mut drawn = 0u64;
                 let mut rows = Vec::new();
                 for (r, shown) in l.drawn_rows_checked(scale).map_err(|e| e.to_string())?.into_iter().enumerate() {
@@ -437,6 +440,10 @@ fn select_switch(s: &mut Session, p: &Value) -> CmdResult {
                 }
                 (rows, drawn)
             } else {
+                // Unfiltered: every row is drawn, so no expression is evaluated; building the
+                // complement vector stays inline on the window thread (#5847), while filtered
+                // layers run on the background worker via `select_switch_ahead`.
+                let selected = l.selection_mask();
                 let n = l.dataset.features.len();
                 let rows: Vec<usize> = (0..n).filter(|r| selected.get(*r) != Some(&true)).collect();
                 (rows, n as u64)
@@ -491,11 +498,68 @@ fn by_attributes_eval(layer: &rustgis_map::Layer, scale: f64, existing: &[usize]
         Mode::New => rows,
         Mode::Add => {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            let mut sel: Vec<usize> = existing.iter().copied().filter(|r| *r < n).collect();
-            sel.extend(rows);
-            sel.sort_unstable();
-            sel.dedup();
-            sel
+            let mut sorted = true;
+            for (i, pair) in existing.windows(2).enumerate() {
+                look_every(i)?;
+                if let [a, b] = pair
+                    && a > b
+                {
+                    sorted = false;
+                    break;
+                }
+            }
+            if sorted {
+                // Both `existing` and `rows` are sorted ascending: merge in one linear pass with
+                // periodic Cancel checks and no sort on the full union.
+                let mut sel = Vec::with_capacity(existing.len().saturating_add(rows.len()));
+                let (mut i, mut j, mut steps) = (0usize, 0usize, 0usize);
+                while let (Some(&a), Some(&b)) = (existing.get(i), rows.get(j)) {
+                    look_every(steps)?;
+                    steps += 1;
+                    let next = if a <= b {
+                        i += 1;
+                        a
+                    } else {
+                        j += 1;
+                        b
+                    };
+                    if next < n && sel.last() != Some(&next) {
+                        sel.push(next);
+                    }
+                }
+                while let Some(&a) = existing.get(i) {
+                    look_every(steps)?;
+                    steps += 1;
+                    i += 1;
+                    if a < n && sel.last() != Some(&a) {
+                        sel.push(a);
+                    }
+                }
+                while let Some(&b) = rows.get(j) {
+                    look_every(steps)?;
+                    steps += 1;
+                    j += 1;
+                    if b < n && sel.last() != Some(&b) {
+                        sel.push(b);
+                    }
+                }
+                sel
+            } else {
+                let mut sel = Vec::with_capacity(existing.len().saturating_add(rows.len()));
+                for (i, &r) in existing.iter().enumerate() {
+                    look_every(i)?;
+                    if r < n {
+                        sel.push(r);
+                    }
+                }
+                for (i, r) in rows.into_iter().enumerate() {
+                    look_every(i)?;
+                    sel.push(r);
+                }
+                sel.sort_unstable();
+                sel.dedup();
+                sel
+            }
         }
         Mode::Remove | Mode::Subset => {
             let keep = m == Mode::Subset;
@@ -749,6 +813,34 @@ impl SelectLayer {
     }
 
     fn same(&self, other: &Self) -> bool {
+        self.matches_snapshot(LayerSnapshot {
+            id: other.id,
+            instance: other.instance,
+            name: &other.name,
+            data: &other.data,
+            drawn: &other.drawn,
+            query: &other.query,
+            time: other.time.as_ref().map(|(f, w)| (f.as_str(), *w)),
+            selection: other.selection.as_deref(),
+            filters_same: self.filters == other.filters,
+        })
+    }
+
+    fn matches(&self, l: &rustgis_map::Layer, scale: f64) -> bool {
+        self.matches_snapshot(LayerSnapshot {
+            id: l.id,
+            instance: l.instance_id(),
+            name: &l.name,
+            data: &l.dataset,
+            drawn: l,
+            query: &l.definition_query,
+            time: l.time.as_ref().map(|t| (t.field.as_str(), t.window)),
+            selection: self.selection.is_some().then_some(l.selection.as_slice()),
+            filters_same: self.filters.iter().eq(l.display_filters.iter().filter(|f| f.applies(scale))),
+        })
+    }
+
+    fn matches_snapshot(&self, other: LayerSnapshot<'_>) -> bool {
         self.id == other.id
             && self.instance == other.instance
             && self.name == other.name
@@ -759,28 +851,24 @@ impl SelectLayer {
             && self.data.geometry_type == other.data.geometry_type
             && self.data.windowed == other.data.windowed
             && self.data.polygon_on_left == other.data.polygon_on_left
-            && self.query == other.query
-            && self.filters == other.filters
-            && same_time(&self.time, other.time.as_ref().map(|(f, w)| (f.as_str(), *w)))
-            && self.selection == other.selection
+            && self.drawn.same_drawn_source(other.drawn)
+            && self.query == *other.query
+            && other.filters_same
+            && same_time(&self.time, other.time)
+            && self.selection.as_deref() == other.selection
     }
+}
 
-    fn matches(&self, l: &rustgis_map::Layer, scale: f64) -> bool {
-        self.id == l.id
-            && self.instance == l.instance_id()
-            && self.name == l.name
-            && self.data.features.shares(&l.dataset.features)
-            && self.data.fields == l.dataset.fields
-            && self.data.crs == l.dataset.crs
-            && self.data.held_in == l.dataset.held_in
-            && self.data.geometry_type == l.dataset.geometry_type
-            && self.data.windowed == l.dataset.windowed
-            && self.data.polygon_on_left == l.dataset.polygon_on_left
-            && self.query == l.definition_query
-            && self.filters.iter().eq(l.display_filters.iter().filter(|f| f.applies(scale)))
-            && same_time(&self.time, l.time.as_ref().map(|t| (t.field.as_str(), t.window)))
-            && self.selection.as_deref().is_none_or(|sel| sel == l.selection.as_slice())
-    }
+struct LayerSnapshot<'a> {
+    id: u32,
+    instance: u64,
+    name: &'a str,
+    data: &'a rustgis_data::Dataset,
+    drawn: &'a rustgis_map::Layer,
+    query: &'a Option<String>,
+    time: Option<(&'a str, Option<(f64, f64)>)>,
+    selection: Option<&'a [usize]>,
+    filters_same: bool,
 }
 
 fn same_time(a: &Option<(String, Option<(f64, f64)>)>, b: Option<(&str, Option<(f64, f64)>)>) -> bool {

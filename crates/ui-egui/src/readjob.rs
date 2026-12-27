@@ -3168,6 +3168,8 @@ mod tests {
                     json!({"layer": dem_id, "points": [[0.5, 0.5], [1.5, 1.5]]})
                 }
                 "raster.spectral" => json!({"layer": dem_id}),
+                "select.all" | "select.switch" => json!({"layer": 1}),
+                "select.byAttributes" => json!({"layer": 1, "where": "site = 1"}),
                 "style.apply" => json!({"layer": polygon_id, "name": "Areas"}),
                 _ => json!({}),
             };

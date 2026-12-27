@@ -3019,6 +3019,23 @@ impl Layer {
             || self.display_filters.iter().any(|f| f.applies(scale))
     }
 
+    /// Whether `self` and `other` have the same streamed-source state that [`Self::drawn_rows`]
+    /// consults: chunk-source presence, exact query pushdown, active window and row order.
+    pub fn same_drawn_source(&self, other: &Self) -> bool {
+        let state = |l: &Layer| {
+            let query = l.definition_query.as_deref().filter(|q| !q.trim().is_empty());
+            l.source.as_ref().map(|s| {
+                (
+                    s.chunk_source().is_some(),
+                    query.is_some_and(|text| s.read_exactly(&l.dataset.features, text, &l.dataset.fields)),
+                    s.window().is_some(),
+                    s.row_order.is_some(),
+                )
+            })
+        };
+        state(self) == state(other)
+    }
+
     /// Rows drawn at a scale denominator: those passing the definition query, the time slider's
     /// window and every display filter that applies at that scale (a filter that no longer reads
     /// is skipped).
