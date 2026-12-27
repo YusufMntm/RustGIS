@@ -108,6 +108,16 @@ impl Values {
 }
 
 impl Zm {
+    /// Whether `now`, what the same row has instead, lacks a height or measure this has, or has
+    /// another number for that vertex.
+    pub(crate) fn lost_in(&self, now: Option<&Zm>) -> bool {
+        let lost = |had: Option<&[f64]>, now: Option<&[f64]>| {
+            let now = now.unwrap_or_default();
+            had.is_some_and(|had| had.iter().enumerate().any(|(i, v)| !v.is_nan() && now.get(i) != Some(v)))
+        };
+        lost(self.z(), now.and_then(Zm::z)) || lost(self.m(), now.and_then(Zm::m))
+    }
+
     /// The heights `z`, the measures `m`, or both, each holding one value per vertex in vertex
     /// order.
     pub fn new(z: Option<Vec<f64>>, m: Option<Vec<f64>>) -> Result<Zm, ZmError> {
@@ -127,6 +137,18 @@ impl Zm {
             0 => Ok(Zm { values: Values::of(values), has, of: 0 }),
             n => Err(ZmError::Infinite(n)),
         }
+    }
+
+    /// [`Zm::new`] of one list, which takes no more memory: the heights when `z`, then the measures
+    /// when `m`. `None` for neither, an infinite value, or both in a list of an odd length.
+    pub(crate) fn of_list(values: Vec<f64>, z: bool, m: bool) -> Option<Zm> {
+        let has = match (z, m) {
+            (true, false) => Has::Z,
+            (false, true) => Has::M,
+            (true, true) if values.len().is_multiple_of(2) => Has::Both,
+            _ => return None,
+        };
+        (!values.iter().any(|v| v.is_infinite())).then(|| Zm { values: Values::of(values), has, of: 0 })
     }
 
     /// How many vertices it has values for.
@@ -534,6 +556,10 @@ mod tests {
     fn values_that_cannot_be_kept_are_refused() {
         assert_eq!(Zm::new(None, None), Err(ZmError::Neither));
         assert_eq!(Zm::new(Some(vec![1.0]), Some(vec![1.0, 2.0])), Err(ZmError::Lengths { z: 1, m: 2 }));
+        // One list of both is the same values.
+        assert_eq!(Zm::of_list(vec![1.0, 2.0, 3.0, 4.0], true, true), Zm::new(Some(vec![1.0, 2.0]), Some(vec![3.0, 4.0])).ok());
+        assert_eq!(Zm::of_list(vec![1.0], false, true), Zm::new(None, Some(vec![1.0])).ok());
+        assert_eq!([Zm::of_list(vec![1.0], true, true), Zm::of_list(vec![f64::INFINITY], true, false)], [None, None]);
         assert_eq!(Zm::new(Some(vec![f64::INFINITY, 0.0]), Some(vec![0.0, f64::NEG_INFINITY])), Err(ZmError::Infinite(2)));
         let z = Zm::new(Some(vec![1.0, 2.0]), None).unwrap();
         assert_eq!(Shape::with_zm(line(3), z), Err(ZmError::Vertices { vertices: 3, values: 2 }));

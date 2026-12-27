@@ -449,6 +449,7 @@ impl GpkgSource {
             indexed: rtree.is_some() && !matches!(row_order, RowOrder::Scan),
             notes,
             zm_dropped: false,
+            crs_block: reproject.vertical(),
         };
         info.note_columns(
             &left_out,
@@ -548,7 +549,8 @@ impl GpkgSource {
         let area_too_large = || DataError::Format(format!("GeoPackage: {}; use a smaller {}", super::AREA_OVER_BUDGET, super::CLIP_AREA));
         let too_many = |limit| {
             DataError::Format(format!(
-                "GeoPackage: the requested area exceeds the {limit} feature read limit; use a smaller {}",
+                "GeoPackage: the requested area exceeds the {limit} {}; use a smaller {}",
+                super::FEATURE_READ_LIMIT,
                 super::CLIP_AREA
             ))
         };
@@ -587,8 +589,11 @@ impl GpkgSource {
         // refusal says so instead of asking for a smaller area, which wouldn't help.
         // Which cap they reach: the read budget's (which a larger budget lifts) or the feature limit.
         let unlocated_too_many = |budget_cap: bool| {
-            let cap =
-                if budget_cap { super::AREA_OVER_BUDGET.to_string() } else { format!("reach the {} feature read limit", super::MAX_LIMIT) };
+            let cap = if budget_cap {
+                super::AREA_OVER_BUDGET.to_string()
+            } else {
+                format!("reach the {} {}", super::MAX_LIMIT, super::FEATURE_READ_LIMIT)
+            };
             DataError::Format(format!(
                 "GeoPackage: with the rows without a location, which Clip keeps whatever its area, {cap}; filter the layer first"
             ))
@@ -1748,7 +1753,7 @@ pub fn write_table_in(ds: &crate::Dataset, path: &Path, crs: Crs, target: &GpkgT
 /// GEOMETRY column, which holds any kind ([`Redo::Mixed`]).
 fn table_kind(ds: &crate::Dataset) -> GeometryType {
     match ds.geometry_type {
-        GeometryType::None => ds.features.rows().find_map(|f| f.geometry()).map_or(GeometryType::None, crate::Geometry::kind),
+        GeometryType::None => ds.features.rows().find_map(crate::RowRef::kind).unwrap_or(GeometryType::None),
         t => t,
     }
 }
@@ -1757,7 +1762,7 @@ fn table_kind(ds: &crate::Dataset) -> GeometryType {
 /// needs a GEOMETRY column: a feature of another kind (a mixed layer's, as a GeoJSON of points
 /// and polygons is). One without geometry fits any table.
 fn other_kind(f: crate::RowRef<'_>, kind: GeometryType) -> bool {
-    kind != GeometryType::None && f.geometry().is_some_and(|g| g.kind() != kind)
+    kind != GeometryType::None && f.kind().is_some_and(|k| k != kind)
 }
 
 /// Whether an export goes into the existing GeoPackage at `path` (anything there, which opening
@@ -1845,8 +1850,7 @@ fn fill(
             return Ok(());
         }
         if layout.is_none() {
-            let multi = multi_points
-                .unwrap_or_else(|| features.iter().any(|f| matches!(f.as_row().geometry(), Some(crate::Geometry::MultiPoint(_)))));
+            let multi = multi_points.unwrap_or_else(|| features.iter().any(|f| f.as_row().is_multi_point()));
             layout = Some(make(multi, mixed, features)?);
         }
         let Some(l) = layout.as_ref() else { return Err(DataError::Format("GeoPackage: no table to write".into())) };
@@ -1933,7 +1937,7 @@ fn destination_error(path: &Path, error: std::io::Error) -> DataError {
 /// Builds a whole layer's GeoPackage on `conn`, its table `name` chosen from all its features;
 /// returns the table's name as written.
 fn build(conn: &Connection, ds: &crate::Dataset, name: &str, crs: Crs, pinned: Option<i64>) -> Result<String> {
-    let multi_points = ds.features.rows().any(|f| matches!(f.geometry(), Some(crate::Geometry::MultiPoint(_))));
+    let multi_points = ds.features.rows().any(crate::RowRef::is_multi_point);
     let kind = table_kind(ds);
     let mixed = ds.features.rows().any(|f| other_kind(f, kind));
     let first: Vec<crate::RowRef<'_>> = ds.features.rows().take(PAGE_SAMPLE).collect();
@@ -1965,7 +1969,7 @@ struct Held {
 impl Held {
     fn add(&mut self, f: crate::RowRef<'_>, zm: Option<&crate::Zm>, extent: &Extent) {
         self.extent = self.extent.union(extent);
-        self.geometries += u64::from(f.geometry().is_some());
+        self.geometries += u64::from(f.has_geometry());
         self.z += u64::from(zm.is_some_and(|zm| zm.z().is_some()));
         self.m += u64::from(zm.is_some_and(|zm| zm.m().is_some()));
     }
@@ -2246,7 +2250,7 @@ fn insert<'a>(
         if has_geom && !layout.mixed && other_kind(f, layout.kind) {
             return Ok(Some(Redo::Mixed));
         }
-        if has_geom && !multi_points && matches!(f.geometry(), Some(crate::Geometry::MultiPoint(_))) && layout.geom_type == "POINT" {
+        if has_geom && !multi_points && f.is_multi_point() && layout.geom_type == "POINT" {
             return Ok(Some(Redo::MultiPoints));
         }
         let id = if keep_ids {
@@ -2260,7 +2264,7 @@ fn insert<'a>(
         let mut row: Vec<Sql> = Vec::with_capacity(names.len());
         row.push(id);
         // The geometry's box, for its blob, the table's extent and the index.
-        let e = f.geometry().map_or(Extent::EMPTY, crate::Geometry::extent);
+        let e = f.extent();
         // A list with no value in it isn't written: read back as none, it would leave the table
         // needing what the row lacks.
         let zm = f.zm().map(crate::Zm::valued).transpose().map_err(|_| wkb::no_memory_for_zm())?.flatten();

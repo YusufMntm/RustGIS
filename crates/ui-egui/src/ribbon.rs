@@ -136,7 +136,11 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
             let full = Rect::from_min_max(pos2(r.min.x - 8.0, r.max.y + 3.0), pos2(r.max.x + 8.0, r.max.y + 4.0));
             ui.painter().rect_filled(full, 0.0, t.border);
             let tips = [tl!("Scroll the ribbon left"), tl!("Scroll the ribbon right")];
-            arrow_scroll_area(ui, &t, "ribbon_groups", egui::ScrollArea::horizontal(), tips, |ui| {
+            // Each tab keeps its own place: one scrolled partway doesn't open the others there (#5941).
+            let area = egui::ScrollArea::horizontal().id_salt(("ribbon_groups", &app.ui.tab));
+            // Named for the tab too: an arrow click's offset still pending is that tab's.
+            let name = format!("ribbon_groups {}", app.ui.tab);
+            arrow_scroll_area(ui, &t, &name, area, tips, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
                     let tab = app.ui.tab.clone();
@@ -583,6 +587,16 @@ fn home_tab(app: &mut RustGisApp, ui: &mut Ui) {
                         .on_hover_text(tl!("When a file holds several layers, choose the ones to add instead of adding them all."));
                     if resp.clicked() {
                         let _ = app.run("ui.askLayers", json!({"on": ask}));
+                    }
+                }
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+                {
+                    let mut ask = app.ui.ask_packages_folder;
+                    let resp = ui.checkbox(&mut ask, tl!("Ask Where to Unpack Packages")).on_hover_text(tl!(
+                        "Choose a folder each time you add an ArcGIS package, instead of unpacking it to the packages folder. RUSTGIS_PACKAGES_DIR, when set, is used without asking."
+                    ));
+                    if resp.clicked() {
+                        let _ = app.run("ui.askPackagesFolder", json!({"on": ask}));
                     }
                 }
                 ui.separator();

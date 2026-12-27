@@ -152,6 +152,9 @@ mod point_clusters;
 #[path = "tests/point_displacement.rs"]
 mod point_displacement;
 
+#[path = "tests/move_scan.rs"]
+mod move_scan;
+
 #[path = "tests/scan_gps.rs"]
 mod scan_gps;
 
@@ -7292,9 +7295,9 @@ fn hostile_junk() -> Vec<Value> {
         json!({"kind": "scaleBar", "element": 1, "unitLabelPosition": "", "decimals": "x", "textSize": "NaN", "fit": {"x": 1}}),
         json!({"kind": "scaleBar", "element": 1, "subdivisions": 1e308, "divisionsBeforeZero": -1e308, "decimals": f64::MAX, "textSize": -1e308, "unitLabel": null}),
         json!({"kind": "scaleBar", "element": 1, "unitLabel": "x".repeat(5000), "fit": "adjustWidth", "labelPosition": "below", "unitLabelPosition": "afterBar"}),
-        json!({"kind": "text", "element": 1, "valign": {}, "lineSpacing": [null], "case": 7}),
+        json!({"kind": "text", "element": 1, "valign": {}, "lineSpacing": [null], "case": 7, "markup": [1]}),
         json!({"kind": "dynamicText", "element": 1, "valign": "", "lineSpacing": f64::MAX, "case": "x".repeat(5000)}),
-        json!({"kind": "scaleBar", "element": 1, "valign": "middle", "lineSpacing": "1e309", "case": null}),
+        json!({"kind": "scaleBar", "element": 1, "valign": "middle", "lineSpacing": "1e309", "case": null, "markup": "x"}),
         json!({"kind": "legend", "element": 1, "decimals": 2, "textSize": f64::INFINITY, "fit": "adjustDivision", "unitLabel": "m"}),
         // A legend's fit and layer names: of the wrong kind, too long, or given to another kind.
         json!({"kind": "legend", "element": 1, "fit": {}, "showLayerNames": [null], "columns": f64::MAX}),
@@ -15715,6 +15718,10 @@ fn plugin_settings_are_erased_by_uninstalling_the_plugin() {
 #[test]
 fn plugin_tool_layer_inputs_take_a_crs() {
     use crate::cmd::gp::plugin_start;
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::tests::isolate_process_test("tests::plugin_tool_layer_inputs_take_a_crs") {
+        return;
+    }
     let mut s = world();
     let mut m: Value = serde_json::from_str(&rustgis_plugins::testing::manifest("eng-tool-crs", &[])).unwrap();
     m["tools"][0]["params"][0]["crs"] = json!("layer");
@@ -19112,6 +19119,39 @@ fn workflows_on_a_streamed_layer_say_how_much_they_looked_at() {
         let said = run(&mut s, "analysis.route", json!({"layer": id, "from": [2, 1], "to": [6, 1]}));
         assert_eq!(said.len(), usize::from(stream), "{said:?}");
         assert!(said.iter().all(|t| t.contains(&format!("only {read} of its 2000")) && t.contains("were analyzed")), "{said:?}");
+    }
+}
+
+/// What a command says of a layer read in place that it looked at only in part is a loss, so
+/// `--strict`, Python and MCP see it (#5531); of the layer loaded whole it says none.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_streamed_layer_looked_at_in_part_is_a_coded_loss() {
+    use rustgis_data::loss::LossCode;
+    let path = grid_squares_fgb("streamedcoded", 50);
+    let _file = scopeguard_remove(&path);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    let layer = s.map().layers[0].id;
+    let commands = [
+        ("select.all", json!({"layer": layer})),
+        ("select.switch", json!({"layer": layer})),
+        ("select.byAttributes", json!({"layer": layer, "where": "i >= 0"})),
+        ("analysis.simulate", json!({"layer": layer, "count": 1})),
+        ("data.profile", json!({"layer": layer})),
+        ("analysis.neighborhood", json!({"lon": 0, "lat": 0, "radius": 1000})),
+    ];
+    for loaded in [false, true] {
+        if loaded {
+            s.run("layer.loadAll", &json!({"layer": layer})).unwrap();
+        }
+        for (command, p) in &commands {
+            s.map_mut().layer_mut(layer).unwrap().selection.clear();
+            let mark = s.notice_mark();
+            s.run(command, p).unwrap();
+            let coded = s.notices_since(mark).iter().filter(|n| n.loss == Some(LossCode::DroppedUnreadFeature)).count();
+            assert_eq!(coded, usize::from(!loaded), "{command}, loaded {loaded}");
+        }
     }
 }
 
@@ -24142,6 +24182,26 @@ fn geopackage_scaled_notice_depends_on_raster_or_vector_layers() {
     s.run("layer.addData", &json!({"path": tiles_and_coverage_gpkg, "layer": "r_scaled", "scaled": false, "qgisStyle": false})).unwrap();
     let said = scaled_notices(&s, mark);
     assert!(said.len() == 1 && said[0].text == SCALED_GPKG, "{said:?}");
+
+    // 7. A raster table that can't be read: its own notice says so, and nothing says the file has
+    // no raster bands.
+    let unreadable_gpkg = dir.join("unreadable.gpkg");
+    writer.run("share.exportLayer", &json!({"layer": "Cities", "path": unreadable_gpkg, "tableName": "cities"})).unwrap();
+    rusqlite::Connection::open(&unreadable_gpkg)
+        .unwrap()
+        .execute_batch("INSERT INTO gpkg_contents (table_name, data_type) VALUES ('broken', 'tiles');")
+        .unwrap();
+    let unreadable_b64 = base64::engine::general_purpose::STANDARD.encode(std::fs::read(&unreadable_gpkg).unwrap());
+    for (command, params) in [
+        ("layer.addData", json!({"path": unreadable_gpkg, "scaled": false, "qgisStyle": false})),
+        ("layer.addDataBytes", json!({"fileName": "unreadable.gpkg", "data": unreadable_b64, "scaled": true})),
+    ] {
+        let mark = s.notice_mark();
+        s.run(command, &params).unwrap();
+        assert!(s.notices_since(mark).iter().any(|n| n.text.contains("1 raster table(s) not added: 'broken'")), "{command}");
+        let said = scaled_notices(&s, mark);
+        assert!(said.is_empty(), "{command}: {said:?}");
+    }
 }
 
 fn area_review_fixture() -> (Session, u32) {
@@ -28048,6 +28108,8 @@ fn cancel_stops_a_cogs_overview_after_tile_requests_start() {
     gate.1.notify_all();
     let error = rl.wait_for_overview().unwrap_err();
     assert!(error.contains("cancelled"), "{error}");
+    // The wait ends at the Cancel (#4777): the requests in flight finish after it.
+    crate::render::rustgis_tiles::cache::wait(std::time::Duration::from_secs(30));
     let tile_bytes = sent.load(Ordering::Relaxed);
     assert!(tile_bytes > 0, "in-flight tile requests should finish");
     // First batch is 256 tiles (262,144 bytes); the second batch (remaining 144 tiles, 409,600 total) must not be fetched.
@@ -43794,6 +43856,229 @@ fn shapefile_exports_say_which_vertices_they_leave_out() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A table without a key numbers its features as it reads them, so another definition query gives
+/// the same ids to other features. A background selection of such a layer renumbered while the tool
+/// ran, or after it, before it is finished, selects nothing and says why, whether the run read the
+/// window or the whole layer.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_background_selection_of_a_layer_renumbered_meanwhile_selects_nothing() {
+    use crate::cmd::gp::{tool_complete, tool_start};
+    use rustgis_analysis::control::Control;
+    use rustgis_data::source::{Applied, Batch, FeatureSource, Narrowed, Request, SourceInfo};
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    fn weeks(keep: impl Fn(i64) -> bool) -> Box<dyn FeatureSource> {
+        let mut ds = Dataset::new("weeks", GeometryType::Point, vec![Field::new("week", FieldType::Integer)]);
+        for i in (0..400).filter(|i| keep(i % 4)) {
+            ds.push(Some(Geometry::Point(Coord::new(i as f64 * 0.01, 0.0))), vec![V::Int(i % 4)]);
+        }
+        rustgis_data::source::open_bytes("weeks.fgb", rustgis_data::io::write_bytes(&ds, "fgb").unwrap().0, None).unwrap()
+    }
+    /// A table without a key that applies `week = n` as it reads, numbering what it keeps anew.
+    struct Numbered(Box<dyn FeatureSource>);
+    impl FeatureSource for Numbered {
+        fn info(&self) -> &SourceInfo {
+            self.0.info()
+        }
+        fn read(&self, req: &Request) -> rustgis_data::Result<Batch> {
+            self.0.read(req)
+        }
+        fn narrowed(&self, query: &rustgis_data::query::Expr, _: &[Field]) -> Option<Narrowed> {
+            let rustgis_data::query::Expr::Cmp { lit: V::Int(week), .. } = *query else { return None };
+            Some(Narrowed { source: weeks(move |w| w == week), applied: Applied::Exactly })
+        }
+        fn numbers_rows(&self) -> bool {
+            true
+        }
+    }
+    let mut s = Session::new(Project::default());
+    let id = s
+        .map_mut()
+        .add_streamed("weeks", rustgis_map::source::SourceLayer::from_path("weeks.fgb", None, Box::new(Numbered(weeks(|_| true)))));
+    let mut area = Dataset::new("Area", GeometryType::Polygon, Vec::new());
+    let ring = vec![Coord::new(-0.5, -0.5), Coord::new(4.5, -0.5), Coord::new(4.5, 0.5), Coord::new(-0.5, 0.5), Coord::new(-0.5, -0.5)];
+    area.push(Some(Geometry::Polygon(vec![vec![ring]])), Vec::new());
+    crate::cmd::layer::add_dataset(&mut s, area);
+    let render_at = |s: &mut Session, e: rustgis_geom::Extent| {
+        let v = view_of(s, e);
+        crate::render::render_png(s.map_mut(), &v).unwrap();
+    };
+    let render = |s: &mut Session| render_at(s, rustgis_geom::Extent::new(-1.0, -1.0, 5.0, 1.0));
+    let params = json!({"input": "weeks", "select": "Area", "relationship": "Intersects", "mode": "new"});
+    // Renumbered while it ran, then the window moved after it ended, before it is finished: the
+    // ids it read still aren't the features with those ids under the new numbering.
+    for (selected, after) in [(true, false), (false, false), (true, true)] {
+        let query = if after { "week = 1" } else { "week = 2" };
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.definition_query = after.then(|| "week = 3".to_string());
+        render(&mut s);
+        // A selection keeps the run in the window; without one it reads the whole layer.
+        s.map_mut().layer_mut(id).unwrap().selection = if selected { vec![0] } else { Vec::new() };
+        let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+        let (run_id, done) = (run.id, run.run(&Control::new()));
+        let renumber = |s: &mut Session| {
+            s.map_mut().layer_mut(id).unwrap().definition_query = Some(query.to_string());
+            render(s);
+        };
+        if !after {
+            renumber(&mut s);
+        }
+        tool_complete(&mut s, run_id, done).unwrap();
+        if after {
+            renumber(&mut s);
+        } else {
+            render_at(&mut s, rustgis_geom::Extent::new(1.0, -1.0, 3.0, 1.0));
+        }
+        let finished = s.run("gp.finish", &json!({"id": run_id}));
+        let when = if after { "removed or replaced after" } else { "removed or replaced while" };
+        assert!(finished.as_ref().is_err_and(|e| e.contains(when)), "{selected} {after}: {finished:?}");
+        assert!(s.map().layer(id).unwrap().selection.is_empty(), "{selected} {after}");
+    }
+}
+
+/// A background selection on a streamed layer whose window moved between the run's end and
+/// `gp.finish` lands on the features it chose, where they are in the window then: not on the rows
+/// they had in the window it ended with. Those outside the new window are said; a layer replaced
+/// meanwhile gets no selection, and that is said too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_background_selection_follows_a_window_moved_before_it_is_finished() {
+    use crate::cmd::gp::{tool_complete, tool_start};
+    use rustgis_analysis::control::Control;
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+    let path = grid_fgb("bgmoved", 50);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    // The area it selects with: a box over x 0..40, y 0..40.
+    let mut area = Dataset::new("Area", GeometryType::Polygon, Vec::new());
+    area.crs = Some(rustgis_data::raster::Crs::LonLat);
+    let ring = vec![Coord::new(0.0, 0.0), Coord::new(40.0, 0.0), Coord::new(40.0, 40.0), Coord::new(0.0, 40.0), Coord::new(0.0, 0.0)];
+    area.push(Some(Geometry::Polygon(vec![vec![ring]])), Vec::new());
+    crate::cmd::layer::add_dataset(&mut s, area);
+    let render = |s: &mut Session, e: rustgis_geom::Extent| {
+        let v = view_of(s, e);
+        crate::render::render_png(s.map_mut(), &v).unwrap();
+    };
+    let ids_of = |s: &Session, rows: &[usize]| -> Vec<u64> {
+        let l = s.map().layer_by_name("bgmoved").unwrap();
+        let mut ids: Vec<u64> = rows.iter().map(|&r| l.dataset.features[r].id).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let inside = |s: &Session| -> Vec<u64> {
+        let l = s.map().layer_by_name("bgmoved").unwrap();
+        let p = |f: &rustgis_data::Feature| match &f.geometry {
+            Some(Geometry::Point(c)) => (0.0..=40.0).contains(&c.x) && (0.0..=40.0).contains(&c.y),
+            _ => false,
+        };
+        let mut ids: Vec<u64> = l.dataset.features.iter().filter(|f| p(f)).map(|f| f.id).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let params = json!({"input": "bgmoved", "select": "Area", "relationship": "Intersects", "mode": "new"});
+
+    // The window holds the area's corner when the run ends, and the far side of the world, which
+    // the area doesn't reach, by the time it is finished.
+    render(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 30.0, 30.0));
+    let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+    let (id, done) = (run.id, run.run(&Control::new()));
+    tool_complete(&mut s, id, done).unwrap();
+    render(&mut s, rustgis_geom::Extent::new(-170.0, -70.0, -100.0, -10.0));
+    assert!(inside(&s).is_empty(), "the area's features are out of this window");
+    s.run("gp.finish", &json!({"id": id})).unwrap();
+    let l = s.map().layer_by_name("bgmoved").unwrap();
+    assert!(l.selection.is_empty(), "selected {:?}, none of which the run chose", ids_of(&s, &l.selection.clone()));
+    let said = &s.project.gp_history.last().unwrap().messages;
+    assert!(said.iter().any(|m| m.contains("outside the part of it read for the view")), "{said:?}");
+
+    // Moved to take in the whole area: every feature it chose is selected where it now is.
+    render(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 30.0, 30.0));
+    let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+    let (id, done) = (run.id, run.run(&Control::new()));
+    tool_complete(&mut s, id, done).unwrap();
+    render(&mut s, rustgis_geom::Extent::new(-10.0, -10.0, 60.0, 60.0));
+    let expected = inside(&s);
+    s.run("gp.finish", &json!({"id": id})).unwrap();
+    let selection = s.map().layer_by_name("bgmoved").unwrap().selection.clone();
+    assert!(!expected.is_empty());
+    assert_eq!(ids_of(&s, &selection), expected);
+
+    // Window-read selection (layer already has a selection, so it reads the window rather than the
+    // whole source): panned away before `tool_complete` and back before `gp.finish` still selects
+    // the features it chose, without a stale "no longer there" message.
+    render(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 30.0, 30.0));
+    let expected_corner = inside(&s);
+    assert!(!expected_corner.is_empty());
+    let bg_id = s.map().layer_by_name("bgmoved").unwrap().id;
+    let l = s.map_mut().layer_mut(bg_id).unwrap();
+    l.selection = (0..l.dataset.features.len()).collect();
+    let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+    let (id, done) = (run.id, run.run(&Control::new()));
+    render(&mut s, rustgis_geom::Extent::new(-170.0, -70.0, -100.0, -10.0));
+    tool_complete(&mut s, id, done).unwrap();
+    render(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 30.0, 30.0));
+    s.run("gp.finish", &json!({"id": id})).unwrap();
+    let selection = s.map().layer_by_name("bgmoved").unwrap().selection.clone();
+    assert_eq!(ids_of(&s, &selection), expected_corner);
+    let said = &s.project.gp_history.last().unwrap().messages;
+    assert!(!said.iter().any(|m| m.contains("no longer there")), "{said:?}");
+    s.map_mut().layer_mut(bg_id).unwrap().selection.clear();
+
+    // The layer's contents replaced or renumbered before the finish (same id and instance, newer
+    // replacement revision): `gp.finish` refuses with the replacement error and selects nothing.
+    render(&mut s, rustgis_geom::Extent::new(-10.0, -10.0, 60.0, 60.0));
+    let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+    let (id, done) = (run.id, run.run(&Control::new()));
+    tool_complete(&mut s, id, done).unwrap();
+    s.map_mut().layer_mut(bg_id).unwrap().touch_replacement();
+    let finished = s.run("gp.finish", &json!({"id": id}));
+    assert!(finished.as_ref().is_err_and(|e| e.contains("removed or replaced")), "{finished:?}");
+    let selected = s.map().layer_by_name("bgmoved").map_or(0, |l| l.selection.len());
+    assert_eq!(selected, 0, "{finished:?}");
+
+    // The layer removed and another added under its name before the finish: refused and no
+    // selection there.
+    let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+    let (id, done) = (run.id, run.run(&Control::new()));
+    tool_complete(&mut s, id, done).unwrap();
+    s.run("layer.remove", &json!({"layer": "bgmoved"})).unwrap();
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    render(&mut s, rustgis_geom::Extent::new(-10.0, -10.0, 60.0, 60.0));
+    let finished = s.run("gp.finish", &json!({"id": id}));
+    // Refused by the run's continuation, which pinned the layer's source when it started.
+    assert!(finished.as_ref().is_err_and(|e| e.contains("the live source or account changed")), "{finished:?}");
+    let selected = s.map().layer_by_name("bgmoved").map_or(0, |l| l.selection.len());
+    assert_eq!(selected, 0, "{finished:?}");
+
+    // A plugin's selection is completed the same way. The test plugin selects rows 0 and 2 of
+    // "Cities", read whole: the file's first features, found here by their field `i`, finished in
+    // a window around them.
+    let bg_id = s.map().layer_by_name("bgmoved").unwrap().id;
+    let (whole, _) = rustgis_data::io::read_path(&path).unwrap();
+    let first: Vec<_> = [0, 2].iter().map(|&r| (whole.features.value(r, 0), whole.features[r].geometry.clone())).collect();
+    let mut around = rustgis_geom::Extent::EMPTY;
+    for (_, g) in &first {
+        around = around.union(&g.as_ref().unwrap().extent());
+    }
+    s.map_mut().layer_mut(bg_id).unwrap().selection.clear();
+    s.map_mut().layer_mut(bg_id).unwrap().name = "Cities".into();
+    plugin("eng-bgmoved", &[]);
+    render(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 30.0, 30.0));
+    let run = crate::cmd::gp::plugin_start(&mut s, "plugin:eng-bgmoved/x", &json!({"input": "Cities"})).unwrap();
+    let done = run.run(&rustgis_plugins::tools::Control::default());
+    crate::cmd::gp::plugin_complete(&mut s, run.id, done).unwrap();
+    render(&mut s, around.padded(0.1, 2.0));
+    s.run("gp.finish", &json!({"id": run.id})).unwrap();
+    let l = s.map().layer(bg_id).unwrap();
+    let mut selected: Vec<String> = l.selection.iter().map(|&r| format!("{:?}", l.dataset.features.value(r, 0))).collect();
+    let mut chosen: Vec<String> = first.iter().map(|(i, _)| format!("{i:?}")).collect();
+    selected.sort();
+    chosen.sort();
+    assert_eq!(selected, chosen);
+    rustgis_plugins::unload("eng-bgmoved");
+    let _ = std::fs::remove_file(path);
+}
+
 /// A background selection on a streamed layer renamed while it ran selects the features it chose
 /// where they are in the layer's window; a run whose map moved (one before it was deleted) still
 /// lands on it.
@@ -43858,6 +44143,42 @@ fn background_runs_follow_renamed_streamed_layers_and_moved_maps() {
     assert!(e.contains("was deleted or is no longer the active one"), "{e}");
     assert!(s.map().layer_by_name("Points").unwrap().selection.is_empty());
     let _ = (std::fs::remove_file(path), std::fs::remove_file(other));
+}
+
+/// Select By Location's Add and Remove on a streamed layer whose view moved while they ran say the
+/// features gone from the view are left as they were, not that they aren't selected (#5183).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_moved_window_leaves_add_and_remove_selections_as_they_were() {
+    use crate::cmd::gp::{tool_complete, tool_start};
+    use rustgis_analysis::control::Control;
+    let path = grid_fgb("bgkept", 50);
+    for mode in ["add", "remove"] {
+        let mut s = Session::new(Project::default());
+        let ring = [(0.0, 0.0), (90.0, 0.0), (90.0, 80.0), (0.0, 80.0), (0.0, 0.0)].map(|(x, y)| rustgis_data::Coord::new(x, y)).to_vec();
+        let mut area = rustgis_data::Dataset::new("Area", rustgis_data::GeometryType::Polygon, Vec::new());
+        area.push(Some(rustgis_data::Geometry::Polygon(vec![vec![ring]])), Vec::new());
+        s.map_mut().add_dataset(area);
+        s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "Points"})).unwrap();
+        let v = view_of(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 30.0, 30.0));
+        crate::render::render_png(s.map_mut(), &v).unwrap();
+        let id = s.map().layer_by_name("Points").unwrap().id;
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.selection = (0..l.dataset.features.len()).collect();
+        let params = json!({"input": "Points", "select": "Area", "relationship": "Intersects", "mode": mode});
+        let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+        // The view moved: the window, read again, holds part of what it did.
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.dataset.features = l.dataset.features.iter().filter(|f| f.id % 3 != 0).cloned().collect();
+        l.selection.clear();
+        let (run_id, done) = (run.id, run.run(&Control::new()));
+        tool_complete(&mut s, run_id, done).unwrap();
+        s.run("gp.finish", &json!({"id": run_id})).unwrap();
+        let said = &s.project.gp_history.last().unwrap().messages;
+        assert!(said.iter().any(|m| m.contains("no longer there") && m.ends_with("so they are left as they were")), "{mode}: {said:?}");
+        assert!(said.iter().all(|m| !m.contains("aren't selected")), "{mode}: {said:?}");
+    }
+    let _ = std::fs::remove_file(path);
 }
 
 /// A background run's result lands on its map renamed while it ran; its selection of a streamed
@@ -49359,6 +49680,7 @@ fn the_footer_lines_up_with_a_legend_at_the_right() {
         case: Default::default(),
         halo: Default::default(),
         outline: None,
+        markup: false,
         fill: Default::default(),
     };
     let card = || ElementKind::Rectangle {

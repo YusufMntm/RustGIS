@@ -202,7 +202,7 @@ pub(crate) fn split(ds: &mut Dataset, budget: usize) -> Result<Option<Vec<Datase
         crate::progress::check()?;
         // A partly kept encoded column decodes its part's values before retaining only `keep`.
         held = held.saturating_add(value_bytes(row, width));
-        let other = row.geometry().map(crate::Geometry::kind).filter(|kind| *kind != keep);
+        let other = row.kind().filter(|kind| *kind != keep);
         if other.is_some() {
             // The copy, and its place in a list that may grow to twice its length.
             held = held.saturating_add(row_bytes(row, width)).saturating_add(2 * size_of::<usize>());
@@ -229,15 +229,20 @@ pub(crate) fn split(ds: &mut Dataset, budget: usize) -> Result<Option<Vec<Datase
         let features = ds.features.subset_keeping_ids(&rows, |_| crate::progress::check()).map_err(DataError::from)?;
         moved.push((kind, features));
     }
-    ds.features.retain_rows(|r| r.geometry().is_none_or(|g| g.kind() == keep));
+    ds.features.retain_rows(|r| r.kind().is_none_or(|kind| kind == keep));
     // Each dataset's rows replace these: the fields and what is known of the source are copied.
     let kept = std::mem::take(&mut ds.features);
     let name = std::mem::take(&mut ds.name);
-    let split = moved
+    let mut split: Vec<_> = moved
         .into_iter()
         .map(|(kind, features)| Dataset { name: layer_name(&name, kind), geometry_type: kind, features, ..ds.clone() })
         .collect();
     ds.features = kept;
+    // The heights may all be another type's.
+    for ds in std::iter::once(&mut *ds).chain(&mut split) {
+        let vertical = ds.crs_block.take();
+        ds.record_vertical(vertical);
+    }
     ds.name = layer_name(&name, keep);
     ds.geometry_type = keep;
     Ok(Some(split))
@@ -316,7 +321,7 @@ pub(crate) fn push(rows: &mut ReadRows<'_>, row: Feature, part: bool, body: Opti
             progress.note_split_refusal(&error);
             return Err(error);
         }
-        if let Some((others, left_out)) = crate::wkb::other_kinds(body, kept, zm) {
+        if let Some((others, left_out)) = crate::wkb::other_kinds(body, kept, zm)? {
             lost = left_out;
             progress.add_mixed(usize::from(!others.is_empty()));
             let held = others.iter().fold(held, |n, g| n.saturating_add(g.heap_bytes(&block)));
@@ -449,6 +454,7 @@ mod tests {
                 indexed: false,
                 notes: Default::default(),
                 zm_dropped: false,
+                crs_block: None,
             };
             Failing { info, one_read, reads: AtomicUsize::new(0), by_type: AtomicUsize::new(0), mode: FailureMode::DriverError }
         }

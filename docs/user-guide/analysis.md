@@ -2237,6 +2237,10 @@ joined with commas. A text option that holds a matrix, such as `matrix` of Pairw
 Weights, takes its JSON array (`[[1, 3], [0.333, 1]]`). Follow the parameter's help if its runner
 needs different list syntax, and check the tool's own help for what a weight field left blank means.
 
+- **Principal Component Analysis** also adds its report as a table, named after the output with
+  `report` (for example `PC report`): one row for each component, with its eigenvalue, the explained
+  and cumulative variance in percent, its eigenvector and its factor loadings, a column for each
+  band. Give **Inverse PCA** the table's name in `pca_report` (the report's JSON text works too).
 - Raster inputs are passed as their own files; vector layers (or their selection) are written in
   the first raster input's coordinate system. With no raster input, layers that are all held in
   one projected system with an EPSG code (other than Web Mercator) whose datum has no shift from
@@ -2540,8 +2544,12 @@ distance are checked separately for each request. The cache holds at most one gr
 
 Rasters these make are kept in the project. **Environments** (`gp.env`) set an extent from the map
 view, full extent, a layer or a longitude/latitude box (or `null` to clear it). For tools that
-honour it, this restricts an unselected main feature input by bounding-box intersection, not by
-clipping its geometry; an existing selection takes precedence and overlay inputs stay whole.
+honour it, this restricts an unselected main feature input (`target`, `input`, `polygons`, `zones`,
+or every layer in Merge's `inputs`) by bounding-box intersection, not by clipping its geometry; an
+existing selection takes precedence, except on Summarize Within's `polygons`, whose selection it
+ignores, and overlay inputs stay whole. Tools that read a whole layer instead, such as the network
+tools (a cut network would break routes), the Select tools and raster tools, say in the run that the
+environment's extent wasn't used.
 The environment can also set a projected coordinate system for the Geostatistical Wizard's rasters
 (`gp.env={"crs": "EPSG:32616"}`, or **Set Coordinate System**; `null` clears it), and
 `cellSize` is then in its units. That cell size is kept apart from the cell size in degrees, so an
@@ -2974,6 +2982,23 @@ commands described here aren't on the tab or part of the extension, and run whet
   "<layer> georeferenced" from the scan's file with the points in the table, leaving the adjustable scan
   as it is (the command is `raster.georeference` with `name` on the fitted scan). Pressing it again adds
   another layer; the scan is never replaced.
+
+  A scan laid over the view and not yet fitted can be put nearer its place by hand before any point: **Move Scan**, in
+  the Georeference section, turns on a mode in which dragging the scan moves it and dragging one of its four corners
+  scales it from the opposite corner, keeping its shape; a blue outline with a handle on each corner follows the
+  pointer, and the scan is laid over the new box when the button comes up (the command is `raster.moveScan`,
+  `{"layer": "scan", "extent": [west, south, east, north]}` in degrees, one Undo step; it refuses a box that is not
+  four numbers with each west below its east and each south below its north, latitudes within ±90, longitudes within
+  ±720, and a layer that is fitted or has coordinates of its own). Esc drops a drag under way; it is also the Explore
+  tool's key, so it ends the mode. The scan stays a scan: it reopens where it was left and Apply still fits it from its
+  file (`raster.georeference` with an `extent` makes a raster with coordinates of its own instead).
+  Move Scan needs the Web Mercator map facing north and looking straight down (it is off on the globe, in another
+  projection, on a turned map and on a tilted one, where a box on the screen is not a box in degrees) and chooses the
+  Explore tool: a drag off the scan is a box with Select, and with Measure or another tool it is that tool's own.
+  The mode ends when its button is pressed again, a tool is chosen, another layer is chosen in the section or another
+  section is opened, or **Pick on Map** or a row's **Edit** is started (selecting a layer in Contents does not change the
+  section's layer); a drag outside the scan pans the map as always. The phone interface doesn't show the
+  pane.
 
   For layers that are not scans, Apply makes a new layer "<layer> georeferenced", as before. A fitted scan is picked
   with the mouse all the same: its pixels are the warp's, so the click is taken back through the fit the

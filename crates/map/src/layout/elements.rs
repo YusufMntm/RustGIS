@@ -392,6 +392,12 @@ pub enum ElementKind {
         /// bytes.
         #[serde(default, skip_serializing_if = "is_solid_fill")]
         fill: TextFill,
+        /// Its inline marks are read (#5198): `**bold**`, `*italic*` and
+        /// `{color=#A8431F}…{/color}` ([`read_markup`]) draw their part in that look, the marks
+        /// themselves left out; off, they are drawn as typed. Left out when off, so layouts saved
+        /// before keep their bytes.
+        #[serde(default, skip_serializing_if = "is_false")]
+        markup: bool,
     },
     Picture {
         /// Base64 PNG or JPEG.
@@ -831,6 +837,7 @@ impl ElementKind {
             halo: TextHalo::default(),
             outline: None,
             fill: TextFill::Solid,
+            markup: false,
         }
     }
 
@@ -886,6 +893,12 @@ impl ElementKind {
         matches!(self, ElementKind::Text { justify: true, .. })
     }
 
+    /// Whether this is a text whose inline marks are read (#5198): what a layout file needs a
+    /// newer reader for.
+    pub fn text_reads_markup(&self) -> bool {
+        matches!(self, ElementKind::Text { markup: true, .. })
+    }
+
     /// Whether this is a legend whose fit is not manual, whose layer names are left off, or whose
     /// columns are more than [`LEGEND_COLUMNS_BEFORE_FIT`], once brought into range as
     /// [`Layout::clamp`] does: what a layout file needs a newer reader for.
@@ -920,9 +933,9 @@ impl ElementKind {
         matches!(self, ElementKind::Legend { class_details, .. } if class_details.any(|d| !d.is_blank()))
     }
 
-    /// Whether this is a legend that gives a class a code or a text (#5196).
+    /// Whether this is a legend that gives a class a text (#5196).
     pub fn legend_has_class_texts(&self) -> bool {
-        matches!(self, ElementKind::Legend { class_details, .. } if class_details.any(ClassDetail::has_texts))
+        matches!(self, ElementKind::Legend { class_details, .. } if class_details.any(ClassDetail::has_text))
     }
 
     /// Whether this is a legend that gives a layer or class a patch of its own (#3735).
@@ -1465,7 +1478,7 @@ impl ElementKind {
         }
         let styler = layer.styler_with(env.clone());
         let colour = |row: usize| {
-            let g = ds.features.geometry(row).map_or(ds.geometry_type, rustgis_data::Geometry::kind);
+            let g = ds.features.row(row).and_then(rustgis_data::RowRef::kind).unwrap_or(ds.geometry_type);
             styler.symbol(row).shown_colour(g)
         };
         self.chart_data_with(ds, kept, Some(&colour))

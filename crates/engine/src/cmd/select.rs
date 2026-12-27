@@ -94,11 +94,15 @@ pub fn commands() -> Vec<C> {
             ds.crs_incomplete = l.dataset.crs_incomplete;
             ds.crs_block = l.dataset.crs_block.clone();
             ds.polygon_on_left = l.dataset.polygon_on_left;
-            for r in &l.selection {
-                if let Some(f) = l.dataset.features.row(*r) {
-                    ds.push(f.geometry().cloned(), f.values().map(|v| v.to_value()).collect());
+            // Shares the input's storage where it keeps every row of a part, rather than a second
+            // copy of them; every copied buffer grows fallibly.
+            ds.features = l.dataset.features.subset(&l.selection, |_| Ok::<(), std::convert::Infallible>(())).map_err(|e| match e {
+                rustgis_data::CopyStop::Memory(e) => {
+                    rustgis_data::error::ErrorCode::OutOfMemory.message(format!("not enough memory to make a layer from the selected features: {e}"))
                 }
-            }
+                rustgis_data::CopyStop::Step(never) => match never {},
+            })?;
+            ds.features.fit_values(ds.fields.len());
             let nid = super::layer::add_dataset(s, ds);
             Ok(json!({"layer": nid}))
         }).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?: name|id (default: the active layer, which need not be the layer last selected in)}"#)
@@ -557,7 +561,7 @@ fn by_attributes(s: &mut Session, p: &Value) -> CmdResult {
     let selected = layer.selection.len();
     let unselected = found.unselected;
     let applied = found.applied;
-    let searched = layer.is_streamed().then(|| (layer.dataset.features.len() as u64, layer.feature_count()));
+    let searched = partly_read(layer).map(|(_, read, total)| (read, total));
     // Templates, so a translated interface says them in its language (the CLI keeps English).
     s.notify_text(NoticeText::format("{n} features selected", [("n", selected.to_string().into())]), false);
     if unselected > 0 {
@@ -573,21 +577,21 @@ fn by_attributes(s: &mut Session, p: &Value) -> CmdResult {
     // tried on: "0 selected" would read as "none match" (#4498). The unread part is said, with
     // the way to search it.
     match searched {
-        Some((read, Some(total))) if total > read => s.notify_text(
+        Some((read, Some(total))) => s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedUnreadFeature,
             NoticeText::format(
                 "Only the {read} of the layer's {total} features read for the view were searched: Load All Features (layer.loadAll) to search them all",
                 [("read", read.to_string().into()), ("total", total.to_string().into())],
             ),
-            false,
         ),
-        Some((read, None)) => s.notify_text(
+        Some((read, None)) => s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedUnreadFeature,
             NoticeText::format(
                 "{read} features read for the view were searched; the layer's total isn't known, so there may be more: Load All Features (layer.loadAll) to search them all",
                 [("read", read.to_string().into())],
             ),
-            false,
         ),
-        _ => {}
+        None => {}
     }
     Ok(json!({"selected": selected, "matched": applied}))
 }
@@ -610,7 +614,7 @@ fn by_rect(s: &mut Session, p: &Value) -> CmdResult {
                 // The rectangle in the layer's own coordinates, as its features' boxes are.
                 let own = l.dataset.extent_from_lonlat(&ll);
                 rows.retain(|r| {
-                    clustered.binary_search(r).is_ok() || l.dataset.features.geometry(*r).is_some_and(|g| g.extent().intersects(&own))
+                    clustered.binary_search(r).is_ok() || l.dataset.features.row(*r).is_some_and(|f| f.extent().intersects(&own))
                 });
             }
         }
@@ -931,7 +935,7 @@ pub(super) fn say_searched(s: &mut Session, partly: Vec<(String, u64, Option<u64
             [("count", count.to_string().into()), ("layers", crate::listed_text(entries))],
         )
     };
-    s.notify_text(text, false);
+    s.notify_loss(rustgis_data::loss::LossCode::DroppedUnreadFeature, text);
 }
 
 /// A layer read in place that holds only part of its features: its name, how many it holds and,
@@ -998,7 +1002,7 @@ fn say_streamed_covered(s: &mut Session, id: u32, what: Covered, drawn: u64) {
             [("layer", layer), ("drawn", drawn), ("read", read)],
         ),
     };
-    s.notify_text(text, false);
+    s.notify_loss(rustgis_data::loss::LossCode::DroppedUnreadFeature, text);
 }
 
 /// What looked at the features of a layer read in place ([`say_streamed_checked`]).
@@ -1017,7 +1021,7 @@ pub(super) enum Checked {
 /// view (#4940); nothing for a layer read whole or in full.
 pub(super) fn say_streamed_checked(s: &mut Session, id: u32, what: Checked) {
     if let Some(text) = s.map().layer(id).and_then(|l| streamed_checked(l, what)) {
-        s.notify_text(text, false);
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedUnreadFeature, text);
     }
 }
 
@@ -1213,7 +1217,7 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
     let picked = if mode == PopupMode::SelectedInContents { s.selected_tile() } else { None };
     let web = matches!(mode, PopupMode::Topmost | PopupMode::Visible) || picked.is_some();
     // A WMS layer whose mask leaves the point out draws nothing there: it isn't asked (#2530).
-    let outside = if web { info::outside_masks(s, lon, lat, picked) } else { Vec::new() };
+    let outside = if web { info::outside_masks(s, lon, lat, picked, false) } else { Vec::new() };
     let map = s.map();
     // Features and the vector tile layers' features (tiles are never selectable), in the drawing
     // order of all the map's layers (#808), a higher depth priority on top as drawn: topmost takes

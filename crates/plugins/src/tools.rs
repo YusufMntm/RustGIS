@@ -209,6 +209,80 @@ impl Host for Messages<'_> {
 struct InputFields {
     counted: HashSet<*const rustgis_data::Dataset>,
     changes: rustgis_data::io::FieldRenames,
+    /// The layers whose polygons lie on the left of their rings, and how many of the rings sent
+    /// would be read as another side.
+    left_rings: Vec<(String, usize)>,
+    /// The datasets whose rings were looked at (not `counted`, which is the field names').
+    looked_at: HashSet<*const rustgis_data::Dataset>,
+}
+
+/// The rings among the `rows` of `ds` that would be read as another side once its source's
+/// statement that its polygons lie on the left of their rings is gone (#1354): GeoJSON doesn't say
+/// it. A layer held in a projected system is looked at in longitude/latitude, as its rings are read.
+///
+/// # Errors
+///
+/// When the run is cancelled ([`rustgis_data::progress`]), or the layer's system can't be converted.
+pub fn rings_losing_side(ds: &rustgis_data::Dataset, rows: impl Iterator<Item = usize>) -> Result<usize, String> {
+    use rustgis_data::raster::Crs;
+    // A local engineering drawing has no poles.
+    if !ds.polygon_on_left || ds.coord_crs() == Crs::Engineering {
+        return Ok(0);
+    }
+    let held = ds.coord_crs();
+    let from = match held {
+        Crs::LonLat => None,
+        _ => Some(held.transformer().map_err(|e| format!("{}: its system ({}) can't be converted: {e}", ds.name, held.label()))?),
+    };
+    let changes = |ring: &[rustgis_data::Coord], hole: bool| match &from {
+        None => rustgis_geom::loop_changes_side(ring, hole),
+        Some(tf) => {
+            // Not noted: a count keeps none of the places.
+            let ring: Option<Vec<_>> = ring.iter().map(|&c| tf.to_lonlat_unnoted(c)).collect();
+            ring.is_some_and(|ring| rustgis_geom::loop_changes_side(&ring, hole))
+        }
+    };
+    let mut rings = 0usize;
+    for (k, row) in rows.enumerate() {
+        if k % 4096 == 0 && rustgis_data::progress::check().is_err() {
+            return Err("cancelled".into());
+        }
+        let Some(rustgis_data::Geometry::Polygon(polys)) = ds.features.geometry(row) else { continue };
+        for (n, ring) in polys.iter().flat_map(|rings| rings.iter().enumerate()) {
+            rings += usize::from(changes(ring, n > 0));
+        }
+    }
+    Ok(rings)
+}
+
+impl InputFields {
+    /// Counts the rings among the `rows` of the layer `name` (all of them when empty) that would
+    /// be read as another side once its source's statement that its polygons lie on the left of
+    /// their rings is gone (#1354): the GeoJSON a tool is given doesn't say it. A layer held in a
+    /// projected system is looked at in longitude/latitude, as its rings are read.
+    fn count_left_rings(&mut self, name: &str, ds: &rustgis_data::Dataset, rows: &[usize]) -> Result<(), String> {
+        if !ds.polygon_on_left || !self.looked_at.insert(std::ptr::from_ref(ds)) {
+            return Ok(());
+        }
+        let rings =
+            if rows.is_empty() { rings_losing_side(ds, 0..ds.features.len()) } else { rings_losing_side(ds, rows.iter().copied()) }?;
+        if rings > 0 {
+            self.left_rings.push((name.to_string(), rings));
+        }
+        Ok(())
+    }
+
+    /// The one notice for all the layers counted, or `None` when no ring is affected.
+    fn ring_side_loss(&self) -> Option<rustgis_data::loss::LossMessage> {
+        let rings: usize = self.left_rings.iter().map(|(_, n)| n).sum();
+        let names = self.left_rings.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+        (rings > 0).then(|| rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedRingSide,
+            text: format!(
+                "plugin tool input: the source of {names} says its polygons lie on the left of their rings, which GeoJSON doesn't carry: {rings} ring(s) going around a pole will be read as their smaller side in what the tool returns"
+            ),
+        })
+    }
 }
 
 /// The layer `name`, given as the parameter `key`, as a GeoJSON FeatureCollection: its selected
@@ -220,6 +294,10 @@ fn layer_geojson(inputs: &dyn Inputs, key: &str, name: &str, fields: &mut InputF
     }
     let ds = inputs.dataset(name).ok_or_else(|| format!("no layer named '{name}'"))?;
     let sel = inputs.selection(name);
+    let empty = inputs.is_empty_selection(name);
+    if !empty {
+        fields.count_left_rings(name, ds, sel)?;
+    }
     // GeoJSON is longitude/latitude, whatever system the layer holds its coordinates in; a local
     // engineering drawing, with no place there, goes in its own metres, named so (#1971).
     let mut encode = |sent: &rustgis_data::Dataset| {
@@ -235,7 +313,7 @@ fn layer_geojson(inputs: &dyn Inputs, key: &str, name: &str, fields: &mut InputF
         }
         Ok(rustgis_data::io::to_geojson(&*sent.in_lonlat()?))
     };
-    if sel.is_empty() {
+    if sel.is_empty() && !empty {
         return encode(ds);
     }
     // The selected rows as columns, sharing the parts whose every row is selected, rather than a
@@ -312,7 +390,17 @@ fn layer_geojson_in(
         .filter(|o| o.features.len() == ds.features.len() && o.coord_crs().to(crs).is_ok_and(|to| to.is_identity()))
         .unwrap_or(ds);
     let sel = inputs.selection(name);
-    let rows: Vec<usize> = if sel.is_empty() { (0..src.features.len()).collect() } else { sel.to_vec() };
+    let empty = inputs.is_empty_selection(name);
+    if !empty {
+        fields.count_left_rings(name, ds, sel)?;
+    }
+    let rows: Vec<usize> = if empty {
+        Vec::new()
+    } else if sel.is_empty() {
+        (0..src.features.len()).collect()
+    } else {
+        sel.to_vec()
+    };
     let (sent, member) = rustgis_data::asked_crs::features_in(src, &rows, Some(crs)).map_err(|e| format!("{key}: {e}"))?;
     if !sent.features.is_empty() && fields.counted.insert(std::ptr::from_ref(ds)) {
         fields.changes.add_geojson(&sent);
@@ -334,7 +422,8 @@ pub struct Job {
     pub(crate) plugin: Arc<Plugin>,
     pub(crate) name: String,
     pub(crate) request: Value,
-    pub(crate) input_renames: Option<rustgis_data::loss::LossMessage>,
+    /// What the layers lost on their way into the request.
+    pub(crate) input_losses: Vec<rustgis_data::loss::LossMessage>,
 }
 
 impl Job {
@@ -351,7 +440,7 @@ impl Job {
         }
         let reply = reply.map_err(|e| format!("{}: {e}", self.name))?;
         let mut result = output(&reply, &self.name)?;
-        result.losses.extend(self.input_renames.clone());
+        result.losses.extend(self.input_losses.iter().cloned());
         log.lines.append(&mut result.messages);
         result.messages = log.lines;
         Ok(result)
@@ -422,9 +511,11 @@ pub fn prepare_pinned(plugin: &Arc<Plugin>, tid: &str, inputs: &dyn Inputs, para
         layers.insert(name.to_string(), gj);
     }
     let request = request(decl, params, layers)?;
-    let input_renames =
+    let ring_side = fields.ring_side_loss();
+    let renames =
         fields.changes.geojson_note(&decl.name).and_then(|n| n.loss.map(|code| rustgis_data::loss::LossMessage { code, text: n.text }));
-    Ok(Job { name: decl.name.clone(), plugin: plugin.clone(), request, input_renames })
+    let input_losses = renames.into_iter().chain(ring_side).collect();
+    Ok(Job { name: decl.name.clone(), plugin: plugin.clone(), request, input_losses })
 }
 
 /// The request running the tool `decl`: its parameters and layers, and its files beside them
@@ -902,5 +993,47 @@ mod tests {
             "expected grouped plain note with count and output names, got: {}",
             res.messages[0]
         );
+    }
+
+    #[test]
+    fn layer_geojson_honors_explicitly_empty_selection() {
+        struct EmptyScopeInputs {
+            ds: rustgis_data::Dataset,
+            empty: bool,
+        }
+        impl Inputs for EmptyScopeInputs {
+            fn dataset(&self, layer: &str) -> Option<&rustgis_data::Dataset> {
+                (layer == "A").then_some(&self.ds)
+            }
+            fn selection(&self, _layer: &str) -> &[usize] {
+                &[]
+            }
+            fn is_empty_selection(&self, layer: &str) -> bool {
+                self.empty && layer == "A"
+            }
+        }
+        let mut ds = rustgis_data::Dataset::new("A", rustgis_data::GeometryType::Polygon, vec![]);
+        // A polygon ring looping around the north pole with polygon_on_left=true.
+        ds.polygon_on_left = true;
+        ds.push_next(
+            Some(rustgis_data::Geometry::Polygon(vec![vec![vec![
+                rustgis_data::Coord::new(0.0, 80.0),
+                rustgis_data::Coord::new(120.0, 80.0),
+                rustgis_data::Coord::new(-120.0, 80.0),
+                rustgis_data::Coord::new(0.0, 80.0),
+            ]]])),
+            vec![],
+        );
+
+        let inputs = EmptyScopeInputs { ds, empty: true };
+        let mut fields = InputFields::default();
+        let gj = layer_geojson(&inputs, "layer", "A", &mut fields).unwrap();
+        assert_eq!(gj["features"].as_array().map(Vec::len), Some(0));
+        assert!(fields.ring_side_loss().is_none());
+
+        let mut fields_in = InputFields::default();
+        let gj_in = layer_geojson_in(&inputs, "layer", "A", rustgis_data::raster::Crs::LonLat, &mut fields_in).unwrap();
+        assert_eq!(gj_in["features"].as_array().map(Vec::len), Some(0));
+        assert!(fields_in.ring_side_loss().is_none());
     }
 }

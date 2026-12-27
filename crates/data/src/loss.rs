@@ -195,7 +195,7 @@ loss_codes! {
         "dropped.zm",
         Dropped,
         "Z (height) or M (measure) values were not kept.",
-        "Keep the source file where heights or measures matter: only those of a GeoPackage and ArcGIS layers (in protocol buffers; GeoJSON keeps heights only), and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, or GeoJSON for heights alone."
+        "Keep the source file where heights or measures matter: only those of a GeoPackage, FlatGeobuf, GeoParquet or an ArcGIS layer, and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, FlatGeobuf or GeoParquet 2.0, or GeoJSON or GeoParquet 1.1 for heights alone."
     ),
     DroppedUnreadableZ => (
         "dropped.unreadable-z",
@@ -212,8 +212,8 @@ loss_codes! {
     DroppedVerticalCrs => (
         "dropped.vertical-crs",
         Dropped,
-        "A coordinate system gives a vertical system for heights that RustGIS does not keep, so heights are read as they are, without it.",
-        "Nothing changes in x and y. Where heights matter, note the vertical system the file names, and compare heights only with data in the same one."
+        "A vertical system for heights is not kept: one a coordinate system gives, so heights are read as they are, without it, or a layer's own, which an exported file does not say.",
+        "Nothing changes in x and y. Where heights matter, note the vertical system the message names, and compare heights only with data in the same one."
     ),
     ChangedStaleSidecar => (
         "changed.stale-sidecar",
@@ -244,6 +244,12 @@ loss_codes! {
         Dropped,
         "Whole features, rows or items were left out because they could not be read, are not supported, or were replaced by a later GeoJSON \"features\" member.",
         "Correct those features in the source, or read the source in the way the notice suggests."
+    ),
+    DroppedUnreadFeature => (
+        "dropped.unread-feature",
+        Dropped,
+        "A layer read in place held only the features loaded for its view, so the command looked at those and not at the rest of the layer.",
+        "Load All Features on the layer (`layer.loadAll`), which clears its selection, then run the command again, first selecting again whatever it started from."
     ),
     DroppedGeometry => (
         "dropped.geometry",
@@ -392,8 +398,8 @@ loss_codes! {
     DroppedLegendDetail => (
         "dropped.legend-detail",
         Dropped,
-        "A legend left out a code, title or text it gives a class (classDetails), or a classLabels text where the class also has a title: sizes drawn one inside another have room for their labels alone, a code or a text a file gives a class is kept but not drawn, and a title takes the classLabels text's place.",
-        "List the sizes one under another (`sizes`: `rows`); clear the class's details (`null` or `{}`) before putting a code or shortened text (at most 200 characters) in its title; take off either the classLabels text or the title.",
+        "A legend left out a code, title or text it gives a class (classDetails), or a classLabels text where the class also has a title: sizes drawn one inside another have room for their labels alone, a code is written only in a patch that is a box with room for it, a text a file gives a class is kept but not drawn, and a title takes the classLabels text's place.",
+        "List the sizes one under another (`sizes`: `rows`); give a class with a code a larger patch (`patchWidth`, `patchHeight`), a shorter code, or a line's row a patch of `shape` `box`; put a shortened text (at most 200 characters) in the class's title; take off either the classLabels text or the title.",
     ),
     DroppedLabelMove => (
         "dropped.label-move",
@@ -506,7 +512,7 @@ loss_codes! {
     DroppedDisplayFilter => (
         "dropped.display-filter",
         Dropped,
-        "Display filters that could not be read on a layer's reloaded fields were removed.",
+        "Display filters that could not be read on a layer's reloaded fields were removed, or, after a cut-short answer, kept but not applied.",
         "Add the display filters again (Style › Drawing › Display Filters) once the fields return, or rewrite them for the current fields.",
     ),
     DroppedExclusion => (
@@ -555,7 +561,7 @@ loss_codes! {
         "changed.encoding",
         Changed,
         "Text could not be represented in its source or destination encoding, so replacement characters or equivalent ASCII text were used.",
-        "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8 or with its $DWGCODEPAGE, or use a service that sends UTF-8. For a MapInfo file, correct the Charset line of its .mif. TIFF copyright tags hold ASCII only. Keep the original credits with the exported file."
+        "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8 or with its $DWGCODEPAGE, or use a service that sends UTF-8. For a MapInfo file, correct the Charset line of its .mif. For a member of a ZIP, rename it and zip it again with UTF-8 names. TIFF copyright tags hold ASCII only. Keep the original credits with the exported file."
     ),
     ChangedRounded => (
         "changed.rounded",
@@ -938,7 +944,7 @@ loss_codes! {
     AssumedNoQuery => (
         "assumed.no-query",
         Assumed,
-        "A layer's definition query could not be read, so RustGIS read the layer as if it had no query. A service refresh removes the query; other operations ignore it for that operation.",
+        "A layer's definition query could not be read, so RustGIS read the layer as if it had no query. A service refresh removes the query, unless the service cut its answer short: the query is then kept, as its field may be in what was left out, and isn't applied. Other operations ignore it for that operation.",
         "Fix or clear the layer's definition query (Data › Definition Query)."
     ),
     AssumedTimeZone => (
@@ -962,7 +968,7 @@ loss_codes! {
     AssumedShapefileOrder => (
         "assumed.shapefile-order",
         Assumed,
-        "A Shapefile read in place had an unreadable or invalid .shx index, so RustGIS paired its shapes with the .dbf rows in the order the .shp holds them.",
+        "A Shapefile's .shx index couldn't be read or isn't one, so RustGIS paired its shapes with the .dbf rows in the order the .shp holds them.",
         "Repair or rebuild the Shapefile's .shx index, or remove a corrupt .shx if file order is intended, then add the layer again."
     ),
 }
@@ -1227,6 +1233,10 @@ impl Notes {
     /// Says that `features` more had an infinite height or measure, read as missing: one note,
     /// whose count grows.
     pub(crate) fn count_infinite_zm(&mut self, features: u64) {
+        // Called for each feature read: only one that has such a value makes the note again.
+        if features == 0 {
+            return;
+        }
         let infinite = |note: &&mut Note| note.tally.as_ref().is_some_and(|t| t.counted == Counted::InfiniteZm);
         let note = self.0.iter_mut().find(infinite);
         let before = note.as_ref().and_then(|n| n.tally.as_ref()?.count).unwrap_or(0);
